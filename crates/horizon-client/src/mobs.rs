@@ -3999,6 +3999,10 @@ impl Mob {
             }
             amount = incoming - self.last_hurt;
         }
+        if level.target_damage_canceled(crate::health::Hurting::Mob(self, &source), victim.position)
+        {
+            return reflected;
+        }
         // LivingEntity.getDamageAfterArmorAbsorb asks `hurtArmor` *before*
         // `CombatRules.getDamageAfterAbsorb`, so a worn piece wears by the
         // damage the armour, toughness and enchantment reductions have not

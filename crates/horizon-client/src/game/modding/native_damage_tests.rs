@@ -416,6 +416,89 @@ fn damage_admission_checks_the_player_responsible_for_the_actual_hit() {
 
 #[test]
 #[ignore = "daily"]
+fn mob_protection_observes_only_hits_that_pass_the_damage_cooldown() {
+    struct ProtectClaim(Arc<Mutex<Vec<(u128, bool)>>>);
+
+    #[mod_api::__subscriptions]
+    impl Hooks for ProtectClaim {
+        fn entity_damage_target_pre(
+            &self,
+            _: &mut dyn LevelRandomHost,
+            event: &mut mod_api::EntityDamageTargetPreEvent<'_>,
+        ) -> mod_api::Flow {
+            let player = event
+                .player
+                .expect("the environmental hit has no source entity");
+            let inside = event.position[0] < 2.0;
+            self.0.lock().unwrap().push((player.uuid, inside));
+            if inside {
+                mod_api::Flow::Cancel
+            } else {
+                mod_api::Flow::Continue
+            }
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mods = vec![mod_api::ModEntry::new(
+        "protect-claim",
+        Box::new(ProtectClaim(log.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            let id = 225026;
+            survival_player(game, id);
+            let mut attack = game.attack_of(id as i32);
+            let mut pig = mob(game, 225027, "minecraft:pig");
+            let melee = Damage::player([3.0, 0.0, 0.0]);
+            assert!(!pig.damage(damage_level_of!(game, &attack), 1.0, melee));
+            assert_eq!(
+                (pig.health, pig.last_hurt, pig.invulnerable),
+                (10.0, 0.0, 0)
+            );
+            assert!(pig.damage(
+                damage_level_of!(game, &attack),
+                4.0,
+                Damage::of(DamageKind::Generic)
+            ));
+            assert_eq!(
+                (pig.health, pig.last_hurt, pig.invulnerable),
+                (6.0, 4.0, 20)
+            );
+            // Weaker and equal hits during immunity neither consult policy nor produce a denial.
+            for amount in [1.0, 4.0] {
+                assert!(!pig.damage(damage_level_of!(game, &attack), amount, melee));
+            }
+            assert_eq!(*log.lock().unwrap(), [(id as u128, true)]);
+            // The shooter is responsible for an added-damage arrow. A refused arrow leaves
+            // the hurt interval intact. Across the boundary only its excess damage lands.
+            attack.projectile = Some(225028);
+            let arrow = Damage {
+                kind: DamageKind::Arrow,
+                ..melee
+            };
+            assert!(!pig.damage(damage_level_of!(game, &attack), 6.0, arrow));
+            assert_eq!(
+                (pig.health, pig.last_hurt, pig.invulnerable),
+                (6.0, 4.0, 20)
+            );
+            pig.position.x = 3.0;
+            assert!(pig.damage(damage_level_of!(game, &attack), 6.0, arrow));
+            assert_eq!(
+                (pig.health, pig.last_hurt, pig.invulnerable),
+                (4.0, 6.0, 20)
+            );
+        });
+    });
+    assert_eq!(
+        *log.lock().unwrap(),
+        [(225026, true), (225026, true), (225026, false)]
+    );
+}
+
+#[test]
+#[ignore = "daily"]
 fn a_player_damage_permission_query_does_not_damage_its_target() {
     struct ProtectPig;
 
@@ -874,6 +957,7 @@ fn the_container_names_what_armor_took() {
 fn a_game_built_level_has_every_damage_hook() {
     with_game(|game| {
         let hooks = &game.damage_hooks;
+        assert!(hooks.target_pre.is_some());
         assert!(hooks.incoming.is_some() && hooks.pre.is_some() && hooks.post.is_some());
         assert!(hooks.knockback.is_some() && hooks.totem.is_some() && hooks.shield.is_some());
     });

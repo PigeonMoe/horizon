@@ -1322,6 +1322,39 @@ pub(super) fn invulnerability_check(
     invulnerable
 }
 
+fn target_damage_canceled(
+    mut level: DamageLevel<'_>,
+    hurting: Hurting<'_>,
+    position: [f64; 3],
+) -> bool {
+    if level.client_side() || !mod_api::__private::listened(mod_api::HookId::EntityDamageTargetPre)
+    {
+        return false;
+    }
+    let Some(dimension) = level.damage_dimension() else {
+        return false;
+    };
+    let attack = level.attack();
+    let (_, kind, source) = hurt_server_args(hurting, attack);
+    if source.direct == 0 && source.causing == 0 {
+        return false;
+    }
+    let responsible = (attack.attacker != 0
+        && (source.causing == attack.attacker || source.direct == attack.attacker))
+        .then_some(attack.policy_player.as_ref())
+        .flatten();
+    let mut veto = false;
+    HitLevel(level.reborrow()).native_entity_damage_target_pre(
+        dimension,
+        kind,
+        position,
+        true,
+        responsible,
+        &mut veto,
+    );
+    veto
+}
+
 /// `native_living_incoming_damage` for the damage code: whether it
 /// canceled the hit.
 pub(super) fn incoming_damage(
@@ -1330,35 +1363,16 @@ pub(super) fn incoming_damage(
     victim: Victim,
     container: &mut DamageContainer,
 ) -> bool {
+    if !matches!(hurting, Hurting::Mob(..))
+        && level.target_damage_canceled(hurting, victim.position)
+    {
+        return true;
+    }
     let regular = mod_api::__private::listened(mod_api::HookId::LivingIncomingDamage);
-    let protection = !level.client_side()
-        && mod_api::__private::listened(mod_api::HookId::EntityDamageTargetPre);
-    if !regular && !protection && !level.has_landing_impact() {
+    if !regular && !level.has_landing_impact() {
         return false;
     }
     let (entity, kind, source) = hurt_server_args(hurting, level.attack());
-    if protection
-        && (source.direct != 0 || source.causing != 0)
-        && let Some(dimension) = level.damage_dimension()
-    {
-        let attack = level.attack();
-        let responsible = (attack.attacker != 0
-            && (source.causing == attack.attacker || source.direct == attack.attacker))
-            .then_some(attack.policy_player.as_ref())
-            .flatten();
-        let mut veto = false;
-        HitLevel(level.reborrow()).native_entity_damage_target_pre(
-            dimension,
-            kind,
-            victim.position,
-            true,
-            responsible,
-            &mut veto,
-        );
-        if veto {
-            return true;
-        }
-    }
     if regular && let Ok(weapon) = level.attack().weapon_of(source.direct).try_into_api() {
         let mut canceled = false;
         let mut snapshot = (*container).try_into_api().expect("scalar damage snapshot");
@@ -1550,6 +1564,7 @@ pub(super) fn knockback(level: DamageLevel<'_>, pushed: Hurting<'_>, knock: &mut
 pub(super) const DAMAGE_HOOKS: DamageHooks = DamageHooks {
     invulnerable: Some(invulnerability_check),
     incoming: Some(incoming_damage),
+    target_pre: Some(target_damage_canceled),
     pre: Some(damage_pre),
     post: Some(damage_post),
     knockback: Some(knockback),

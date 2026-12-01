@@ -35,6 +35,7 @@ pub use attack::{damage_type, melee, mob_source, source_damage_type};
 /// What `LivingEntity.hurtServer` is about to hurt, for [`DamageHooks::incoming`], or
 /// `LivingEntity.knockback` to push, for [`DamageHooks::knockback`]: the entity and the
 /// hit's source.
+#[derive(Clone, Copy)]
 pub enum Hurting<'a> {
     /// A player, by its entity id.
     Player(i32, HurtSource<'a>),
@@ -58,6 +59,9 @@ pub struct DamageHooks {
     /// may change the container's new damage and post-attack invulnerability ticks; true
     /// cancels the hit.
     pub incoming: Option<fn(DamageLevel<'_>, Hurting<'_>, Victim, &mut DamageContainer) -> bool>,
+    /// Ask whether this entity-sourced hit may land. For ordinary mobs this runs after
+    /// their damage immunity and cooldown, before health, equipment or hurt state change.
+    pub target_pre: Option<fn(DamageLevel<'_>, Hurting<'_>, [f64; 3]) -> bool>,
     /// `native_living_damage_pre`: `LivingEntity.actuallyHurt` once armor and magic took their
     /// share of a hit, before the absorption hearts (`LivingDamageEvent.Pre`). It may change
     /// the new damage.
@@ -86,6 +90,7 @@ impl DamageHooks {
     pub const NONE: Self = Self {
         invulnerable: None,
         incoming: None,
+        target_pre: None,
         pre: None,
         post: None,
         knockback: None,
@@ -437,6 +442,12 @@ impl<'a> DamageLevel<'a> {
         if let Some(hook) = self.hooks.pre {
             hook(self.reborrow(), hurting, container);
         }
+    }
+    /// Whether a protection listener canceled the admitted hit on this target.
+    pub fn target_damage_canceled(&mut self, hurting: Hurting<'_>, position: [f64; 3]) -> bool {
+        self.hooks
+            .target_pre
+            .is_some_and(|hook| hook(self.reborrow(), hurting, position))
     }
     /// `LivingDamageEvent.Post` of the hit on `hurting` ([`DamageHooks::post`]; nothing without it).
     pub fn damage_post(&mut self, hurting: Hurting<'_>, container: &DamageContainer) {
