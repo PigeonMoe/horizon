@@ -119,6 +119,16 @@ impl BlockStates<'_> {
     pub fn replaceable(&self, state: BlockState) -> Option<bool> {
         self.backend?.block_state_replaceable(state)
     }
+    /// Whether this state blocks motion under the legacy material rules used by Paper.
+    /// None for an unknown state or a host without a game.
+    pub fn blocks_motion(&self, state: BlockState) -> Option<bool> {
+        self.backend?.block_state_blocks_motion(state)
+    }
+    /// Whether this state's block implements Minecraft's `Fallable` interface.
+    /// None for an unknown state or a host without a game.
+    pub fn is_fallable(&self, state: BlockState) -> Option<bool> {
+        self.backend?.block_state_is_fallable(state)
+    }
     /// How hard `state` is to break (`BlockBehaviour.Properties.destroyTime`, as
     /// `BlockState.getDestroySpeed` reads it): stone 1.5, obsidian 50, -1 for a block that
     /// can't be broken. None as for `replaceable`.
@@ -184,6 +194,8 @@ mod tests {
         let facts = Double.block_states();
         let state: BlockState = BlockStateRecord::new(crate::BlockKey(0), 0).into();
         assert_eq!(facts.replaceable(state), None);
+        assert_eq!(facts.blocks_motion(state), None);
+        assert_eq!(facts.is_fallable(state), None);
         assert_eq!(facts.destroy_speed(state), None);
         assert_eq!(facts.sound(state), None);
         assert_eq!(facts.has_block_entity(state), None);

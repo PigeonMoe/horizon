@@ -19,7 +19,7 @@ use std::sync::{
 
 const CRATE: &str = "placed_probe:crate";
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Notice {
     item: String,
     count: u32,
@@ -32,6 +32,7 @@ struct Notice {
 #[derive(Clone, Default)]
 struct Probe {
     notices: Arc<Mutex<Vec<Notice>>>,
+    global_notices: Arc<Mutex<Vec<Notice>>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -128,6 +129,41 @@ impl ItemPart for Probe {
 
 #[mod_api::__subscriptions]
 impl Hooks for Probe {
+    fn block_item_placed(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::BlockItemPlacedEvent<'_>,
+    ) {
+        assert_eq!(event.dimension, "minecraft:overworld");
+        let level = host.level(event.dimension).unwrap();
+        assert_eq!(level.block_state(host, event.pos), Some(event.state));
+        let item = event.stack.item().id(host);
+        if item == CRATE {
+            let entity = host.block_entity(level, event.pos).unwrap();
+            assert_eq!(
+                entity.data(host).unwrap().get(&"PlacedByPart".into()),
+                Some(&Tag::Byte(1)),
+                "the global listener runs after the item Part"
+            );
+            assert!(
+                event
+                    .stack
+                    .components()
+                    .unwrap()
+                    .as_nbt()
+                    .contains_key(&"minecraft:custom_name".into())
+            );
+        }
+        self.global_notices.lock().unwrap().push(Notice {
+            item,
+            count: event.stack.count(),
+            placer: event.placer.map(|player| player.uuid()),
+            pos: event.pos,
+            face: event.face,
+            click: event.click,
+        });
+    }
+
     fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
         let kind = r.block_entity_type("crate").blocks(&[CRATE]).build();
         r.block_entity_part(&kind, Crate).unwrap();
@@ -250,6 +286,7 @@ fn block_items_notify_after_setup_and_before_consumption() {
         probe.cancel.store(true, Ordering::SeqCst);
         place(game, [2, 64, 2], crate_stack());
         assert!(probe.notices.lock().unwrap().is_empty());
+        assert!(probe.global_notices.lock().unwrap().is_empty());
         assert_eq!(game.world.block(2, 64, 2), air);
         assert!(game.world.block_entities.get(&(2, 64, 2)).is_none());
         assert_eq!(game.held().unwrap().count, 3);
@@ -333,7 +370,17 @@ fn block_items_notify_after_setup_and_before_consumption() {
         place(game, [4, 64, 2], ItemStack::new("minecraft:stone", 2));
         assert_eq!(game.world.block(4, 64, 2), stone);
         assert_eq!(game.held().unwrap().count, 1);
-        assert_eq!(probe.notices.lock().unwrap().len(), 3);
+        let mut expected = probe.notices.lock().unwrap().clone();
+        assert_eq!(expected.len(), 3);
+        expected.push(Notice {
+            item: "minecraft:stone".into(),
+            count: 2,
+            placer: Some(123),
+            pos: [4, 64, 2],
+            face: mod_api::BlockFace::Up,
+            click: [4.25, 64.0, 2.75],
+        });
+        assert_eq!(*probe.global_notices.lock().unwrap(), expected);
     });
 }
 

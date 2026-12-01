@@ -20,7 +20,8 @@ Use the `ServerHost` and block-entity handles to copy stack data or link compani
 writes are not overwritten by the placement's stack-data application. The notice
 precedes level events and consumption and cannot cancel the placement. A refusal,
 placement failure or `entity_place` cancellation never fires it. Items without a
-subscribed Part cost one `item_listens` lookup and no stack conversion.
+subscribed Part do not dispatch this event. Mods that need every successful block-item
+placement can subscribe to the global `Hooks::block_item_placed` notice.
 "##]
     #[hook(
         side = "server",

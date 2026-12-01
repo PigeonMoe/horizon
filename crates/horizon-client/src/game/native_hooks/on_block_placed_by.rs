@@ -58,8 +58,13 @@ impl Game<'_> {
         self.fire_on_block_placed_by(call);
     }
 
-    /// Dispatch only for this stack's subscribers, without converting an
-    /// unobserved stack or constructing a placement event.
+    pub(in crate::game) fn native_block_item_placed(
+        &mut self,
+        call: super::fire::BlockItemPlacedCall<'_>,
+    ) {
+        self.fire_block_item_placed(call);
+    }
+
     pub(in crate::game) fn block_item_placed(
         &mut self,
         stack: &ItemStack,
@@ -67,18 +72,40 @@ impl Game<'_> {
         pos: BlockPos,
         ctx: &PlaceContext,
     ) {
-        if !mod_api::__private::item_listens(mod_api::HookId::OnBlockPlacedBy, &stack.item) {
+        if !self.native_authoritative() {
             return;
         }
-        // setPlacedBy (for example a jukebox) can change the state again.
+        let item = mod_api::__private::item_listens(mod_api::HookId::OnBlockPlacedBy, &stack.item);
+        let global = mod_api::__private::listened(mod_api::HookId::BlockItemPlaced);
+        if !item && !global {
+            return;
+        }
+        // Capture the successful vanilla placement before either listener can change the world.
         let state = self.world.block(pos.x, pos.y, pos.z);
-        self.native_on_block_placed_by(super::fire::OnBlockPlacedByCall {
-            stack,
-            placer,
-            pos: [pos.x, pos.y, pos.z],
-            state,
-            face: block_face(ctx.face),
-            click: [ctx.hit.x, ctx.hit.y, ctx.hit.z],
-        });
+        let dimension = self.dim.id();
+        let pos = [pos.x, pos.y, pos.z];
+        let face = block_face(ctx.face);
+        let click = [ctx.hit.x, ctx.hit.y, ctx.hit.z];
+        if item {
+            self.native_on_block_placed_by(super::fire::OnBlockPlacedByCall {
+                stack,
+                placer,
+                pos,
+                state,
+                face,
+                click,
+            });
+        }
+        if global {
+            self.native_block_item_placed(super::fire::BlockItemPlacedCall {
+                stack,
+                placer,
+                pos,
+                state,
+                dimension,
+                face,
+                click,
+            });
+        }
     }
 }

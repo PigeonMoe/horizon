@@ -284,7 +284,7 @@ not its type properties, so "partial" below means the vanilla answer is readable
 
 | Method | Verdict | Horizon | Notes |
 | --- | --- | --- | --- |
-| `onBlockPlacedBy(context, level, pos, state, placer, stack)` | Covered | `ItemPart::on_block_placed_by` (`hooks/on_block_placed_by.rs`, hook version 1) | Server notice with a `ServerHost`, the pre-shrink stack, optional player, primary position, final state and placement face/click. Fires once after stack block-entity data and `Block.setPlacedBy` companions exist, before level events and consumption, on player and dispenser block-item placement; a dispenser has no placer. Refused, failed and `entity_place`-canceled placements never notify. An item with no subscribed Part costs one lookup and no stack conversion. |
+| `onBlockPlacedBy(context, level, pos, state, placer, stack)` | Covered | `ItemPart::on_block_placed_by` (`hooks/on_block_placed_by.rs`, hook version 1) | Server notice with a `ServerHost`, the pre-shrink stack, optional player, primary position, final state and placement face/click. Fires once after stack block-entity data and `Block.setPlacedBy` companions exist, before level events and consumption, on player and dispenser block-item placement; a dispenser has no placer. Refused, failed and `entity_place`-canceled placements never notify. Global `Hooks::block_item_placed` follows the ItemPart notification and supplies the dimension and pre-consumption stack for every successful block-item placement. If neither is subscribed, the engine skips stack conversion. |
 
 With `HORIZON_TEST_RESOURCES` pointing to prepared 26.3 resources, the isolated Game regression
 places a custom block item, a two-part red bed and a dispenser's shulker box, and checks cancellation

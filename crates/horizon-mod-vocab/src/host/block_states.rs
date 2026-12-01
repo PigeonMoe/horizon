@@ -122,6 +122,16 @@ pub trait BlockStatesBackend {
     #[access(Metadata)]
     fn block_state_replaceable(&self, state: BlockState) -> Option<bool>;
     /// Side: both.
+    /// Whether this state blocks motion under the legacy material rules used by Paper.
+    /// None for an unknown state.
+    #[access(Metadata)]
+    fn block_state_blocks_motion(&self, state: BlockState) -> Option<bool>;
+    /// Side: both.
+    /// Whether the block implements Minecraft's `Fallable` interface.
+    /// None for an unknown state.
+    #[access(Metadata)]
+    fn block_state_is_fallable(&self, state: BlockState) -> Option<bool>;
+    /// Side: both.
     /// `BlockBehaviour.Properties.destroyTime`, as `BlockState.getDestroySpeed` reads it:
     /// stone 1.5, obsidian 50, bedrock -1 (it can't be broken). None for an unknown state.
     #[access(Metadata)]
