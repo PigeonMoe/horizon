@@ -231,7 +231,7 @@ impl Hooks for ProtectTerrain {
 fn explosion_block_cancellation_leaves_damage_intact_and_names_the_direct_source() {
     crate::game::in_own_process(
         "game::native_explosions_tests::explosion_block_cancellation_leaves_damage_intact_and_names_the_direct_source",
-        || {
+        || run_on_guest_stack(|| {
             crate::entry::install_client_hooks();
             let events = Arc::new(Mutex::new(TerrainEvents::default()));
             let mods = vec![ModEntry::new(
@@ -265,7 +265,7 @@ fn explosion_block_cancellation_leaves_damage_intact_and_names_the_direct_source
             let heard = events.lock().unwrap();
             assert_eq!(heard.origin, Some([10, 80, 10]));
             assert_eq!(heard.source, "minecraft:creeper");
-        },
+        }),
     );
 }
 

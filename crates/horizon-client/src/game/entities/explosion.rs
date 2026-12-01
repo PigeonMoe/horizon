@@ -5,7 +5,6 @@
 use super::{
     Game,
     entity::{Blast, Entity, EntityHandle, with_entity, with_entity_mut},
-    native_hooks::ExplosionBlocksCall,
 };
 use horizon_client::health::DamageLevel;
 use horizon_client::{
@@ -16,7 +15,7 @@ use horizon_core::{
     position::BlockPos,
     random::{LegacyRandom, RandomSource},
 };
-use mod_api::ExplosionStart;
+use mod_api::{ExplosionStart, __private::ExplosionBlocksCall};
 #[cfg(test)]
 use mod_api::ItemDrop;
 use std::{cmp::Ordering, collections::HashSet, io};
