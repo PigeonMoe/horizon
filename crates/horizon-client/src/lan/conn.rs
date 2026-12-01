@@ -1286,12 +1286,13 @@ fn serve_login(
             })
     });
     let premium = pending.is_none() && online.is_some();
-    let pigeon_auth_prompt = premium
-        && shared.config.pigeon_auth.as_ref().is_some_and(|config| {
-            matches!(
-                config.request("observe", &name, uuid, address.ip(), None),
-                Ok(pigeon_auth::Decision::Prompt)
-            )
+    let premium_setup = shared
+        .config
+        .pigeon_auth
+        .as_ref()
+        .filter(|_| premium)
+        .map_or_else(pigeon_auth::PremiumSetup::default, |config| {
+            pigeon_auth::PremiumSetup::observe(config, &name, uuid, address.ip())
         });
     let result = login_and_configure(
         &mut c,
@@ -1313,7 +1314,7 @@ fn serve_login(
                 counted,
                 expected.is_some() || returning.is_some(),
                 returning.and_then(|connection| connection.returning),
-                pigeon_auth_prompt,
+                premium_setup,
             );
             Ok(())
         }
@@ -2171,7 +2172,7 @@ fn play(
     counted: Option<super::Counted>,
     expected: bool,
     profile_return: Option<Arc<ReturnAuthorization>>,
-    pigeon_auth_prompt: bool,
+    premium_setup: pigeon_auth::PremiumSetup,
 ) {
     let Some(conn) = shared.next_id() else {
         shared.release(parts.uuid);
@@ -2205,7 +2206,7 @@ fn play(
         announced: parts.channels.announced.clone().unwrap_or_default(),
         viewed_levels: parts.channels.viewed_levels.answer(),
         menu_extra_rev: parts.channels.menu_extra_rev.revision(),
-        pigeon_auth_prompt,
+        pigeon_auth_prompt: premium_setup.can_set_password(),
         profile_return,
     };
     let required_pack = shared
@@ -2215,6 +2216,7 @@ fn play(
         .is_some_and(|p| p.required);
     let session = PlayConn {
         payload_sender: sender.clone(),
+        premium_setup,
         pigeon_auth_ip: address.ip(),
         pigeon_auth_last_attempt: None,
         payload_transport: parts.payload_transport,
@@ -2262,6 +2264,7 @@ fn play(
 /// A player's play state on its network thread.
 struct PlayConn {
     payload_sender: PlayerSender,
+    premium_setup: pigeon_auth::PremiumSetup,
     pigeon_auth_ip: std::net::IpAddr,
     pigeon_auth_last_attempt: Option<Instant>,
     payload_transport: Arc<Transport>,
@@ -2284,7 +2287,7 @@ struct PlayConn {
 }
 impl PlayConn {
     fn set_offline_password(&mut self, click: &cfg::CustomClickAction, now: Instant) {
-        if !self.payload_sender.pigeon_auth_prompt
+        if !self.premium_setup.can_set_password()
             || self
                 .pigeon_auth_last_attempt
                 .is_some_and(|last| now.duration_since(last) < Duration::from_secs(8))
@@ -2395,6 +2398,9 @@ impl io_pool::Session for PlayConn {
                 Verdict::Go
             }
             Ok(p) => {
+                if matches!(p, play::Serverbound::PlayerLoaded(_)) {
+                    self.premium_setup.player_loaded(now);
+                }
                 let p = match p {
                     play::Serverbound::CustomPayload(payload) => {
                         match crate::raw_payloads::Incoming::classify(
@@ -2468,6 +2474,17 @@ impl io_pool::Session for PlayConn {
     /// after the last was answered. The game thread times a client out
     /// ([`PlayerSender::timed_out`]).
     fn tick(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if !self.payload_transport.closed()
+            && self.premium_setup.tick(
+                now,
+                self.shared.config.pigeon_auth.as_ref(),
+                &self.name,
+                self.uuid,
+                self.pigeon_auth_ip,
+            )
+        {
+            pigeon_auth::show_setup(&self.payload_sender, None);
+        }
         self.payload_tick(now)
     }
     fn left(&mut self, reason: String) {
@@ -3920,6 +3937,7 @@ mod tests {
         };
         let lan = crate::lan::Lan::start_with(Arc::new(SyncData::empty()), config).unwrap();
         let mut c = PlayConn {
+            premium_setup: pigeon_auth::PremiumSetup::default(),
             pigeon_auth_ip: std::net::Ipv4Addr::LOCALHOST.into(),
             pigeon_auth_last_attempt: None,
             payload_sender: PlayerSender::disabled(),
@@ -4060,6 +4078,7 @@ mod tests {
         };
         let lan = crate::lan::Lan::start_with(Arc::new(SyncData::empty()), config).unwrap();
         let conn = |uuid: u128, pending: Option<i64>| PlayConn {
+            premium_setup: pigeon_auth::PremiumSetup::default(),
             pigeon_auth_ip: std::net::Ipv4Addr::LOCALHOST.into(),
             pigeon_auth_last_attempt: None,
             payload_sender: PlayerSender::disabled(),
@@ -4115,6 +4134,7 @@ mod tests {
         };
         let lan = crate::lan::Lan::start_with(Arc::new(SyncData::empty()), config).unwrap();
         let conn = |uuid: u128| PlayConn {
+            premium_setup: pigeon_auth::PremiumSetup::default(),
             pigeon_auth_ip: std::net::Ipv4Addr::LOCALHOST.into(),
             pigeon_auth_last_attempt: None,
             payload_sender: PlayerSender::disabled(),

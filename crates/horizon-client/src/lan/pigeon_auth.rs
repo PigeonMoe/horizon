@@ -8,6 +8,7 @@ use serde::Deserialize;
 use std::{
     collections::VecDeque,
     net::{IpAddr, SocketAddr},
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -166,6 +167,102 @@ impl Config {
             .map_err(|_| UNAVAILABLE)?;
         serde_json::from_reader(std::io::Read::take(response.into_reader(), 1024))
             .map_err(|_| UNAVAILABLE)
+    }
+}
+
+const PREMIUM_OBSERVE_RETRIES: u8 = 4;
+const PREMIUM_OBSERVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Setup is authorized only after the service confirms the verified profile has no password.
+#[derive(Default)]
+pub(super) enum PremiumSetup {
+    #[default]
+    Inactive,
+    Prompt,
+    AwaitingPlay,
+    Retry {
+        remaining: u8,
+        next: Instant,
+        response: Option<mpsc::Receiver<Result<Decision, Message>>>,
+    },
+}
+
+impl PremiumSetup {
+    /// The caller has already verified the profile with the session service.
+    pub(super) fn observe(config: &Config, name: &str, uuid: u128, ip: IpAddr) -> Self {
+        match config.request("observe", name, uuid, ip, None) {
+            Ok(Decision::Prompt) => Self::Prompt,
+            Ok(_) => Self::Inactive,
+            Err(_) => Self::AwaitingPlay,
+        }
+    }
+
+    pub(super) fn can_set_password(&self) -> bool {
+        matches!(self, Self::Prompt)
+    }
+
+    pub(super) fn player_loaded(&mut self, now: Instant) {
+        if matches!(self, Self::AwaitingPlay) {
+            *self = Self::Retry {
+                remaining: PREMIUM_OBSERVE_RETRIES,
+                next: now + PREMIUM_OBSERVE_INTERVAL,
+                response: None,
+            };
+        }
+    }
+
+    /// Poll without blocking the network thread. True delivers the one deferred dialog.
+    pub(super) fn tick(
+        &mut self,
+        now: Instant,
+        config: Option<&Arc<Config>>,
+        name: &str,
+        uuid: u128,
+        ip: IpAddr,
+    ) -> bool {
+        let Self::Retry {
+            remaining,
+            next,
+            response,
+        } = self
+        else {
+            return false;
+        };
+        if let Some(receiver) = response {
+            match receiver.try_recv() {
+                Ok(Ok(Decision::Prompt)) => {
+                    *self = Self::Prompt;
+                    return true;
+                }
+                Ok(Ok(_)) => {
+                    *self = Self::Inactive;
+                    return false;
+                }
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => *response = None,
+            }
+        }
+        if *remaining == 0 {
+            *self = Self::Inactive;
+            return false;
+        }
+        let Some(config) = config.filter(|_| now >= *next) else {
+            return false;
+        };
+        *remaining -= 1;
+        *next = now + PREMIUM_OBSERVE_INTERVAL;
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let (config, name) = (Arc::clone(config), name.to_owned());
+        if std::thread::Builder::new()
+            .name("pigeonauth-observe".into())
+            .spawn(move || {
+                let _ = sender.send(config.request("observe", &name, uuid, ip, None));
+            })
+            .is_ok()
+        {
+            *response = Some(receiver);
+        }
+        false
     }
 }
 
@@ -406,8 +503,54 @@ mod tests {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::{TcpListener, TcpStream},
-        sync::Arc,
     };
+
+    fn service_request(
+        listener: &TcpListener,
+        deadline: Instant,
+    ) -> (TcpStream, serde_json::Value) {
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "no PigeonAuth request received");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = Some(value.trim().parse().unwrap());
+            }
+        }
+        let mut body = vec![0; length.unwrap()];
+        reader.read_exact(&mut body).unwrap();
+        (stream, serde_json::from_slice(&body).unwrap())
+    }
+
+    fn service_reply(stream: &mut TcpStream, result: serde_json::Value) {
+        let result = result.to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{result}",
+            result.len()
+        )
+        .unwrap();
+    }
 
     #[test]
     fn verified_players_receive_a_dismissible_password_dialog_in_play() {
@@ -428,6 +571,93 @@ mod tests {
     }
 
     #[test]
+    fn an_unavailable_premium_observation_retries_once_at_a_time_after_world_load() {
+        let ip = std::net::Ipv4Addr::LOCALHOST.into();
+        let (name, uuid) = ("VerifiedFixture", 42);
+        for (status, should_prompt) in [("prompt", true), ("ready", false)] {
+            let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+            backend.set_nonblocking(true).unwrap();
+            let config = Arc::new(Config {
+                host: "offline.example.com".into(),
+                endpoint: format!("http://{}/v1/auth", backend.local_addr().unwrap()),
+                key: "test-key".into(),
+                agent: ureq::AgentBuilder::new().build(),
+            });
+            let (retry_seen, retry_received) = mpsc::channel();
+            let (reply, released) = mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let expected = serde_json::json!({
+                        "action": "observe", "name": name, "uuid": format!("{uuid:032x}"),
+                        "ip": "127.0.0.1", "password": null,
+                    });
+                    // The initial request waits for its one-second HTTP deadline.
+                    let (_unanswered, first) = service_request(&backend, deadline);
+                    assert_eq!(first, expected);
+                    let (mut retry, second) = service_request(&backend, deadline);
+                    assert_eq!(second, expected);
+                    retry_seen.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(3)).unwrap();
+                    assert!(matches!(backend.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+                    service_reply(&mut retry, serde_json::json!({"status": status}));
+                });
+
+                let mut setup = PremiumSetup::observe(&config, name, uuid, ip);
+                assert!(matches!(setup, PremiumSetup::AwaitingPlay));
+                let now = Instant::now();
+                let due = now + PREMIUM_OBSERVE_INTERVAL;
+                let mut offline = PremiumSetup::default();
+                offline.player_loaded(now);
+                assert!(!offline.tick(due, Some(&config), name, uuid, ip));
+                assert!(!offline.can_set_password());
+                assert!(!setup.tick(due, Some(&config), name, uuid, ip));
+                assert!(!setup.can_set_password());
+                setup.player_loaded(now);
+                assert!(!setup.tick(now, Some(&config), name, uuid, ip));
+                assert!(!setup.tick(due, Some(&config), name, uuid, ip));
+                retry_received.recv_timeout(Duration::from_secs(3)).unwrap();
+                setup.player_loaded(due);
+                assert!(!setup.tick(
+                    due + PREMIUM_OBSERVE_INTERVAL,
+                    Some(&config),
+                    name,
+                    uuid,
+                    ip
+                ));
+                assert!(matches!(setup, PremiumSetup::Retry {
+                    remaining, response: Some(_), ..
+                } if remaining == PREMIUM_OBSERVE_RETRIES - 1));
+                assert!(!setup.can_set_password());
+                reply.send(()).unwrap();
+
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let prompted = loop {
+                    let prompted = setup.tick(due, Some(&config), name, uuid, ip);
+                    if !matches!(setup, PremiumSetup::Retry { .. }) {
+                        break prompted;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "the recovered sidecar did not answer"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+                assert_eq!(prompted, should_prompt);
+                assert_eq!(setup.can_set_password(), should_prompt);
+                setup.player_loaded(due);
+                assert!(!setup.tick(
+                    due + PREMIUM_OBSERVE_INTERVAL,
+                    Some(&config),
+                    name,
+                    uuid,
+                    ip
+                ));
+            });
+        }
+    }
+
+    #[test]
     fn offline_player_stays_out_of_the_world_until_register_then_login() {
         let backend = TcpListener::bind("127.0.0.1:0").unwrap();
         let auth = Config {
@@ -443,33 +673,7 @@ mod tests {
                 backend.set_nonblocking(true).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(10);
                 for i in 0..4 {
-                    let mut stream = loop {
-                        match backend.accept() {
-                            Ok((stream, _)) => break stream,
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                assert!(Instant::now() < deadline, "no PigeonAuth request received");
-                                std::thread::sleep(Duration::from_millis(10));
-                            }
-                            Err(error) => panic!("accept: {error}"),
-                        }
-                    };
-                    stream.set_nonblocking(false).unwrap();
-                    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-                    let mut reader = BufReader::new(&mut stream);
-                    let mut length = None;
-                    loop {
-                        let mut line = String::new();
-                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-                        if line == "\r\n" { break; }
-                        if let Some((name, value)) = line.split_once(':')
-                            && name.eq_ignore_ascii_case("content-length")
-                        {
-                            length = Some(value.trim().parse().unwrap());
-                        }
-                    }
-                    let mut body = vec![0; length.unwrap()];
-                    reader.read_exact(&mut body).unwrap();
-                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let (mut stream, request) = service_request(&backend, deadline);
                     let result = match i {
                         0 => {
                             assert_eq!(request["action"], "begin");
@@ -481,11 +685,15 @@ mod tests {
                         }
                         _ => {
                             assert_eq!(request["action"], "verify");
-                            let status = if request["password"] == "my-test-password" { "ready" } else { "bad_password" };
+                            let status = if request["password"] == "my-test-password" {
+                                "ready"
+                            } else {
+                                "bad_password"
+                            };
                             serde_json::json!({"status":status})
                         }
-                    }.to_string();
-                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{result}", result.len()).unwrap();
+                    };
+                    service_reply(&mut stream, result);
                 }
             });
             let config = NetConfig {
