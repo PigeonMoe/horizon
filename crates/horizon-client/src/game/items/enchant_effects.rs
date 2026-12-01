@@ -668,12 +668,11 @@ impl Game<'_> {
                 source: attributed.then_some(wielder),
                 owner: attributed.then_some(wielder),
             };
-            let _ = self.wind_burst(
-                feet,
-                radius,
-                knockback,
-                super::wind::Source::WIND_BURST.with_cause(cause),
-            );
+            let mut source = super::wind::Source::WIND_BURST.with_cause(cause);
+            if attributed {
+                source = source.with_direct("minecraft:player", feet);
+            }
+            let _ = self.wind_burst(feet, radius, knockback, source);
         }
     }
     /// `EnchantmentHelper.doPostAttackEffects`' `VICTIM` loop after the mob

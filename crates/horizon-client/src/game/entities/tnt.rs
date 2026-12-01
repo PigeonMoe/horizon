@@ -510,6 +510,7 @@ impl Game<'_> {
         }
         let t = &mut self.tnts[i];
         if t.fuse <= 0 {
+            let position = [t.position.x, t.position.y, t.position.z];
             let center = [
                 t.position.x,
                 t.position.y + PrimedTnt::SIZE * 0.0625,
@@ -545,7 +546,8 @@ impl Game<'_> {
                     super::explosion::ExplosionSource::default()
                         .with_silence(silent)
                         .with_portal_proof(used_portal)
-                        .with_entity(id, "minecraft:tnt"),
+                        .with_entity(id, "minecraft:tnt")
+                        .with_block_event_position(position),
                 )
             });
             self.combat.blast_owner = None;

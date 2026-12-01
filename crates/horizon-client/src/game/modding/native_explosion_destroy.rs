@@ -54,13 +54,25 @@ impl Game<'_> {
         };
         let id = source.map(|(id, _)| id);
         let interaction = self.native_blast_interaction(interaction, id);
+        let direct = if self.listens_to_explosion_blocks() {
+            id.and_then(|id| self.explosion_block_entity(id))
+        } else {
+            None
+        };
         // The blast's source and cause, as `native_explode` sets them, and the enclosing
         // blast's put back after.
         let outer = self.take_blast_state();
         if let Some((id, target)) = source {
             self.attribute_native_blast(id, target);
         }
-        let destroyed = self.destroy_listed_blocks(positions, center, radius, fire, interaction);
+        let destroyed = self.destroy_listed_blocks(
+            positions,
+            center,
+            radius,
+            fire,
+            interaction,
+            direct.as_ref().map(|(kind, pos)| (kind.as_str(), *pos)),
+        );
         self.restore_blast_state(outer);
         Ok(destroyed)
     }
@@ -96,6 +108,9 @@ impl Game<'_> {
         } else {
             let mut targets = listed_positions(positions);
             self.filter_explosion_targets(center, &mut targets);
+            if self.dispatch_explosion_block_list(center, None, &mut targets) {
+                targets.clear();
+            }
             targets
         };
         self.restore_blast_state(outer);
@@ -123,6 +138,7 @@ impl Game<'_> {
         radius: f32,
         fire: bool,
         interaction: super::explosion::BlockInteraction,
+        direct: Option<(&str, [f64; 3])>,
     ) -> u32 {
         let damage_type =
             super::creatures::damage_type(DamageKind::Explosion, self.blast_attacker().is_some());
@@ -140,8 +156,8 @@ impl Game<'_> {
             (min_y..max_y).contains(&p[1])
                 && self.world.chunks.contains_key(&(p[0] >> 4, p[2] >> 4))
         });
-        match self.explosion_block_step(&mut targets, radius, interaction, fire, &start) {
-            Ok(hit) => hit as u32,
+        match self.explosion_block_step(&mut targets, interaction, &start, direct) {
+            Ok((hit, _)) => hit as u32,
             Err(error) => {
                 log::warn!("explosion_destroy_blocks: {error}");
                 0

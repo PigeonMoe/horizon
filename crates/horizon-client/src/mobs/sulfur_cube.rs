@@ -1235,6 +1235,7 @@ pub fn tick_fuse(m: &mut Mob, events: &mut Vec<MobEvent>) {
                 power,
                 m.species(),
                 m.silent,
+                m.position.components(),
             ));
         }
         m.removed = true;

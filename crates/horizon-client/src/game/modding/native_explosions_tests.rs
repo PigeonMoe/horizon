@@ -11,9 +11,9 @@ use horizon_core::{
     position::{BlockPos, ChunkPos},
 };
 use mod_api::{
-    EntityRef, ExplodeError, ExplosionCalculator, ExplosionDetonateEvent, ExplosionInteraction,
-    ExplosionSettings, ExplosionStartEvent, Flow, Hooks, LevelRandomHost, LivingDamagePostEvent,
-    LivingDeathEvent, ModEntry, ServerHost,
+    EntityRef, ExplodeError, ExplosionBlocksEvent, ExplosionCalculator, ExplosionDetonateEvent,
+    ExplosionInteraction, ExplosionSettings, ExplosionStartEvent, Flow, Hooks, LevelRandomHost,
+    LivingDamagePostEvent, LivingDeathEvent, ModEntry, ServerHost,
     wire::{Reader, Writer},
 };
 use std::sync::{Arc, Mutex};
@@ -189,6 +189,84 @@ fn mob(game: &mut Game<'_>, id: u32, kind: &str, at: Vec3, health: f32) {
     mob.on_ground = true;
     mob.health = health;
     game.mobs.push(mob);
+}
+
+#[derive(Default)]
+struct TerrainEvents {
+    damaged: Vec<i64>,
+    blocks: Vec<[i32; 3]>,
+    origin: Option<[i32; 3]>,
+    source: String,
+}
+
+struct ProtectTerrain(Arc<Mutex<TerrainEvents>>);
+
+#[mod_api::__subscriptions]
+impl Hooks for ProtectTerrain {
+    fn living_damage_post(
+        &self,
+        _: &mut dyn LevelRandomHost,
+        event: &mut LivingDamagePostEvent<'_>,
+    ) {
+        self.0.lock().unwrap().damaged.push(i64::from(event.entity));
+    }
+
+    fn explosion_blocks(&self, _: &mut dyn ServerHost, event: &mut ExplosionBlocksEvent<'_>) -> Flow {
+        let mut heard = self.0.lock().unwrap();
+        assert!(heard.damaged.contains(&41));
+        assert!(!event.blocks.is_empty());
+        assert!(event.blocks.iter().all(|block| block[1] == 79));
+        assert!(event.local_second < 24 * 60 * 60);
+        assert!(event.entity_source);
+        assert_eq!(event.dimension, "minecraft:overworld");
+        heard.blocks = std::mem::take(event.blocks);
+        heard.origin = Some(event.origin);
+        heard.source = event.source_id.to_owned();
+        Flow::Cancel
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn explosion_block_cancellation_leaves_damage_intact_and_names_the_direct_source() {
+    crate::game::in_own_process(
+        "game::native_explosions_tests::explosion_block_cancellation_leaves_damage_intact_and_names_the_direct_source",
+        || {
+            crate::entry::install_client_hooks();
+            let events = Arc::new(Mutex::new(TerrainEvents::default()));
+            let mods = vec![ModEntry::new(
+                "protect-terrain",
+                Box::new(ProtectTerrain(events.clone())),
+            )];
+            mod_platform::testing::with_mods(mods.into(), || {
+                with_game(|game| {
+                    floor(game);
+                    mob(
+                        game,
+                        42,
+                        "minecraft:creeper",
+                        Vec3::new(10.5, 80.0, 10.5),
+                        20.0,
+                    );
+                    mob(
+                        game,
+                        41,
+                        "minecraft:zombie",
+                        Vec3::new(7.0, 80.0, 4.5),
+                        20.0,
+                    );
+                    let mut blast = Blast::at([4.5, 80.0, 4.5], 3.0);
+                    blast.source = game.entity(42);
+                    assert!(blast.source.is_some());
+                    explode(game, Via::Native, blast, Ok(()));
+                    assert_eq!(stone(game), 256);
+                });
+            });
+            let heard = events.lock().unwrap();
+            assert_eq!(heard.origin, Some([10, 80, 10]));
+            assert_eq!(heard.source, "minecraft:creeper");
+        },
+    );
 }
 
 /// What `living_death` heard: the dying entity, the damage type and the causing entity.

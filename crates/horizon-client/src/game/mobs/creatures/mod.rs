@@ -2624,7 +2624,7 @@ impl Game<'_> {
                 } => {
                     self.spawn_creeper_cloud(at, effects, hidden, ambient, color);
                 }
-                MobEvent::Explode(at, radius, species, silent) => {
+                MobEvent::Explode(at, radius, species, silent, position) => {
                     // The exploding mob causes the damage (Creeper.explodeCreeper).
                     let noted = self.combat.explosion_source.is_some();
                     let source_mob = self.combat.explosion_source.or_else(|| {
@@ -2646,30 +2646,25 @@ impl Game<'_> {
                                 .get(&id)
                                 .is_some_and(|p| p.cooldown > 0)
                         });
-                    self.combat.explosion_cause = match species {
+                    let kind = match species {
                         Species::Creeper => Some("minecraft:creeper"),
                         Species::Wither => Some("minecraft:wither"),
                         Species::SulfurCube => Some("minecraft:sulfur_cube"),
                         _ => None,
-                    }
-                    .map(|kind| horizon_client::advancements::EntityView {
-                        kind: kind.into(),
-                        position: at,
-                        ..Default::default()
-                    });
-                    // Only a creeper or a wither empties the hives it blows up.
-                    // The creeper is already gone from the list, so the event
-                    // carries its kind. A sulfur cube's blast is TNT's.
+                    };
+                    self.combat.explosion_cause =
+                        kind.map(|kind| horizon_client::advancements::EntityView {
+                            kind: kind.into(),
+                            position: at,
+                            ..Default::default()
+                        });
+                    // The mob may be gone by the time we dispatch the block event.
                     let mut source =
                         super::explosion::ExplosionSource::default().with_silence(silent);
-                    if let Some(id) = source_mob
-                        && matches!(species, Species::Creeper | Species::Wither)
-                    {
-                        let kind = match species {
-                            Species::Creeper => "minecraft:creeper",
-                            _ => "minecraft:wither",
-                        };
-                        source = source.with_entity(id, kind);
+                    if let (Some(id), Some(kind)) = (source_mob, kind) {
+                        source = source
+                            .with_entity(id, kind)
+                            .with_block_event_position(position);
                     }
                     let result = match species {
                         Species::Creeper | Species::Wither => self.with_hive_emptying_blast(|g| {
@@ -6338,6 +6333,7 @@ impl Game<'_> {
                     super::explosion::ExplosionSource::default()
                         .with_silence(self.entity_silent(p.id))
                         .with_entity(p.id, "minecraft:fireball")
+                        .with_block_event_position(p.position.components())
                         .with_projectile_player(projectile_player),
                 );
                 self.combat.explosion_direct = None;

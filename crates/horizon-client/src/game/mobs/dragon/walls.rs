@@ -107,6 +107,13 @@ impl Game<'_> {
         {
             self.filter_explosion_targets(center, &mut blocks);
         }
+        if self.dispatch_explosion_block_list(
+            center,
+            Some(("minecraft:ender_dragon", center)),
+            &mut blocks,
+        ) {
+            return (in_wall, false);
+        }
         let mut broke = false;
         for [x, y, z] in blocks {
             broke |= self.with_level(|behaviours, level, ticks| {

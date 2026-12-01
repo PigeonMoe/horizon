@@ -406,6 +406,7 @@ pub fn creeper_tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
             radius,
             m.species(),
             m.silent,
+            m.position.components(),
         ));
         // Creeper.spawnLingeringCloud: the effects it has make a cloud where it stood, after the
         // blast. A hidden effect (`hideParticles`) takes no part in the cloud's colour.

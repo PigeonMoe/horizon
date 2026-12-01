@@ -397,7 +397,13 @@ fn a_creeper_blast_primes_tnt_with_the_creeper_as_its_owner() {
             in_water: false,
             kind: "minecraft:creeper".into(),
         },
-        MobEvent::Explode([8.5, 64.0, 8.5], 3.0, Species::Creeper, false),
+        MobEvent::Explode(
+            [8.5, 64.0, 8.5],
+            3.0,
+            Species::Creeper,
+            false,
+            [8.5, 64.0, 8.5],
+        ),
     ])
     .unwrap();
     assert_eq!(game.tnts.len(), 1, "the blast primed the TNT block");

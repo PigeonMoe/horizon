@@ -5,6 +5,7 @@
 use super::{
     Game,
     entity::{Blast, Entity, EntityHandle, with_entity, with_entity_mut},
+    native_hooks::ExplosionBlocksCall,
 };
 use horizon_client::health::DamageLevel;
 use horizon_client::{
@@ -177,6 +178,8 @@ pub(super) struct ExplosionSource {
     pub(super) portal_proof: bool,
     /// The entity that exploded and its kind (`Explosion.getDirectSourceEntity`), when known.
     entity: Option<(u32, &'static str)>,
+    /// Position of a direct entity that no longer has a live handle.
+    block_event_position: Option<[f64; 3]>,
     /// The player owning the direct projectile, for protection of the blast's targets.
     projectile_player: Option<i32>,
 }
@@ -191,6 +194,10 @@ impl ExplosionSource {
     }
     pub(super) fn with_entity(mut self, id: u32, kind: &'static str) -> Self {
         self.entity = Some((id, kind));
+        self
+    }
+    pub(super) fn with_block_event_position(mut self, position: [f64; 3]) -> Self {
+        self.block_event_position = Some(position);
         self
     }
     pub(super) fn with_projectile_player(mut self, player: Option<i32>) -> Self {
@@ -1845,7 +1852,34 @@ impl Game<'_> {
         );
         self.combat.blast_hit_list = outer;
         self.combat.blast_hit_ids = outer_ids;
-        self.explosion_block_step(&mut targets, radius, interaction, fire, &start)?;
+        let direct = if interaction != BlockInteraction::Keep && self.listens_to_explosion_blocks()
+        {
+            let id = source
+                .entity
+                .map(|(id, _)| id)
+                .or(self.combat.explosion_direct)
+                .or(self
+                    .combat
+                    .explosion_source
+                    .filter(|_| self.combat.explosion_source_named));
+            match (source.entity, source.block_event_position) {
+                (Some((_, kind)), Some(position)) => Some((kind.to_owned(), position)),
+                _ => id
+                    .and_then(|id| self.explosion_block_entity(id))
+                    .or_else(|| source.entity.map(|(_, kind)| (kind.to_owned(), center))),
+            }
+        } else {
+            None
+        };
+        let (_, cancelled) = self.explosion_block_step(
+            &mut targets,
+            interaction,
+            &start,
+            direct.as_ref().map(|(kind, pos)| (kind.as_str(), *pos)),
+        )?;
+        if cancelled {
+            return Ok(());
+        }
         let effects = self.blast_effects();
         if !source.silent {
             let pitch = (1.0 + (client_float() - client_float()) * 0.2) * 0.7;
@@ -1891,6 +1925,74 @@ impl Game<'_> {
             self.mob_poof(id);
         }
     }
+    pub(in crate::game) fn listens_to_explosion_blocks(&self) -> bool {
+        self.native_authoritative()
+            && mod_api::__private::listened(mod_api::HookId::ExplosionBlocks)
+    }
+
+    pub(in crate::game) fn explosion_block_entity(&self, id: u32) -> Option<(String, [f64; 3])> {
+        let target = self.native_entity_target(self.entity(id)?)?;
+        let kind = self.target_type(target);
+        (!kind.is_empty()).then_some((kind, self.target_position(target)?))
+    }
+
+    pub(in crate::game) fn shuffle_explosion_blocks(&mut self, targets: &mut [[i32; 3]]) {
+        // Util.shuffle(list, level.random).
+        for i in (2..=targets.len()).rev() {
+            let swap = self.world.random.next_int_bound(i as i32).unwrap_or(0) as usize;
+            targets.swap(i - 1, swap);
+        }
+    }
+
+    /// `ServerExplosion.interactWithBlocks` makes its event list from the
+    /// shuffled positions in reverse order, skipping blocks now made of air.
+    pub(in crate::game) fn explosion_block_phase(
+        &mut self,
+        center: [f64; 3],
+        direct: Option<(&str, [f64; 3])>,
+        blocks: &mut Vec<[i32; 3]>,
+    ) -> bool {
+        if !self.listens_to_explosion_blocks() {
+            return false;
+        }
+        blocks.retain(|[x, y, z]| !self.res.facts().is_air(self.world.block(*x, *y, *z)));
+        blocks.reverse();
+        self.dispatch_explosion_block_list(center, direct, blocks)
+    }
+
+    /// Synthetic block explosions and the dragon's wall batches supply
+    /// their own ordering; ordinary blasts build theirs in the block phase.
+    pub(in crate::game) fn dispatch_explosion_block_list(
+        &mut self,
+        center: [f64; 3],
+        direct: Option<(&str, [f64; 3])>,
+        blocks: &mut Vec<[i32; 3]>,
+    ) -> bool {
+        if !self.listens_to_explosion_blocks() {
+            return false;
+        }
+        use chrono::Timelike;
+        let block;
+        let (source_id, origin) = if let Some((kind, position)) = direct {
+            (kind, position.map(|v| v.floor() as i32))
+        } else {
+            let [x, y, z] = center.map(|v| v.floor() as i32);
+            block = self.res.facts().get(self.world.block(x, y, z)).name.clone();
+            (&*block, [x, y, z])
+        };
+        let mut cancel = false;
+        self.native_explosion_blocks(ExplosionBlocksCall {
+            dimension: self.dim.id(),
+            source_id,
+            entity_source: direct.is_some(),
+            origin,
+            local_second: chrono::Local::now().num_seconds_from_midnight(),
+            blocks,
+            cancel: &mut cancel,
+        });
+        cancel
+    }
+
     /// `BlockBehaviour.onExplosionHit` (TNT: `wasExploded` primes a short fuse).
     /// The blast's block step on `targets` (`ServerExplosion.explode` from
     /// `interactWithBlocks` to `createFire`): a trigger blast works the
@@ -1898,33 +2000,34 @@ impl Game<'_> {
     /// random and hits each, its drops merged across all of them and popped
     /// after the last; then, with `fire`, a third of the cells left air above
     /// a solid block catch fire, whatever the interaction. The number of
-    /// blocks hit: the ones that were not air when their turn came.
+    /// blocks hit: the ones that were not air when their turn came. Reports
+    /// whether a listener cancelled the block phase after damage.
     pub(super) fn explosion_block_step(
         &mut self,
-        targets: &mut [[i32; 3]],
-        radius: f32,
+        targets: &mut Vec<[i32; 3]>,
         interaction: BlockInteraction,
-        fire: bool,
         start: &ExplosionStart<'_>,
-    ) -> Result<usize> {
+        direct: Option<(&str, [f64; 3])>,
+    ) -> Result<(usize, bool)> {
         let mut hit = 0;
-        if interaction == BlockInteraction::Trigger {
+        let cancelled = if interaction != BlockInteraction::Keep {
+            self.shuffle_explosion_blocks(targets);
+            self.explosion_block_phase(start.center, direct, targets)
+        } else {
+            false
+        };
+        if !cancelled && interaction == BlockInteraction::Trigger {
             self.explosion_trigger_blocks(targets)?;
-        } else if interaction != BlockInteraction::Keep {
-            // Util.shuffle(list, level.random)
-            for i in (2..=targets.len()).rev() {
-                let swap = self.world.random.next_int_bound(i as i32).unwrap_or(0) as usize;
-                targets.swap(i - 1, swap);
-            }
+        } else if !cancelled && interaction != BlockInteraction::Keep {
             let mut drops = ExplosionDrops::default();
             for &pos in targets.iter() {
-                if self.explosion_hit_block(pos, radius, interaction, start, &mut drops)? {
+                if self.explosion_hit_block(pos, start.radius, interaction, start, &mut drops)? {
                     hit += 1;
                 }
             }
             self.spawn_explosion_drops(drops);
         }
-        if fire {
+        if start.fire {
             // BlockIgniteEvent uses the direct entity, so a projectile or primed TNT
             // must not inherit its owner's player permissions.
             let player = start
@@ -1953,7 +2056,7 @@ impl Game<'_> {
                 }
             }
         }
-        Ok(hit)
+        Ok((hit, cancelled))
     }
     fn explosion_hit_block(
         &mut self,

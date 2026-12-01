@@ -1986,9 +1986,9 @@ pub enum MobEvent {
         /// (`getKillCredit` finds the source during its own explosion).
         kind: String,
     },
-    /// The centre, the radius and the kind of the mob blowing up (it may be
-    /// gone from the list by the time the blast is handled), and its `Silent`.
-    Explode([f64; 3], f32, Species, bool),
+    /// The centre, radius, species, `Silent`, and actual position of the
+    /// exploding mob, which may already be removed when the blast is handled.
+    Explode([f64; 3], f32, Species, bool, [f64; 3]),
     /// `Creeper.spawnLingeringCloud`, right after its `Explode`: an `AreaEffectCloud` at the
     /// creeper with its active effects `(id, remaining ticks, amplifier)`, in their mixed colour.
     LingeringCloud {

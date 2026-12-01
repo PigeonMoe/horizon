@@ -19,7 +19,7 @@ use horizon_core::{
     random::RandomSource,
 };
 use horizon_world::level::PlayerContext;
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 /// `WindCharge.RADIUS` and the knockback multiplier of its damage calculator.
 const PLAYER_RADIUS: f32 = 1.2;
@@ -74,7 +74,6 @@ const WIND_CHARGE_BURST: &str = "minecraft:entity.wind_charge.wind_burst";
 /// whether it is a wind charge (`ServerPlayer.onExplosionHit`'s fall), whether
 /// a mob is the indirect source (`VehicleEntity.ignoreExplosion`), and whether
 /// the source is silent (`ServerLevel.explode`'s `playSound`).
-#[derive(Clone, Copy)]
 pub(super) struct Source {
     sound: &'static str,
     breeze: bool,
@@ -82,6 +81,8 @@ pub(super) struct Source {
     mob: bool,
     silent: bool,
     pub(super) cause: BurstCause,
+    // A charge or dying bearer may be gone by the time a guest's burst is flushed.
+    direct: Option<(Cow<'static, str>, [f64; 3])>,
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct BurstCause {
@@ -92,6 +93,16 @@ pub(super) struct BurstCause {
 impl Source {
     pub(super) fn with_cause(self, cause: BurstCause) -> Self {
         Self { cause, ..self }
+    }
+    pub(super) fn with_direct(
+        self,
+        kind: impl Into<Cow<'static, str>>,
+        position: [f64; 3],
+    ) -> Self {
+        Self {
+            direct: Some((kind.into(), position)),
+            ..self
+        }
     }
     /// `WindCharge.explode` and `BreezeWindCharge.explode`: the charge itself
     /// is the source, and a breeze's charge's indirect source is its breeze.
@@ -106,6 +117,7 @@ impl Source {
             wind_charge: !breeze,
             mob: breeze,
             silent,
+            direct: None,
             cause: BurstCause {
                 source: None,
                 owner: None,
@@ -122,6 +134,7 @@ impl Source {
             wind_charge: false,
             mob: !player,
             silent,
+            direct: None,
             cause: BurstCause {
                 source: None,
                 owner: None,
@@ -136,6 +149,7 @@ impl Source {
         wind_charge: false,
         mob: false,
         silent: false,
+        direct: None,
         cause: BurstCause {
             source: None,
             owner: None,
@@ -291,10 +305,9 @@ impl Game<'_> {
             center,
             radius,
             knockback,
-            Source {
-                cause,
-                ..Source::charge(breeze, silent)
-            },
+            Source::charge(breeze, silent)
+                .with_cause(cause)
+                .with_direct(p.kind.id(), [p.position.x, p.position.y, p.position.z]),
         );
         self.creatures.wind_source = None;
         burst
@@ -497,7 +510,7 @@ impl Game<'_> {
         center: [f64; 3],
         radius: f32,
         multiplier: f32,
-        src: Source,
+        src: &Source,
         blocks: &[[i32; 3]],
     ) -> Vec<(u32, [f64; 3])> {
         // ServerExplosion.shouldAffectBlocklikeEntities
@@ -627,7 +640,7 @@ impl Game<'_> {
         center: [f64; 3],
         radius: f32,
         multiplier: f32,
-        src: Source,
+        src: &Source,
         blocks: &[[i32; 3]],
     ) -> Option<[f64; 3]> {
         if self.spectator() {
@@ -742,23 +755,32 @@ impl Game<'_> {
         let ctx = horizon_client::sculk::Context::default();
         self.post_game_event("minecraft:explode", center, ctx);
         let mut targets = self.wind_positions(center, radius);
-        let pushed = self.wind_knockback(center, radius, multiplier, src, &targets);
+        let pushed = self.wind_knockback(center, radius, multiplier, &src, &targets);
         self.wind_burst_knockback(center, radius, multiplier, &targets);
-        let block_count = targets.len();
-        // Explosion.canTriggerBlocks: a breeze's charge needs mob griefing.
-        if !src.breeze
+        let mut block_count = targets.len();
+        // A breeze's charge needs mob griefing to activate blocks. Paper still
+        // fires its block-list event through ServerExplosion.interactWithBlocks.
+        let can_trigger = !src.breeze
             || self
                 .ui
                 .rules
-                .bool_at(horizon_client::gamerules::vanilla::MOB_GRIEFING)
-        {
-            // Util.shuffle(list, level.random)
-            for i in (2..=targets.len()).rev() {
-                let swap = self.world.random.next_int_bound(i as i32).unwrap_or(0) as usize;
-                targets.swap(i - 1, swap);
+                .bool_at(horizon_client::gamerules::vanilla::MOB_GRIEFING);
+        let paper_block_event = self.listens_to_explosion_blocks();
+        if can_trigger || paper_block_event {
+            self.shuffle_explosion_blocks(&mut targets);
+            if can_trigger {
+                let dimension = self.dim.id();
+                self.native_wind_burst(dimension, center, &mut targets);
             }
-            let dimension = self.dim.id();
-            self.native_wind_burst(dimension, center, &mut targets);
+            let direct = src.direct.as_ref().map(|(kind, at)| (kind.as_ref(), *at));
+            if self.explosion_block_phase(center, direct, &mut targets) {
+                return Ok(());
+            }
+            if paper_block_event {
+                block_count = targets.len();
+            }
+        }
+        if can_trigger {
             for pos in targets {
                 self.wind_trigger_block(pos)?;
             }
@@ -794,12 +816,7 @@ impl Game<'_> {
     /// is not a wind charge's burst (a mod's `ExplosionInteraction::Trigger`):
     /// the blocks, shuffled, react and none breaks. `canTriggerBlocks`: with a
     /// breeze's charge as the source they react only under mob griefing.
-    pub(super) fn explosion_trigger_blocks(&mut self, targets: &mut [[i32; 3]]) -> Result<()> {
-        // Util.shuffle(list, level.random)
-        for i in (2..=targets.len()).rev() {
-            let swap = self.world.random.next_int_bound(i as i32).unwrap_or(0) as usize;
-            targets.swap(i - 1, swap);
-        }
+    pub(super) fn explosion_trigger_blocks(&mut self, targets: &[[i32; 3]]) -> Result<()> {
         let breeze = self.combat.explosion_source.is_some_and(|id| {
             self.creatures
                 .projectiles

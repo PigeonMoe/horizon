@@ -491,21 +491,24 @@ impl Game<'_> {
             let r = random.unwrap_or(&mut self.world.random);
             let radius = 3.0 + r.next_float() * 2.0;
             // WindChargedMobEffect: the bearer bursts, a living source.
-            let bearer = if player {
+            let source_id = if player {
                 Some(self.own_entity_id() as u32)
             } else {
                 entity
             };
             let cause = super::wind::BurstCause {
-                source: bearer,
-                owner: bearer,
+                source: source_id,
+                owner: source_id,
             };
-            let _ = self.wind_burst(
-                center,
-                radius,
-                1.0,
-                super::wind::Source::wind_charged(player, silent).with_cause(cause),
-            );
+            let source = super::wind::Source::wind_charged(player, silent).with_cause(cause);
+            let position = [feet.x, feet.y, feet.z];
+            let source = match bearer {
+                Some((_, kind)) => {
+                    source.with_direct(horizon_client::command::args::normalize(kind), position)
+                }
+                None => source.with_direct("minecraft:player", position),
+            };
+            let _ = self.wind_burst(center, radius, 1.0, source);
         }
     }
     /// `WeavingMobEffect.spawnCobwebsRandomlyAround`: two or three cobwebs in
