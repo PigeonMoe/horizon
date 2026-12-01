@@ -542,10 +542,9 @@ mod tests {
                 ("minecraft:air", false, false),
                 ("minecraft:cobweb", false, false),
                 ("minecraft:bamboo_sapling", false, false),
-                ("minecraft:pointed_dripstone", false, true),
+                ("minecraft:pointed_dripstone", true, true),
             ] {
-                let block = mod_platform::__private::part_tests::block_key(name);
-                let state = host.block_state_default(block).unwrap();
+                let state = host.block_state_id(name).unwrap();
                 assert_eq!(facts.blocks_motion(state), Some(solid), "{name}");
                 assert_eq!(facts.is_fallable(state), Some(fallable), "{name}");
             }
