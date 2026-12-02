@@ -1211,7 +1211,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     pub(crate) fn skull_neighbor_changed(&mut self, pos: BlockPos, state: BlockStateId) {
         let b = self.b;
         let signal = self.has_neighbor_signal(pos);
-        if signal != b.table.bool(state, b.props.powered) {
+        let powered = b.table.bool(state, b.props.powered);
+        if signal != powered && self.allow_binary_redstone(pos, signal) {
             self.set_block(pos, b.table.set_bool(state, b.props.powered, signal), 2);
         }
     }

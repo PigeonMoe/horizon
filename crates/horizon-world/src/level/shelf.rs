@@ -217,7 +217,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     pub(crate) fn shelf_neighbor_changed(&mut self, pos: BlockPos, state: BlockStateId) {
         let b = self.b;
         let signal = self.has_neighbor_signal(pos);
-        if b.table.bool(state, b.props.powered) == signal {
+        if b.table.bool(state, b.props.powered) == signal
+            || !self.allow_binary_redstone(pos, signal)
+        {
             return;
         }
         let mut next = b.table.set_bool(state, b.props.powered, signal);

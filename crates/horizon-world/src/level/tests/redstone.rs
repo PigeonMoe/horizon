@@ -674,6 +674,74 @@ fn detector_rail_honors_protected_rising_and_falling_current() {
 }
 
 #[test]
+fn protected_redstone_shelf_keeps_power_and_chain_on_both_vetoed_edges() {
+    let mut w = world!();
+    let shelf = w.id("oak_shelf", &[("facing", "north")]);
+    let power = w.id("redstone_block", &[]);
+    let air = w.b().air();
+    let pos = BlockPos::new(0, 5, 0);
+    let partner = pos.offset(1, 0, 0);
+    let source = pos.offset(0, 0, 1);
+    w.put(pos, shelf);
+    w.put(partner, shelf);
+    w.set(partner.offset(0, 0, 1), power);
+    assert_eq!(w.prop(partner, "powered"), "true");
+    let unlinked = (w.get(pos), w.get(partner));
+
+    w.level.guarded_current.insert(pos);
+    w.set(source, power);
+    let denied_rise = (w.get(pos), w.get(partner));
+
+    w.level.guarded_current.remove(&pos);
+    w.set(source, air);
+    w.set(source, power);
+    assert_eq!(w.prop(pos, "powered"), "true");
+    assert_ne!(w.prop(pos, "side_chain"), "unconnected");
+    assert_ne!(w.prop(partner, "side_chain"), "unconnected");
+    let linked = (w.get(pos), w.get(partner));
+
+    w.level.guarded_current.insert(pos);
+    w.set(source, air);
+    let denied_fall = (w.get(pos), w.get(partner));
+
+    w.level.guarded_current.remove(&pos);
+    w.set(source, power);
+    w.set(source, air);
+    assert_eq!((w.get(pos), w.get(partner)), unlinked);
+    assert_eq!([denied_rise, denied_fall], [unlinked, linked]);
+}
+
+#[test]
+fn protected_redstone_head_keeps_power_on_both_vetoed_edges() {
+    let mut w = world!();
+    let pos = BlockPos::new(0, 5, 0);
+    let source = pos.offset(1, 0, 0);
+    let head = w.id("piglin_head", &[]);
+    let power = w.id("redstone_block", &[]);
+    let air = w.b().air();
+    w.put(pos, head);
+
+    w.level.guarded_current.insert(pos);
+    w.set(source, power);
+    let denied_rise = w.prop(pos, "powered");
+
+    w.level.guarded_current.remove(&pos);
+    w.set(source, air);
+    w.set(source, power);
+    assert_eq!(w.prop(pos, "powered"), "true");
+
+    w.level.guarded_current.insert(pos);
+    w.set(source, air);
+    let denied_fall = w.prop(pos, "powered");
+
+    w.level.guarded_current.remove(&pos);
+    w.set(source, power);
+    w.set(source, air);
+    assert_eq!(w.prop(pos, "powered"), "false");
+    assert_eq!([denied_rise, denied_fall], ["false", "true"]);
+}
+
+#[test]
 fn a_redstone_lamp_lights_at_once_and_goes_dark_exactly_four_ticks_after_its_power() {
     let mut w = world!();
     let (lamp, power, air) = (
