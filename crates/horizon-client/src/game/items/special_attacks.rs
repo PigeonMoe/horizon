@@ -44,7 +44,10 @@ impl Game<'_> {
             .map(|(_, b)| b);
         // The sweep and the sounds read the charge, which the hit then spends.
         let sweep = self.sweep_before_hit("minecraft:ender_dragon", false);
-        let hurt = self.hit_special(id, amount, true, DamageKind::PlayerAttack, None);
+        let attack = self.attack_of(self.own_entity_id());
+        let hurt = self.with_attack(attack, |game| {
+            game.hit_special(id, amount, true, DamageKind::PlayerAttack, None)
+        });
         if let (Some(area), Hurt::Landed { .. }) = (area, hurt) {
             let (knockback, _) = self.extra_knockback("minecraft:ender_dragon", scale);
             self.attack_effects(area, sweep, None, false, super::mace::Spared::Nothing, None);

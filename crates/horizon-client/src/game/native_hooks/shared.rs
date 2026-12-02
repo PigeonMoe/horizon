@@ -1363,7 +1363,7 @@ pub(super) fn incoming_damage(
     victim: Victim,
     container: &mut DamageContainer,
 ) -> bool {
-    if !matches!(hurting, Hurting::Mob(..))
+    if !matches!(hurting, Hurting::Mob(..) | Hurting::Dragon(..))
         && level.target_damage_canceled(hurting, victim.position)
     {
         return true;

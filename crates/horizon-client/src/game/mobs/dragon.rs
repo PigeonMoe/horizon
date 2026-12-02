@@ -884,6 +884,14 @@ impl Dragon {
         } else {
             damage
         };
+        // The hit part scales the damage. Paper asks about the parent after
+        // the part, phase and damage-window checks accept the hit.
+        if level.target_damage_canceled(
+            horizon_client::health::Hurting::Dragon(self.id as i32, source),
+            self.position.components(),
+        ) {
+            return DragonDamage::Unapplied;
+        }
         if window {
             container.set_post_attack_invulnerability_ticks(self.invulnerable);
         }
@@ -6070,6 +6078,80 @@ mod tests {
             time: 0,
         });
         assert!(!d.reaches_base_check(0, 1.0, true, false));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_guests_dragon_part_swing_checks_the_parent_at_the_damage_boundary() {
+        use mod_api::{EntityDamageTargetPreEvent, Flow, Hooks, LevelRandomHost, ModEntry};
+        use std::sync::{Arc, Mutex};
+
+        const PARENT: [f64; 3] = [9.5, 64.0, 6.5];
+        const STRUCK_PART: [f64; 3] = [3.5, 64.0, 7.0];
+        type Seen = Arc<Mutex<Vec<(Option<u128>, [f64; 3])>>>;
+        struct Policy(Seen);
+        #[mod_api::__subscriptions]
+        impl Hooks for Policy {
+            fn entity_damage_target_pre(
+                &self,
+                _: &mut dyn LevelRandomHost,
+                event: &mut EntityDamageTargetPreEvent<'_>,
+            ) -> Flow {
+                assert_eq!(event.target_kind, "minecraft:ender_dragon");
+                assert!(event.alive_kind);
+                let player = event.player.map(|player| player.uuid);
+                self.0.lock().unwrap().push((player, event.position));
+                if player == Some(12) && event.position == PARENT {
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                }
+            }
+        }
+
+        let seen = Seen::default();
+        let mods = vec![ModEntry::new(
+            "dragon-damage-policy",
+            Box::new(Policy(seen.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            super::super::native_guest_turn_tests::with_guests(|game| {
+                let mut d = Dragon::new(Vec3::new(PARENT[0], PARENT[1], PARENT[2]), 0.0, 0);
+                d.id = 701;
+                let body_id = (d.id as usize + BODY + 1) as i32;
+                d.parts[BODY].0 = Vec3::new(STRUCK_PART[0], STRUCK_PART[1], STRUCK_PART[2]);
+                game.replace_resident_dragon(d);
+                let swing = |game: &mut Game<'_>, guest| {
+                    let index = game.guest_index(guest).unwrap();
+                    assert!(game.guest_attack(guest, index, body_id).unwrap());
+                };
+
+                swing(game, 12);
+                assert_eq!(seen.lock().unwrap().as_slice(), &[(Some(12), PARENT)]);
+                assert_eq!(game.dragon.as_ref().unwrap().health, MAX_HEALTH);
+
+                game.as_guest(13, |game| game.attack_ticks = 100).unwrap();
+                swing(game, 13);
+                let d = game.dragon.as_ref().unwrap();
+                // A charged bare hand does one damage before the body's quarter-plus-one rule.
+                assert_eq!(d.health, MAX_HEALTH - 1.25);
+                assert_eq!(d.hurt_by_player.unwrap().0, FightWho::Guest(13));
+                assert_eq!(
+                    d.last_source,
+                    Some(("minecraft:player_attack", Some(13), Some(13)))
+                );
+                let hurt_health = d.health;
+
+                // An equal or weaker blow in the hurt window never reaches Paper's damage event.
+                swing(game, 12);
+                assert_eq!(game.dragon.as_ref().unwrap().health, hurt_health);
+                assert_eq!(
+                    seen.lock().unwrap().as_slice(),
+                    &[(Some(12), PARENT), (Some(13), PARENT)]
+                );
+            });
+        });
     }
 
     #[test]
