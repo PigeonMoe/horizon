@@ -573,6 +573,15 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             self.emit(LevelEvent::DropResources { pos, state });
         }
     }
+    /// `Block.popResource(level, pos, new ItemStack(block))`. The caller handles
+    /// the position's random offsets and the block-drops rule before spawning.
+    pub(crate) fn pop_block_item(&mut self, pos: BlockPos, state: BlockStateId) {
+        self.emit(LevelEvent::BlockEvent {
+            pos,
+            state,
+            kind: "pop_block_item",
+        });
+    }
     /// `Block.updateOrDestroy`.
     pub fn update_or_destroy(
         &mut self,

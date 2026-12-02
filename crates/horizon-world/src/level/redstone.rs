@@ -973,12 +973,27 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
     }
     pub(crate) fn trapdoor_neighbor_changed(&mut self, pos: BlockPos, state: BlockStateId) {
+        if self.level.is_client_side() {
+            return;
+        }
         let b = self.b;
         let p = b.props;
         let signal = self.has_neighbor_signal(pos);
         if signal != b.table.bool(state, p.powered) {
             if !self.allow_binary_redstone(pos, signal) {
                 return;
+            }
+            // Paper removes the dust above before opening changes the trapdoor's neighbour shapes.
+            if signal && !b.table.bool(state, p.open) {
+                let dust_pos = above(pos);
+                let dust = self.state(dust_pos);
+                if b.instance_of(dust, Class::RedstoneWire) {
+                    self.set_block_and_update(dust_pos, b.air());
+                    self.pop_block_item(dust_pos, b.default_of(b.named.redstone_wire));
+                    if self.state(pos) != state {
+                        return;
+                    }
+                }
             }
             let mut state = state;
             if b.table.bool(state, p.open) != signal {

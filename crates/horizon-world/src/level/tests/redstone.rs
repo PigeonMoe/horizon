@@ -1,5 +1,213 @@
 use super::*;
 
+/// Paper removes dust above a closed top trapdoor before opening it on a redstone edge.
+#[test]
+fn paper_redstone_trapdoor_notifies_dust_removal_while_still_closed() {
+    use std::cell::RefCell;
+
+    const DOOR: BlockPos = BlockPos::new(0, 5, 0);
+    const DUST: BlockPos = BlockPos::new(0, 6, 0);
+    const CONDUCTOR: BlockPos = BlockPos::new(1, 5, 0);
+    const LEVER: BlockPos = BlockPos::new(2, 5, 0);
+
+    #[derive(Debug, PartialEq)]
+    enum Trace {
+        DustCleared { door_open: bool },
+        DustNotifies { door_open: bool },
+        DustPops { door_open: bool },
+        DoorChanged { dust_present: bool },
+    }
+
+    struct TraceLevel {
+        inner: TestLevel,
+        behaviours: &'static Behaviours,
+        trace: RefCell<Vec<Trace>>,
+        rules: GameRules,
+        door_replacement: Option<BlockStateId>,
+    }
+
+    impl TraceLevel {
+        fn door_open(&self) -> bool {
+            let b = self.behaviours;
+            b.table.bool(self.block_state(DOOR), b.props.open)
+        }
+    }
+
+    impl BlockEntityNeighbors for TraceLevel {}
+    impl LevelAccess for TraceLevel {
+        fn block_state(&self, pos: BlockPos) -> BlockStateId {
+            self.inner.block_state(pos)
+        }
+        fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
+            let previous = self.inner.set_raw(pos, state);
+            if pos == DUST
+                && state == self.behaviours.air()
+                && let Some(replacement) = self.door_replacement.take()
+            {
+                self.inner.set_raw(DOOR, replacement);
+            }
+            previous
+        }
+        fn is_loaded(&self, pos: BlockPos) -> bool {
+            self.inner.is_loaded(pos)
+        }
+        fn random(&mut self) -> &mut LegacyRandom {
+            self.inner.random()
+        }
+        fn game_time(&self) -> i64 {
+            self.inner.game_time()
+        }
+        fn redstone_current(&self, pos: BlockPos, old: i32, new: i32) -> i32 {
+            self.inner.redstone_current(pos, old, new)
+        }
+        fn game_rules(&self) -> GameRules {
+            self.rules
+        }
+        fn is_client_side(&self) -> bool {
+            self.inner.is_client_side()
+        }
+        fn emit(&mut self, event: LevelEvent) {
+            if matches!(
+                event,
+                LevelEvent::BlockEvent {
+                    pos: DUST,
+                    kind: "pop_block_item",
+                    ..
+                }
+            ) {
+                self.trace.borrow_mut().push(Trace::DustPops {
+                    door_open: self.door_open(),
+                });
+            }
+            self.inner.emit(event);
+        }
+        fn observe_block_changed(&self, pos: BlockPos, _old: BlockStateId, new: BlockStateId) {
+            if pos == DUST && new == self.behaviours.air() {
+                self.trace.borrow_mut().push(Trace::DustCleared {
+                    door_open: self.door_open(),
+                });
+            }
+            if pos == DOOR {
+                self.trace.borrow_mut().push(Trace::DoorChanged {
+                    dust_present: self.block_state(DUST) != self.behaviours.air(),
+                });
+            }
+        }
+        fn neighbor_notify(&self, pos: BlockPos, _skipped: Option<Direction>) -> bool {
+            if pos == DUST && self.block_state(DUST) == self.behaviours.air() {
+                self.trace.borrow_mut().push(Trace::DustNotifies {
+                    door_open: self.door_open(),
+                });
+            }
+            false
+        }
+    }
+
+    let f = fixture().expect("prepared 26.3 block-behaviour resources are required");
+    let w = World::new(f);
+    let b = w.b();
+    let trapdoor = w.id("oak_trapdoor", &[("facing", "north"), ("half", "top")]);
+    let dust = w.id("redstone_wire", &[]);
+    let lever = w.id("lever", &[("face", "wall"), ("facing", "east")]);
+    let air = b.air();
+    let stone = w.id("stone", &[]);
+    let level = |block_drops, door_replacement| {
+        let mut w = World::new(f);
+        w.put(DOOR, trapdoor);
+        w.put(DUST, dust);
+        w.put(CONDUCTOR, stone);
+        w.put(LEVER, lever);
+        (
+            TraceLevel {
+                inner: w.level,
+                behaviours: b,
+                trace: RefCell::new(Vec::new()),
+                rules: GameRules {
+                    block_drops,
+                    ..GameRules::default()
+                },
+                door_replacement,
+            },
+            w.ticks,
+        )
+    };
+    let (mut guarded, mut ticks) = level(true, None);
+    let sim = b.sim(&mut guarded, &mut ticks);
+    assert!(sim.can_survive(dust, DUST));
+    assert!(!sim.has_neighbor_signal(DOOR));
+
+    guarded.inner.guarded_current.insert(DOOR);
+    b.sim(&mut guarded, &mut ticks).lever_pull(LEVER, lever);
+    assert_eq!(guarded.block_state(DOOR), trapdoor);
+    assert_eq!(guarded.block_state(DUST), dust);
+    assert!(guarded.trace.borrow().is_empty());
+    assert_ne!(guarded.block_state(LEVER), lever);
+    assert!(b.sim(&mut guarded, &mut ticks).has_neighbor_signal(DOOR));
+
+    // The direct pop is requested with either rule value. The game-level pop
+    // consumes the position RNG draws before consulting the drop rule.
+    for block_drops in [true, false] {
+        let (mut unguarded, mut ticks) = level(block_drops, None);
+        b.sim(&mut unguarded, &mut ticks).lever_pull(LEVER, lever);
+        assert!(unguarded.door_open());
+        assert_eq!(unguarded.block_state(DUST), air);
+        assert_eq!(
+            *unguarded.trace.borrow(),
+            [
+                Trace::DustCleared { door_open: false },
+                Trace::DustNotifies { door_open: false },
+                Trace::DustPops { door_open: false },
+                Trace::DoorChanged {
+                    dust_present: false
+                },
+            ],
+        );
+        assert!(
+            !unguarded
+                .inner
+                .events
+                .iter()
+                .any(|event| matches!(event, LevelEvent::DropResources { pos: DUST, .. }))
+        );
+        let popped: Vec<_> = unguarded
+            .inner
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                LevelEvent::BlockEvent {
+                    pos: DUST,
+                    state,
+                    kind: "pop_block_item",
+                } => Some(*state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(popped, [dust]);
+    }
+
+    // If the dust removal replaced the door, the old update cannot reopen it.
+    let (mut replaced, mut ticks) = level(true, Some(stone));
+    b.sim(&mut replaced, &mut ticks).lever_pull(LEVER, lever);
+    assert_eq!(replaced.block_state(DOOR), stone);
+    assert_eq!(replaced.block_state(DUST), air);
+    assert_eq!(
+        *replaced.trace.borrow(),
+        [
+            Trace::DustCleared { door_open: false },
+            Trace::DustNotifies { door_open: false },
+            Trace::DustPops { door_open: false }
+        ],
+    );
+
+    let (mut client, mut ticks) = level(true, None);
+    client.inner.client_side = true;
+    b.sim(&mut client, &mut ticks).lever_pull(LEVER, lever);
+    assert!(b.sim(&mut client, &mut ticks).has_neighbor_signal(DOOR));
+    assert_eq!(client.block_state(DOOR), trapdoor);
+    assert_eq!(client.block_state(DUST), dust);
+    assert!(client.trace.borrow().is_empty());
+}
+
 /// `TripWireHookBlock.calculateState`, run when a hook is placed, scans
 /// `for i in 1..42` along the hook's facing for a hook facing back, and ends
 /// with `attached &= receiverPos > 1`: hooks attach from two to forty-one blocks

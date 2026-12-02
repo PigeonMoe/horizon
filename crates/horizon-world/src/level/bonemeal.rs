@@ -2,7 +2,7 @@
 //! vanilla `BonemealableBlock` (`isValidBonemealTarget`, `isBonemealSuccess`,
 //! `performBonemeal`), ported in vanilla's random draw order.
 use super::{
-    Behaviours, LevelAccess, LevelEvent, Sim, Ticks,
+    Behaviours, LevelAccess, Sim, Ticks,
     classes::{Class, Interface},
     feature_world::LevelFeatureWorld,
     growth::grower,
@@ -800,14 +800,6 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
 
     // ---- helpers ----
 
-    /// `Block.popResource(level, pos, new ItemStack(this))`.
-    fn pop_block_item(&mut self, pos: BlockPos, state: BlockStateId) {
-        self.emit(LevelEvent::BlockEvent {
-            pos,
-            state,
-            kind: "pop_block_item",
-        });
-    }
     /// `CropBlock.getMaxAge`.
     pub(crate) fn crop_max_age(&self, state: BlockStateId) -> i32 {
         let b = self.b;
