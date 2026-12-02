@@ -988,6 +988,7 @@ horizon-client game::maps::live_frame_tests::live_frame_item_adoption_detaches_o
 horizon-client game::maps::live_frame_tests::live_glow_frame_adoption_keeps_type_without_saved_id lib daily resources
 horizon-client game::melee::hit_tests::a_creative_player_hurts_an_invulnerable_mob lib daily resources
 horizon-client game::melee::hit_tests::a_hit_that_deals_no_damage_has_no_knockback_anger_or_exhaustion lib daily resources
+horizon-client game::melee::hit_tests::an_invulnerable_armor_stand_still_stops_the_swing_at_the_selected_target lib daily resources
 horizon-client game::melee::hit_tests::the_melee_knockback_scales_with_the_attackers_attack_knockback lib daily resources
 horizon-client game::memory::tests::a_servers_report_names_its_entities_and_players_and_leaves_the_rest_unattributed lib daily resources
 horizon-client game::mending_pick_tests::mending_pick_data_pack_effect lib daily resources

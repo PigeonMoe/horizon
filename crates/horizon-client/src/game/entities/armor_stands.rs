@@ -867,7 +867,8 @@ impl Game<'_> {
             }
             self.swing_arm();
         }
-        hurt
+        // The stand still owns the click when damage was refused.
+        true
     }
     /// A player's attack on the stand `i` once it is picked: the stand's own
     /// hurt, `before_weapon` (the attack's sounds and particles, given the

@@ -194,3 +194,33 @@ fn a_creative_player_hurts_an_invulnerable_mob() {
         "a creative player's hit on an Invulnerable pig"
     );
 }
+
+#[test]
+#[ignore = "daily"]
+fn an_invulnerable_armor_stand_still_stops_the_swing_at_the_selected_target() {
+    let mut game = game(false);
+    summon_pig(&mut game, "");
+    assert!(
+        game.run_command(
+            "summon minecraft:armor_stand 0.5 64.0 1.5 {Invulnerable:1b,NoGravity:1b}"
+        )
+    );
+    aim_at_mob(&mut game);
+    let (_, stand_distance, _) = game.armor_stand_hit().expect("stand on the aim ray");
+    let (_, pig_distance, _) = game.mob_hit().expect("pig on the aim ray");
+    assert!(stand_distance < pig_distance);
+    let health = game.mobs[0].health;
+    assert!(game.attack());
+    assert_eq!(
+        game.mobs[0].health, health,
+        "the swing continued to the pig behind the stand"
+    );
+
+    game.armor_stands.clear();
+    game.attack_ticks = 20;
+    assert!(game.attack());
+    assert!(
+        game.mobs[0].health < health,
+        "the pig is exposed without the stand"
+    );
+}
