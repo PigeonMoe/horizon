@@ -10,6 +10,8 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
+#[cfg(feature = "minecraft-services-http")]
+pub mod minecraft_services;
 pub mod scrub;
 
 /// What `program args` prints, trimmed, when it succeeds and prints something. On Windows the

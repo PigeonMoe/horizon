@@ -2761,12 +2761,12 @@ dependencies = [
  "horizon-core",
  "horizon-java-properties",
  "horizon-protocol",
+ "horizon-system",
  "horizon-world",
  "log",
  "mysql",
  "serde",
  "sha2",
- "ureq",
  "windows-sys 0.61.2",
 ]
 
@@ -2815,6 +2815,10 @@ dependencies = [
 [[package]]
 name = "horizon-system"
 version = "0.1.0"
+dependencies = [
+ "ureq",
+ "url",
+]
 
 [[package]]
 name = "horizon-telemetry"

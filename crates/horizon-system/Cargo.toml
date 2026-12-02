@@ -6,5 +6,12 @@ license.workspace = true
 rust-version.workspace = true
 description = "The machine the game runs on, as the OS describes it: OS, CPU, memory, drive, power, GPU maker and memory"
 
+[features]
+minecraft-services-http = ["dep:ureq", "dep:url"]
+
+[dependencies]
+ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
+url = { version = "2", optional = true }
+
 [lints]
 workspace = true

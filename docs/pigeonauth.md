@@ -9,6 +9,8 @@ PigeonAuth 在同一个 Horizon 26.3 世界提供正版、离线两个入口。�
 3. 给 `horizon-server` 设置 `HORIZON_PIGEONAUTH_URL=http://127.0.0.1:38721` 和 `HORIZON_PIGEONAUTH_OFFLINE_HOST=offline.example.com`。`server.toml` 中保留 `[server] online_mode = true`。当前版本使用直连，不能和 Velocity 转发或跨服交接同时启用。混合登录开启时，服务端关闭强制安全聊天，因为离线玩家没有 Mojang 签发的聊天密钥。
 4. 启动 PigeonAuth，再启动 Horizon。需要在 Panel 上显示插件时，把插件仓库的 `panel-plugins/pigeonauth.toml` 放到 Horizon 服务端目录的 `panel-plugins/` 下。
 
+如果这台主机需通过 HTTP 代理访问官方 Minecraft 服务，可在客户端和服务端进程的环境中设置 `HTTPS_PROXY=http://127.0.0.1:端口`。官方 HTTPS 请求遵循 `NO_PROXY`，连接仍验证目标站点的 TLS 证书。本机认证进程使用独立的环回地址。
+
 ## 玩家流程
 
 正版玩家通过会话验证后直接进入游戏。还没有离线密码时，服务端会自动打开设置窗口，可按 Esc 跳过。密码表单走单独的对话框消息，输入无需经过聊天或命令。正版账号及离线密码按 Mojang UUID 关联。改名后使用新名称及原离线密码即可登录，服务端曾见过的旧正版名称也会保留保护。
