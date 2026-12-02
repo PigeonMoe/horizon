@@ -471,6 +471,18 @@ impl mod_api::LevelHost for super::GameLevel<'_> {
         saved_attachment(&saved.attachments, namespace, name)
     }
 
+    fn server_saved_attachment(&self, namespace: &str, name: &str) -> Option<mod_api::Compound> {
+        let store = self.server_attachments?;
+        if mod_api::content::crash::current_native_mod() != Some(namespace) || name.is_empty() {
+            return None;
+        }
+        let id = mod_api::Identifier::from_parts(namespace, name).ok()?;
+        store
+            .persisted_value(id.namespace(), id.path())
+            .ok()?
+            .cloned()
+    }
+
     fn block_state_id(&self, name: &str) -> Option<mod_api::BlockState> {
         super::native_block_states::parse(self.block_registries, self.registry, name)?
             .try_into_api()

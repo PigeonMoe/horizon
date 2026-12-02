@@ -1365,6 +1365,13 @@ pub trait LevelHost {
         None
     }
 
+    /// Snapshot a persisted attachment from the authoritative save, shared by its dimensions.
+    /// Only the calling mod's namespace is readable. An absent or invalid attachment or a
+    /// level without an authoritative save returns None. Reads never decode or create a value.
+    fn server_saved_attachment(&self, _namespace: &str, _name: &str) -> Option<crate::Compound> {
+        None
+    }
+
     /// Read an owned block state through the level's engine read.
     /// Out-of-height or unloaded engine reads retain vanilla's air as `Some(air)`.
     /// Returns `None` when the owning state index is unavailable or refuses the state;
