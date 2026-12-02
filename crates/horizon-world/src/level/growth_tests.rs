@@ -69,6 +69,8 @@ struct Level {
     crop_grown: Vec<(BlockPos, BlockStateId)>,
     growth_denials: Option<HashSet<BlockPos>>,
     growth_candidates: RefCell<Vec<GrowthCandidate>>,
+    physics_denials: HashSet<BlockPos>,
+    raw_writes: usize,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -88,6 +90,7 @@ impl LevelAccess for Level {
         self.blocks.get(&pos).copied().unwrap_or(self.air)
     }
     fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
+        self.raw_writes += 1;
         Some(self.blocks.insert(pos, state).unwrap_or(self.air))
     }
     fn is_loaded(&self, _pos: BlockPos) -> bool {
@@ -131,6 +134,9 @@ impl LevelAccess for Level {
     }
     fn has_growth_policy(&self) -> bool {
         self.growth_denials.is_some()
+    }
+    fn cancel_block_physics(&self, pos: BlockPos, _: BlockStateId, _: bool) -> bool {
+        self.physics_denials.contains(&pos)
     }
     fn allow_growth_candidate(
         &self,
@@ -182,6 +188,8 @@ impl World {
                 crop_grown: Vec::new(),
                 growth_denials: None,
                 growth_candidates: RefCell::default(),
+                physics_denials: HashSet::new(),
+                raw_writes: 0,
             },
             f,
             ticks,
@@ -818,6 +826,64 @@ fn natural_structure_filters_the_final_trunk_without_interrupting_the_rest_of_th
                 player: None,
             })
     );
+}
+
+#[test]
+fn failed_tree_growth_notifies_an_observer_without_writing_the_sapling_again() {
+    let Some(f) = fixture() else { return };
+    let pos = BlockPos::new(0, 64, 0);
+    let facing_source = pos.offset(-1, 0, 0);
+    let facing_away = pos.offset(1, 0, 0);
+
+    for fertilized in [false, true] {
+        for (deny_growth, deny_physics) in [(false, false), (true, false), (false, true)] {
+            let mut w = World::new(f, 3);
+            w.floor("grass_block", 3);
+            let sapling = w.id("oak_sapling", &[("stage", "1")]);
+            let observer = w.id("observer", &[("facing", "east"), ("powered", "false")]);
+            w.put(pos, sapling);
+            w.put(pos.offset(0, 1, 0), w.id("stone", &[]));
+            w.put(facing_source, observer);
+            w.put(facing_away, observer);
+            w.level.growth_denials = Some(deny_growth.then_some(pos).into_iter().collect());
+            if deny_physics {
+                w.level.physics_denials.insert(pos);
+            }
+
+            if fertilized {
+                for _ in 0..64 {
+                    assert!(w.bone_meal(pos));
+                    if !w.level.growth_candidates.borrow().is_empty() {
+                        break;
+                    }
+                }
+            } else {
+                f.behaviours
+                    .sim(&mut w.level, &mut w.ticks)
+                    .advance_tree(pos, sapling);
+            }
+
+            assert_eq!(
+                w.level.growth_candidates.borrow().as_slice(),
+                &[GrowthCandidate {
+                    origin: pos,
+                    pos,
+                    structure: true,
+                    fertilized,
+                    player: None,
+                }],
+            );
+            assert_eq!(w.level.block_state(pos), sapling);
+            assert_eq!(w.level.raw_writes, 0);
+            let observer = f.behaviours.block(observer);
+            assert_eq!(
+                w.ticks.has_block_tick(facing_source, observer),
+                !deny_growth && !deny_physics,
+                "fertilized={fertilized}, deny_growth={deny_growth}, deny_physics={deny_physics}",
+            );
+            assert!(!w.ticks.has_block_tick(facing_away, observer));
+        }
+    }
 }
 
 #[test]

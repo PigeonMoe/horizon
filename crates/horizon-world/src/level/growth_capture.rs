@@ -1,6 +1,6 @@
 //! Capture live growth candidates before applying land policies. Reads during
 //! growth see the captured edits, even when a listener later refuses one.
-use super::{Behaviours, LevelAccess, Sim};
+use super::{Behaviours, LevelAccess, Sim, flags};
 use crate::registry::BlockStateId;
 use horizon_core::{nbt::Compound, position::BlockPos};
 use std::collections::HashMap;
@@ -151,6 +151,20 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 }
             }
             let wrote = match write.update {
+                Some((update_flags, _))
+                    if write.pos.y == origin.y && self.state(write.pos) == write.state =>
+                {
+                    // Paper replays the captured update flags at the origin's height,
+                    // so a restored sapling still notifies any facing observer.
+                    self.notify_block_update(
+                        write.pos,
+                        write.state,
+                        write.state,
+                        update_flags,
+                        flags::UPDATE_LIMIT,
+                    );
+                    false
+                }
                 Some((flags, limit)) => self.set_block_limit(write.pos, write.state, flags, limit),
                 None => self.level.set_raw(write.pos, write.state).is_some(),
             };

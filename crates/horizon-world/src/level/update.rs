@@ -372,37 +372,44 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         };
         let new = self.state(pos);
         if new == state {
-            if update_flags & flags::UPDATE_CLIENTS != 0
-                && (!self.level.is_client_side() || update_flags & flags::UPDATE_INVISIBLE == 0)
-            {
-                self.level.send_block_updated(pos);
-            }
-            // Level.setBlock's neighbour report is Level.blockUpdated, which
-            // does nothing on a client (Level.blockUpdated checks isClientSide);
-            // its analog-output report is guarded the same way. A client's level
-            // takes the state the server sent, and the shape updates below
-            // (which both sides run) keep it consistent.
-            if update_flags & flags::UPDATE_NEIGHBORS != 0 && !self.level.is_client_side() {
-                let old_block = self.block_of(old);
-                self.update_neighbors_at(pos, old_block);
-                if self.has_analog_output(state) {
-                    let block = self.block_of(state);
-                    self.update_neighbour_for_output_signal(pos, block);
-                }
-            }
-            if update_flags & flags::UPDATE_KNOWN_SHAPE == 0 && limit > 0 {
-                let neighbour_flags =
-                    update_flags & !(flags::UPDATE_NEIGHBORS | flags::UPDATE_SUPPRESS_DROPS);
-                self.update_indirect_neighbour_shapes(old, pos, neighbour_flags, limit - 1);
-                if !self.level.cancel_block_physics(pos, state, true) {
-                    self.update_neighbour_shapes(state, pos, neighbour_flags, limit - 1);
-                    self.update_indirect_neighbour_shapes(state, pos, neighbour_flags, limit - 1);
-                }
-            }
+            self.notify_block_update(pos, old, state, update_flags, limit);
             // Level.setBlock ends with updatePOIOnBlockStateChange (NeoForge's onBlockStateChange).
             self.notify_state_change(pos, old, state);
         }
         true
+    }
+    pub(super) fn notify_block_update(
+        &mut self,
+        pos: BlockPos,
+        old: BlockStateId,
+        state: BlockStateId,
+        update_flags: i32,
+        limit: i32,
+    ) {
+        if update_flags & flags::UPDATE_CLIENTS != 0
+            && (!self.level.is_client_side() || update_flags & flags::UPDATE_INVISIBLE == 0)
+        {
+            self.level.send_block_updated(pos);
+        }
+        // Level.setBlock's neighbour and analog-output reports run only on the
+        // server. The shape updates below run on both sides.
+        if update_flags & flags::UPDATE_NEIGHBORS != 0 && !self.level.is_client_side() {
+            let old_block = self.block_of(old);
+            self.update_neighbors_at(pos, old_block);
+            if self.has_analog_output(state) {
+                let block = self.block_of(state);
+                self.update_neighbour_for_output_signal(pos, block);
+            }
+        }
+        if update_flags & flags::UPDATE_KNOWN_SHAPE == 0 && limit > 0 {
+            let neighbour_flags =
+                update_flags & !(flags::UPDATE_NEIGHBORS | flags::UPDATE_SUPPRESS_DROPS);
+            self.update_indirect_neighbour_shapes(old, pos, neighbour_flags, limit - 1);
+            if !self.level.cancel_block_physics(pos, state, true) {
+                self.update_neighbour_shapes(state, pos, neighbour_flags, limit - 1);
+                self.update_indirect_neighbour_shapes(state, pos, neighbour_flags, limit - 1);
+            }
+        }
     }
     /// A write inside a running neighbour update only queued its own updates, so its notice
     /// waits until they have all run, in the order of the writes, and is queued only when
