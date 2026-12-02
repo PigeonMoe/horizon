@@ -331,3 +331,4 @@ horizon-client game::block_entity_ticks::furnace_process_tests::stock_furnace_pr
 horizon-client game::native_is_piglin_currency_tests::piglin_mods_can_refuse_ground_items_and_replace_a_real_barter_throw lib daily resources
 horizon-client game::native_mob_refs::tests::a_sheep_wool_color_change_keeps_its_sheared_state_and_health lib daily resources
 horizon-client game::lan_actions::refused_placement_inventory_tests::a_refused_guest_placement_resends_the_unchanged_hand lib daily resources
+horizon-client game::native_lifecycle::tests::a_mod_action_returns_its_listeners_decision_to_the_publisher_immediately lib daily resources

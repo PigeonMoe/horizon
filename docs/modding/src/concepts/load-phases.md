@@ -135,6 +135,19 @@ and dependencies express intermod ordering. Load complete is the edge after init
 FML's file and path APIs (`ModList` file reads, config full paths, the game directory, update URLs) are
 replaced on purpose; [FML loader APIs and their Horizon routes](../reference/fml-loader-apis.md) lists each one.
 
+## Communication between running server mods
+
+A publisher can ask other mods to approve a gameplay action by calling
+`host.mod_action_cancelled(topic, payload_json)` while the server world is ready.
+The topic belongs to the publisher's namespace. Each subscribed `mod_action_pre` listener
+receives the topic and JSON payload through a read-only host. Returning `Flow::Cancel`
+causes the publisher's call to return `true` before it continues. A valid request with
+no listeners returns `false`. An invalid topic, invalid JSON or unavailable world returns
+`true`. The limits are 128 UTF-8 bytes for the topic and 64 KiB for the JSON payload.
+
+For a notification after the current hook has returned, use `publish_mod_event`.
+Each `mod_event` listener receives queued notifications in order on a server tick.
+
 ## Settings snapshot limits
 
 Settings snapshots accept regular UTF-8 files only. File and package-directory symlinks,

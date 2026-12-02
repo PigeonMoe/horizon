@@ -335,25 +335,41 @@ impl Game<'_> {
         self.native_lifecycle.tasks.cancel(owner, id)
     }
 
+    fn valid_mod_event(&self, topic: &str, payload_json: &str) -> bool {
+        self.native_lifecycle.attempt.is_some_and(|attempt| {
+            attempt.session == OpenState::Ready && attempt.authority != Authority::RemoteClient
+        }) && topic.len() <= MOD_EVENT_MAX_TOPIC_BYTES
+            && payload_json.len() <= MOD_EVENT_MAX_PAYLOAD_BYTES
+            && mod_api::content::crash::current_native_mod().is_some_and(|owner| {
+                Identifier::parse_namespaced(topic).is_some_and(|id| id.namespace() == owner)
+            })
+            && serde_json::from_str::<&RawValue>(payload_json).is_ok()
+    }
+
+    pub(in crate::game) fn mod_action_cancelled(
+        &mut self,
+        topic: &str,
+        payload_json: &str,
+    ) -> bool {
+        if !self.valid_mod_event(topic, payload_json) {
+            return true;
+        }
+        let mut cancel = false;
+        self.native_mod_action_pre(mod_api::__private::ModActionPreCall {
+            topic,
+            payload_json,
+            cancel: &mut cancel,
+        });
+        cancel
+    }
+
     pub(in crate::game) fn publish_mod_event(&mut self, topic: &str, payload_json: &str) -> bool {
-        let lifecycle = &mut self.native_lifecycle;
-        if !lifecycle.attempt.is_some_and(|a| {
-            a.session == OpenState::Ready && a.authority != Authority::RemoteClient
-        }) || lifecycle.mod_events.len() >= MOD_EVENT_QUEUE_CAPACITY
-            || topic.len() > MOD_EVENT_MAX_TOPIC_BYTES
-            || payload_json.len() > MOD_EVENT_MAX_PAYLOAD_BYTES
+        if self.native_lifecycle.mod_events.len() >= MOD_EVENT_QUEUE_CAPACITY
+            || !self.valid_mod_event(topic, payload_json)
         {
             return false;
         }
-        let Some(owner) = mod_api::content::crash::current_native_mod() else {
-            return false;
-        };
-        if !Identifier::parse_namespaced(topic).is_some_and(|id| id.namespace() == owner)
-            || serde_json::from_str::<&RawValue>(payload_json).is_err()
-        {
-            return false;
-        }
-        lifecycle
+        self.native_lifecycle
             .mod_events
             .push_back((topic.to_owned(), payload_json.to_owned()));
         true
@@ -551,6 +567,66 @@ mod tests {
         assert!(lifecycle.world_close_failed().is_some());
         assert!(lifecycle.world_close_failed().is_none());
         assert!(lifecycle.world_close_final().is_none());
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_action_returns_its_listeners_decision_to_the_publisher_immediately() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use mod_api::{
+            Flow, Hooks, Host, ModActionPreEvent, ModEntry, ServerHost, ServerTickEvent,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct Publisher(Arc<Mutex<Vec<bool>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Publisher {
+            fn server_tick(&self, host: &mut dyn ServerHost, _: &mut ServerTickEvent<'_>) {
+                *self.0.lock().unwrap() = [
+                    ("publisher:research", "true"),
+                    ("publisher:research", "false"),
+                    ("other:research", "true"),
+                    ("publisher:research", "[] trailing"),
+                ]
+                .map(|(topic, payload)| host.mod_action_cancelled(topic, payload))
+                .into();
+            }
+        }
+
+        struct Policy(Arc<Mutex<Vec<String>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Policy {
+            fn mod_action_pre(&self, _: &dyn Host, event: &mut ModActionPreEvent<'_>) -> Flow {
+                assert_eq!(event.topic, "publisher:research");
+                self.0.lock().unwrap().push(event.payload_json.to_owned());
+                if event.payload_json == "true" {
+                    Flow::Continue
+                } else {
+                    Flow::Cancel
+                }
+            }
+        }
+
+        let decisions = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mods = vec![
+            ModEntry::new("publisher", Box::new(Publisher(decisions.clone()))),
+            ModEntry::new("policy", Box::new(Policy(seen.clone()))),
+        ]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                let _phase =
+                    mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+                assert!(game.mod_action_cancelled("publisher:research", "true"));
+                game.native_lifecycle.world_open_ready().unwrap();
+                assert!(game.mod_action_cancelled("publisher:research", "true"));
+                game.native_lifecycle_server_tick_start(true);
+                assert_eq!(*decisions.lock().unwrap(), [false, true, true, true]);
+                assert_eq!(*seen.lock().unwrap(), ["true", "false"]);
+                assert!(game.native_lifecycle.mod_events.is_empty());
+            });
+        });
     }
 
     #[test]

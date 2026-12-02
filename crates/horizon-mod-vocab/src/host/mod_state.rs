@@ -79,6 +79,13 @@ pub trait ModStateServerHost {
     #[access(WorldOnly)]
     fn cancel_task(&mut self, id: TaskId) -> bool;
     /// Side: server.
+    /// Calls the read-only `mod_action_pre` listeners before returning to the publisher.
+    /// A cancellation or an invalid request returns true. A valid action with no listeners
+    /// returns false. The same topic ownership, JSON size and ready-server checks apply as
+    /// for `publish_mod_event`. This synchronous query does not enqueue a notification.
+    #[access(WorldOnly)]
+    fn mod_action_cancelled(&mut self, topic: &str, payload_json: &str) -> bool;
+    /// Side: server.
     /// Queues a notification for `Hooks::mod_event` on this ready server. The topic is a
     /// resource identifier in the calling mod's namespace, at most 128 UTF-8 bytes. The
     /// payload must be valid JSON and at most 64 KiB. Returns false if the call is outside the
