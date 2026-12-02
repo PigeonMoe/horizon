@@ -9,11 +9,13 @@ use horizon_core::{
     position::{BlockPos, ChunkPos},
 };
 use horizon_items::items::ItemStack;
-use horizon_world::registry::BlockStateId;
+use horizon_mod_runtime::attachments::{ATTACHMENTS_KEY, Attachments, attachment_compound};
+use horizon_world::{chunk::ChunkData, registry::BlockStateId};
 use mod_api::world::mod_chunk_tickets::ModTicket;
 use mod_api::{
     BlockHit, BlockTransformPreview, ChunkRef, ChunkStatus, ClipBlock, ClipFluid, DimensionKey,
-    Hand, LevelRef, LightLayer, MapState, PlayerRef, RespawnData, TicketController, Vec3,
+    Hand, LevelRef, LightLayer, MapState, PlayerRef, RespawnData, SavedBlock, SavedBlockAttachment,
+    SavedBlockReadError, Tag, TicketController, Vec3,
 };
 
 fn block_pos([x, y, z]: [i32; 3]) -> BlockPos {
@@ -24,6 +26,119 @@ fn block_pos([x, y, z]: [i32; 3]) -> BlockPos {
 fn chunk_in_world(pos: [i32; 2]) -> bool {
     const LIMIT: i32 = 30_000_000 >> 4;
     pos.iter().all(|c| (-LIMIT..LIMIT).contains(c))
+}
+
+const SAVED_BLOCK_COLUMNS_PER_TICK: usize = 4;
+const SAVED_BLOCK_REQUESTS_PER_TICK: usize = 64;
+
+type SavedColumn = Result<Option<ChunkData>, SavedBlockReadError>;
+
+#[derive(PartialEq, Eq)]
+struct SavedColumnKey {
+    level: LevelRef,
+    pos: ChunkPos,
+    revision: u64,
+}
+
+/// Bounded raw column snapshots. Keys include the level's world epoch and open generation.
+#[derive(Default)]
+pub(super) struct SavedBlockReads {
+    tick: u64,
+    requests: usize,
+    columns: Vec<(SavedColumnKey, SavedColumn)>,
+}
+
+impl SavedBlockReads {
+    fn read(
+        &mut self,
+        tick: u64,
+        key: SavedColumnKey,
+        fetch: impl FnOnce() -> SavedColumn,
+    ) -> Result<Option<&ChunkData>, SavedBlockReadError> {
+        if self.tick != tick {
+            self.tick = tick;
+            self.requests = 0;
+            self.columns.clear();
+        }
+        if self.requests == SAVED_BLOCK_REQUESTS_PER_TICK {
+            return Err(SavedBlockReadError::Busy);
+        }
+        self.requests += 1;
+        let index = if let Some(index) = self.columns.iter().position(|(cached, _)| *cached == key)
+        {
+            index
+        } else {
+            let index = self.columns.len();
+            if index == SAVED_BLOCK_COLUMNS_PER_TICK {
+                return Err(SavedBlockReadError::Busy);
+            }
+            self.columns.push((key, fetch()));
+            index
+        };
+        self.columns[index]
+            .1
+            .as_ref()
+            .map(|column| column.as_ref())
+            .map_err(|error| *error)
+    }
+}
+
+fn snapshot_block_entity<'a>(
+    root: &'a Tag,
+    pos: BlockPos,
+    block: &str,
+) -> Result<Option<&'a Tag>, SavedBlockReadError> {
+    let entities = match root.get("block_entities") {
+        None => return Ok(None),
+        Some(Tag::List(entities)) => entities,
+        Some(_) => return Err(SavedBlockReadError::ReadFailed),
+    };
+    let mut same_position = entities.iter().filter(|entity| {
+        entity.get("x") == Some(&Tag::Int(pos.x))
+            && entity.get("y") == Some(&Tag::Int(pos.y))
+            && entity.get("z") == Some(&Tag::Int(pos.z))
+    });
+    let entity = same_position.next();
+    if same_position.next().is_some() {
+        return Err(SavedBlockReadError::ReadFailed);
+    }
+    Ok(entity.filter(|entity| {
+        horizon_client::save::decode_block_entity_for_block(entity, block).is_some()
+    }))
+}
+
+fn saved_block_from_snapshot(
+    column: &ChunkData,
+    pos: BlockPos,
+    target: &SavedBlockAttachment,
+    id: &mod_api::Identifier,
+) -> Result<SavedBlock, SavedBlockReadError> {
+    use SavedBlockReadError::ReadFailed;
+    let block = column
+        .block(pos)
+        .map_err(|_| ReadFailed)?
+        .map_or_else(|| "minecraft:air".to_owned(), |state| state.name);
+    let root = &column.root().tag;
+    let holder = match target {
+        SavedBlockAttachment::Chunk | SavedBlockAttachment::ChunkEntry(_) => Some(root),
+        SavedBlockAttachment::BlockEntity => snapshot_block_entity(root, pos, &block)?,
+        _ => return Err(SavedBlockReadError::Unavailable),
+    };
+    let raw = attachment_compound(holder.and_then(|holder| holder.get(ATTACHMENTS_KEY)))
+        .map_err(|_| ReadFailed)?;
+    let mut attachment = raw
+        .map(|raw| Attachments::persisted_value_from_nbt(raw, id.namespace(), id.path()))
+        .transpose()
+        .map_err(|_| ReadFailed)?
+        .flatten();
+    if let SavedBlockAttachment::ChunkEntry(key) = target {
+        attachment = attachment_compound(attachment.and_then(|map| map.get(&key.as_str().into())))
+            .map_err(|_| ReadFailed)?;
+    }
+    Ok(SavedBlock {
+        block,
+        attachment: attachment.cloned(),
+    })
 }
 
 /// Whether the mod running owns `controller`: a mod uses only the controllers it registered.
@@ -71,6 +186,51 @@ fn biome_search_within_budget(parameters: mod_api::BiomeSearch, height: i32) -> 
 }
 
 impl Game<'_> {
+    pub(super) fn level_saved_block_at(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+        target: SavedBlockAttachment,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<SavedBlock>, SavedBlockReadError> {
+        use SavedBlockReadError::*;
+        if mod_api::content::crash::current_native_mod() != Some(namespace) {
+            return Err(ForeignAttachment);
+        }
+        let id = mod_api::Identifier::from_parts(namespace, name).map_err(|_| ForeignAttachment)?;
+        let world = self
+            .native_level_world_result(level)
+            .map_err(|error| match error {
+                mod_api::LevelReadError::Stale => Stale,
+                _ => Unavailable,
+            })?;
+        let pos = block_pos(pos);
+        let chunk = pos.chunk();
+        if !chunk_in_world([chunk.x, chunk.z]) || !world.shape.contains_y(pos.y) {
+            return Err(InvalidPosition);
+        }
+        if world.chunks.contains_key(&(chunk.x, chunk.z)) {
+            return Err(Resident);
+        }
+        if self.world_root.as_os_str().is_empty() {
+            return Err(Unavailable);
+        }
+        let save = self.saved_level_directory(level).ok_or(Unavailable)?;
+        let key = SavedColumnKey {
+            level,
+            pos: chunk,
+            revision: save.saved_block_revision(),
+        };
+        let mut reads = self.saved_block_reads.borrow_mut();
+        let column = reads.read(self.ticks, key, || {
+            save.read_saved_block_column(chunk).map_err(|_| ReadFailed)
+        })?;
+        column
+            .map(|column| saved_block_from_snapshot(column, pos, &target, &id))
+            .transpose()
+    }
+
     pub(super) fn level_add_water_ticket(
         &mut self,
         level: LevelRef,
@@ -1009,6 +1169,194 @@ mod tests {
     use super::super::{Dim, native_entity_refs::tests::with_game};
     use horizon_core::position::BlockPos;
     use mod_api::{ChunkRef, LevelRef, LightLayer, WorldEpoch};
+
+    #[test]
+    fn saved_block_budget_uses_one_snapshot_per_column_and_expires_at_tick_or_write() {
+        use super::*;
+        use std::cell::Cell;
+
+        let mut reads = SavedBlockReads::default();
+        let level = LevelRef::new(WorldEpoch::new(1), DimensionKey::OVERWORLD);
+        let calls = Cell::new(0);
+        let fetch = || {
+            calls.set(calls.get() + 1);
+            Ok(None)
+        };
+        let key = |x, revision| SavedColumnKey {
+            level,
+            pos: ChunkPos::new(x, -1),
+            revision,
+        };
+        assert!(reads.read(1, key(-1, 0), fetch).unwrap().is_none());
+        assert!(reads.read(1, key(-1, 0), fetch).unwrap().is_none());
+        assert_eq!(calls.get(), 1);
+        assert!(reads.read(1, key(-1, 1), fetch).unwrap().is_none());
+        for x in -3..-1 {
+            assert!(reads.read(1, key(x, 1), fetch).unwrap().is_none());
+        }
+        assert_eq!(calls.get(), SAVED_BLOCK_COLUMNS_PER_TICK);
+        assert!(matches!(
+            reads.read(1, key(-4, 1), fetch),
+            Err(SavedBlockReadError::Busy)
+        ));
+        assert!(reads.read(2, key(-4, 1), fetch).unwrap().is_none());
+        assert_eq!(calls.get(), SAVED_BLOCK_COLUMNS_PER_TICK + 1);
+        for _ in 1..SAVED_BLOCK_REQUESTS_PER_TICK {
+            assert!(reads.read(2, key(-4, 1), fetch).unwrap().is_none());
+        }
+        assert!(matches!(
+            reads.read(2, key(-4, 1), fetch),
+            Err(SavedBlockReadError::Busy)
+        ));
+        assert_eq!(calls.get(), SAVED_BLOCK_COLUMNS_PER_TICK + 1);
+    }
+
+    #[test]
+    fn saved_block_snapshot_reads_the_matching_chunk_entry_and_block_entity() {
+        use super::*;
+        use horizon_core::nbt::NamedTag;
+        use horizon_world::chunk::BlockState;
+
+        let pos = BlockPos::new(-17, 64, -33);
+        let id = mod_api::Identifier::from_parts("example", "marker").unwrap();
+        let fields = |energy| Tag::compound([("energy", Tag::Int(energy))]);
+        let envelope = |value| {
+            Tag::compound([(
+                "example",
+                Tag::compound([("marker", Tag::compound([("value", value)]))]),
+            )])
+        };
+        let entity = Tag::compound([
+            ("id", Tag::String("minecraft:barrel".into())),
+            ("x", Tag::Int(pos.x)),
+            ("y", Tag::Int(pos.y)),
+            ("z", Tag::Int(pos.z)),
+            (ATTACHMENTS_KEY, envelope(fields(7))),
+        ]);
+        let column = |name: &str| {
+            ChunkData::new(NamedTag {
+                name: "".into(),
+                tag: Tag::compound([
+                    ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                    ("xPos", Tag::Int(pos.chunk().x)),
+                    ("zPos", Tag::Int(pos.chunk().z)),
+                    (
+                        "sections",
+                        Tag::List(vec![Tag::compound([
+                            ("Y", Tag::Byte((pos.y >> 4) as i8)),
+                            (
+                                "block_states",
+                                Tag::compound([(
+                                    "palette",
+                                    Tag::List(vec![
+                                        BlockState {
+                                            name: name.to_owned(),
+                                            properties: Default::default(),
+                                        }
+                                        .to_nbt(),
+                                    ]),
+                                )]),
+                            ),
+                        ])]),
+                    ),
+                    (
+                        ATTACHMENTS_KEY,
+                        envelope(Tag::compound([
+                            ("-17,64,-33", fields(5)),
+                            ("nearby", fields(10)),
+                        ])),
+                    ),
+                    ("block_entities", Tag::List(vec![entity.clone()])),
+                ]),
+            })
+            .unwrap()
+        };
+        let barrel = column("minecraft:barrel");
+        for (target, energy) in [
+            (SavedBlockAttachment::ChunkEntry("-17,64,-33".into()), 5),
+            (SavedBlockAttachment::BlockEntity, 7),
+        ] {
+            let saved = saved_block_from_snapshot(&barrel, pos, &target, &id).unwrap();
+            assert_eq!(saved.block, "minecraft:barrel");
+            assert_eq!(
+                saved.attachment.unwrap(),
+                mod_api::Compound::from([("energy".into(), Tag::Int(energy))])
+            );
+        }
+        let other = saved_block_from_snapshot(
+            &barrel,
+            pos,
+            &SavedBlockAttachment::ChunkEntry("absent".into()),
+            &id,
+        )
+        .unwrap();
+        assert_eq!(other.attachment, None);
+        let replaced = column("example:replacement");
+        let saved =
+            saved_block_from_snapshot(&replaced, pos, &SavedBlockAttachment::BlockEntity, &id)
+                .unwrap();
+        assert_eq!(
+            saved,
+            SavedBlock {
+                block: "example:replacement".into(),
+                attachment: None
+            }
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn saved_block_host_accepts_only_the_calling_namespace_and_nonresident_current_handles() {
+        use super::*;
+        with_game(|game| {
+            game.world_root = game.save.root.clone();
+            let level = game.level("minecraft:overworld").unwrap();
+            let _mod = in_mod("saved_probe");
+            let read = |level: LevelRef, pos, namespace, name| {
+                level.saved_block_at(game, pos, SavedBlockAttachment::Chunk, namespace, name)
+            };
+            let empty = [-113, 64, -117];
+            let stale = LevelRef::new(
+                WorldEpoch::new(level.epoch().get() + 1),
+                DimensionKey::OVERWORLD,
+            );
+            assert_eq!(
+                read(stale, empty, "saved_probe", "marker"),
+                Err(SavedBlockReadError::Stale)
+            );
+            assert_eq!(
+                read(level, empty, "other", "marker"),
+                Err(SavedBlockReadError::ForeignAttachment)
+            );
+            assert_eq!(
+                read(level, empty, "saved_probe", "Bad Name"),
+                Err(SavedBlockReadError::ForeignAttachment)
+            );
+            assert_eq!(
+                read(level, [-113, 10000, -117], "saved_probe", "marker"),
+                Err(SavedBlockReadError::InvalidPosition)
+            );
+            let column =
+                horizon_client::chunk::Chunk::with_layout(-8, -8, game.world.shape.column());
+            let registry = game.pack.assets.registry;
+            let biomes = game.res.biomes();
+            game.save
+                .save(&[std::sync::Arc::new(column)], registry, biomes)
+                .unwrap();
+            assert_eq!(
+                read(level, empty, "saved_probe", "marker"),
+                Ok(Some(SavedBlock {
+                    block: "minecraft:air".into(),
+                    attachment: None,
+                }))
+            );
+            assert!(game.chunk(level, [-8, -8]).is_none());
+            assert_eq!(
+                read(level, [-129, 64, -129], "saved_probe", "marker"),
+                Ok(None)
+            );
+        });
+    }
 
     #[test]
     #[ignore = "daily"]

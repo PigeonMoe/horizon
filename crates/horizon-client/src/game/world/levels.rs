@@ -216,21 +216,25 @@ impl Parked {
 }
 
 impl Game<'_> {
-    /// The UUID of an open server level, including levels parked between their ticks.
-    pub(in crate::game) fn level_world_uuid(&self, level: LevelRef) -> Option<u128> {
+    /// The authoritative save of an open server level, without activating a parked level.
+    pub(super) fn saved_level_directory(&self, level: LevelRef) -> Option<&SaveDir> {
         if !self.is_logical_server() || !self.level_handle_current(level) {
             return None;
         }
-        let save = if level.dimension() == self.dim.key() {
-            &self.save
-        } else {
-            let (_, parked) = self
-                .levels
-                .parked
-                .iter()
-                .find(|(dim, _)| dim.id() == level.dimension_id())?;
-            &parked.save
-        };
+        if level.dimension() == self.dim.key() {
+            return Some(&self.save);
+        }
+        let (_, parked) = self
+            .levels
+            .parked
+            .iter()
+            .find(|(dim, _)| dim.id() == level.dimension_id())?;
+        Some(&parked.save)
+    }
+
+    /// The UUID of an open server level, including levels parked between their ticks.
+    pub(in crate::game) fn level_world_uuid(&self, level: LevelRef) -> Option<u128> {
+        let save = self.saved_level_directory(level)?;
         let legacy_root =
             (level.dimension() == DimensionKey::OVERWORLD).then_some(self.world_root.as_path());
         save.world_uuid(legacy_root)

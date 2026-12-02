@@ -161,21 +161,32 @@ fn read_record(
     chunk: ChunkPos,
     offset: u32,
     timestamp: u32,
+    checked: bool,
 ) -> io::Result<Option<ChunkRecord>> {
     if offset == 0 {
         return Ok(None);
     }
     file.seek(SeekFrom::Start(u64::from(offset >> 8) * SECTOR as u64))?;
     let mut header = [0; 5];
-    if file.read(&mut header)? < header.len() {
+    if checked {
+        file.read_exact(&mut header)?;
+    } else if file.read(&mut header)? < header.len() {
         return Ok(None); // "Chunk header is truncated"
     }
     let len = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
     if len == 0 {
-        return Ok(None); // "Chunk is allocated, but stream is missing"
+        return if checked {
+            Err(invalid("allocated chunk stream is missing"))
+        } else {
+            Ok(None)
+        };
     }
     if len as u64 + 4 > (u64::from(offset & 255) * SECTOR as u64) {
-        return Ok(None); // "Chunk stream is truncated"
+        return if checked {
+            Err(invalid("chunk stream is truncated"))
+        } else {
+            Ok(None)
+        };
     }
     let compression = Compression::try_from(header[4] & 127)?;
     let compressed = if header[4] & 128 != 0 {
@@ -184,7 +195,7 @@ fn read_record(
         // data only warns; and a stub whose file is gone is a chunk that is
         // not there (`null`), not a damaged one.
         let path = external_path(directory, chunk);
-        if !path.is_file() {
+        if !checked && !path.is_file() {
             return Ok(None);
         }
         let file = File::open(path)?;
@@ -199,7 +210,7 @@ fn read_record(
         let mut data = vec![0; len - 1];
         match file.read_exact(&mut data) {
             Ok(()) => data,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) if !checked && e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
             Err(e) => return Err(e),
         }
     };
@@ -419,6 +430,36 @@ impl RegionFile {
             chunk,
             self.offsets[i],
             self.timestamps[i],
+            false,
+        )
+    }
+
+    /// Read a record for a persisted identity check. A damaged slot is an error, even
+    /// when the gameplay reader would treat it as absent and regenerate the chunk.
+    pub fn read_checked(&mut self, chunk: ChunkPos) -> io::Result<Option<ChunkRecord>> {
+        let i = slot(self.position, chunk)?;
+        if self.offsets[i] == 0 {
+            if self.file.metadata()?.len() < HEADER as u64 {
+                return Err(invalid("saved region header is truncated"));
+            }
+            // The normal header reader masks invalid sectors. Check the stored slot
+            // before accepting the cached zero as an absent chunk.
+            let mut raw = [0; 4];
+            self.file.seek(SeekFrom::Start((i * 4) as u64))?;
+            self.file.read_exact(&mut raw)?;
+            if raw != [0; 4] {
+                return Err(invalid("invalid saved chunk slot"));
+            }
+            return Ok(None);
+        }
+        let directory = self.path.parent().unwrap_or(Path::new("."));
+        read_record(
+            &mut self.file,
+            directory,
+            chunk,
+            self.offsets[i],
+            self.timestamps[i],
+            true,
         )
     }
 
@@ -496,6 +537,7 @@ impl RegionHeader {
             chunk,
             self.offsets[i],
             self.timestamps[i],
+            false,
         )
     }
 }

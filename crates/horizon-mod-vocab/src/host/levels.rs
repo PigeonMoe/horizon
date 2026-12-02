@@ -21,6 +21,20 @@ pub trait LevelsHost {
 #[doc(hidden)]
 #[horizon_mod_api_macros::host_area]
 pub trait LevelsBackend {
+    /// Side: server. A nonresident block's id and named attachment from a single saved
+    /// chunk record, including an authoritative pending save. Reads only the calling mod's
+    /// namespace and does not load or generate a chunk, add tickets or run attachment codecs.
+    /// Ok(None) means there is no full saved chunk. A missing attachment on a full column
+    /// returns the block with no attachment. Busy can be retried in a later server tick.
+    #[access(WorldOnly)]
+    fn level_saved_block_at(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+        target: SavedBlockAttachment,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<SavedBlock>, SavedBlockReadError>;
     /// Side: server.
     /// Whether any watered-area ticket covers this block. Minimum bounds are inclusive and
     /// maximum bounds exclusive on all three axes. Reads active and parked levels, loads no

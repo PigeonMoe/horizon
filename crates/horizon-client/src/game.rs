@@ -1273,6 +1273,7 @@ struct Game<'a> {
     error: Option<Box<dyn std::error::Error>>,
     message: Option<(String, Instant)>,
     save: Arc<SaveDir>,
+    saved_block_reads: std::cell::RefCell<native_level_refs::SavedBlockReads>,
     level: Level,
     /// Must precede session_lock: dropping the writer drains writes while the world is locked.
     player_autosaves: horizon_client::lan::playerdata::Autosaves,
@@ -10909,6 +10910,7 @@ impl<'a> Game<'a> {
             error: None,
             message: None,
             save,
+            saved_block_reads: Default::default(),
             level,
             player_autosaves: Default::default(),
             session_lock: None,

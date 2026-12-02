@@ -512,6 +512,7 @@ pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
                 };
                 let typed_access_error = result_error(&entry.sig.output).filter(|error| {
                     outer_type(error, "LevelReadError") || outer_type(error, "LevelWriteError")
+                        || outer_type(error, "SavedBlockReadError")
                 });
                 let access = if let Some(error) = typed_access_error {
                     let error = error.to_token_stream();

@@ -16,3 +16,50 @@ impl crate::NoBackend for LevelReadError {
         Self::Unavailable
     }
 }
+
+/// Which persisted attachment to read alongside a block's saved identity.
+#[derive(Clone, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum SavedBlockAttachment {
+    /// The chunk's attachment as a whole.
+    Chunk,
+    /// One compound-valued entry in the chunk attachment.
+    ChunkEntry(String),
+    /// The attachment on the physical block entity at the requested position.
+    BlockEntity,
+}
+
+/// A detached read of one persisted block and the caller's attachment.
+#[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+pub struct SavedBlock {
+    /// The block's namespaced resource id stored in this column.
+    pub block: String,
+    /// The selected persisted value, if that holder and entry were saved.
+    pub attachment: Option<crate::Compound>,
+}
+
+/// Why an authoritative saved block snapshot could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum SavedBlockReadError {
+    /// The named level is stale or has been reopened.
+    Stale,
+    /// This side or phase has no authoritative save.
+    Unavailable,
+    /// The position is outside the level's bounds.
+    InvalidPosition,
+    /// The attachment key is invalid or outside the calling mod's namespace.
+    ForeignAttachment,
+    /// The column is resident. Use the normal live block and attachment reads.
+    Resident,
+    /// This tick's read budget was used. Retry in a later server tick.
+    Busy,
+    /// The record could not be read or decoded. This is distinct from a missing record.
+    ReadFailed,
+}
+
+impl crate::NoBackend for SavedBlockReadError {
+    fn no_backend() -> Self {
+        Self::Unavailable
+    }
+}

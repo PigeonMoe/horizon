@@ -1926,6 +1926,12 @@ pub fn load_light(tag: &Tag, chunk: &mut Chunk, sky_light: bool) {
 }
 
 type RegionCache = Mutex<RegionFiles>;
+
+#[derive(Clone, Copy)]
+enum RecordRead {
+    Gameplay,
+    SavedBlock,
+}
 /// `RegionFileStorage.MAX_CACHE_SIZE`: the region files of a folder kept
 /// open. Each holds a file descriptor: kept for every region ever visited,
 /// a server whose players travel runs out of them (`Too many open files`).
@@ -1978,6 +1984,16 @@ fn cached_region(
     path: &Path,
     create: bool,
 ) -> Result<Option<Arc<Mutex<RegionFile>>>> {
+    cached_region_with(cache, key, path, create, false)
+}
+
+fn cached_region_with(
+    cache: &RegionCache,
+    key: (i32, i32),
+    path: &Path,
+    create: bool,
+    checked: bool,
+) -> Result<Option<Arc<Mutex<RegionFile>>>> {
     let mut cache = cache.lock().map_err(|_| "region cache poisoned")?;
     cache.clock += 1;
     let now = cache.clock;
@@ -2000,7 +2016,8 @@ fn cached_region(
     };
     let region = match region {
         Ok(r) => Some(Arc::new(Mutex::new(r))),
-        Err(_) if !create => None,
+        Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) if !create && !checked => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     cache.regions.insert(key, (region.clone(), now));
@@ -2192,15 +2209,30 @@ fn read_region_record(
     x: i32,
     z: i32,
 ) -> Result<Option<NamedTag>> {
+    read_region_record_with(root, cache, folder, x, z, false)
+}
+
+fn read_region_record_with(
+    root: &Path,
+    cache: &RegionCache,
+    folder: &str,
+    x: i32,
+    z: i32,
+    checked: bool,
+) -> Result<Option<NamedTag>> {
     let key = (x >> 5, z >> 5);
     let path = region_path(root, folder, key.0, key.1);
-    let Some(region) = cached_region(cache, key, &path, false)? else {
+    let Some(region) = cached_region_with(cache, key, &path, false, checked)? else {
         return Ok(None);
     };
-    let record = region
-        .lock()
-        .map_err(|_| "region file poisoned")?
-        .read(ChunkPos::new(x, z))?;
+    let mut region = region.lock().map_err(|_| "region file poisoned")?;
+    let chunk = ChunkPos::new(x, z);
+    let record = if checked {
+        region.read_checked(chunk)?
+    } else {
+        region.read(chunk)?
+    };
+    drop(region);
     Ok(match record {
         Some(r) => Some(r.nbt(Limits::saved())?),
         None => None,
@@ -2737,7 +2769,9 @@ impl SaveDir {
     }
     /// A record as saved: the pending write first, then the region file.
     fn read_record_raw(&self, folder: &str, x: i32, z: i32) -> Option<NamedTag> {
-        self.try_read_record_raw(folder, x, z).ok().flatten()
+        self.try_read_record_raw(folder, x, z, RecordRead::Gameplay)
+            .ok()
+            .flatten()
     }
     /// `read_record_raw`, telling a record that isn't there (`Ok(None)`) from a read that failed
     /// (`Err`, already reported): the second may succeed on a later read.
@@ -2746,6 +2780,7 @@ impl SaveDir {
         folder: &str,
         x: i32,
         z: i32,
+        mode: RecordRead,
     ) -> std::result::Result<Option<NamedTag>, ()> {
         let pending = self
             .pending
@@ -2761,9 +2796,11 @@ impl SaveDir {
             Folder::Entities => &self.entity_regions,
             Folder::Poi => &self.poi_regions,
         };
-        read_region_record(&self.root, cache, folder, x, z)
+        let checked = matches!(mode, RecordRead::SavedBlock);
+        read_region_record_with(&self.root, cache, folder, x, z, checked)
             .inspect(|record| {
-                if self.trusted_fluid_load
+                if !checked
+                    && self.trusted_fluid_load
                     && folder == "region"
                     && let Some(root) = record
                 {
@@ -2780,8 +2817,9 @@ impl SaveDir {
         folder: &str,
         x: i32,
         z: i32,
+        mode: RecordRead,
     ) -> std::result::Result<Option<NamedTag>, ()> {
-        let Some(mut record) = self.try_read_record_raw(folder, x, z)? else {
+        let Some(mut record) = self.try_read_record_raw(folder, x, z, mode)? else {
             return Ok(None);
         };
         match self.upgrade_record(Folder::of(folder), &mut record) {
@@ -2794,7 +2832,9 @@ impl SaveDir {
     }
     /// A record brought to the current version (`upgrade_record`).
     fn read_record(&self, folder: &str, x: i32, z: i32) -> Option<NamedTag> {
-        self.try_read_record(folder, x, z).ok().flatten()
+        self.try_read_record(folder, x, z, RecordRead::Gameplay)
+            .ok()
+            .flatten()
     }
     fn upgrade_record(&self, folder: Folder, record: &mut NamedTag) -> Result<()> {
         upgrade_record(folder, record, || {
@@ -2806,6 +2846,45 @@ impl SaveDir {
     pub fn load(&self, x: i32, z: i32, registry: &BlockRegistry, biomes: &Biomes) -> Option<Chunk> {
         self.try_load(x, z, registry, biomes).ok().flatten()
     }
+    /// The queue's write sequence for expiring a within-tick saved-column snapshot.
+    pub fn saved_block_revision(&self) -> u64 {
+        self.sequence.load(Ordering::Relaxed)
+    }
+    /// A full saved block column, preferring a pending write to its region record.
+    /// Only the saved representation is read. No residency or runtime registration changes.
+    pub fn read_saved_block_column(
+        &self,
+        pos: ChunkPos,
+    ) -> std::io::Result<Option<horizon_world::chunk::ChunkData>> {
+        use std::io::{Error, ErrorKind};
+        let Some(root) = self
+            .try_read_record("region", pos.x, pos.z, RecordRead::SavedBlock)
+            .map_err(|_| Error::other("saved chunk read failed"))?
+        else {
+            return Ok(None);
+        };
+        let status = root
+            .tag
+            .get("Status")
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "missing saved chunk status"))?;
+        let status = ChunkStatus::from_nbt(status)?;
+        if status != ChunkStatus::Full {
+            return Ok(None);
+        }
+        if root.tag.get("xPos") != Some(&Tag::Int(pos.x))
+            || root.tag.get("zPos") != Some(&Tag::Int(pos.z))
+            || root
+                .tag
+                .get("sections")
+                .is_some_and(|sections| !matches!(sections, Tag::List(_)))
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "invalid saved chunk position or sections",
+            ));
+        }
+        horizon_world::chunk::ChunkData::new(root).map(Some)
+    }
     /// `load`, telling a chunk that isn't saved as a full chunk (`Ok(None)`) from a read that
     /// failed (`Err`): a later read may succeed.
     fn try_load(
@@ -2815,7 +2894,7 @@ impl SaveDir {
         registry: &BlockRegistry,
         biomes: &Biomes,
     ) -> std::result::Result<Option<Chunk>, ()> {
-        let Some(root) = self.try_read_record("region", x, z)? else {
+        let Some(root) = self.try_read_record("region", x, z, RecordRead::Gameplay)? else {
             return Ok(None);
         };
         let tables = self.tables.get().map(|t| &**t);
@@ -5209,6 +5288,126 @@ fn effect_details(e: &crate::effects::SavedEffect) -> Vec<(&'static str, Tag)> {
 #[cfg(test)]
 mod tests {
     use crate::mobs::spawner::SpawnDataExt;
+
+    #[test]
+    fn saved_block_column_distinguishes_pending_complete_missing_and_bad_records() {
+        use super::*;
+
+        let root = std::env::temp_dir().join(format!(
+            "horizon-saved-block-column-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let save = SaveDir::new(root.clone(), LevelShape::OVERWORLD);
+        let pos = BlockPos::new(-17, 64, -33);
+        let chunk = pos.chunk();
+        let record = |block: &str, status: ChunkStatus, stored: ChunkPos| NamedTag {
+            name: "".into(),
+            tag: Tag::compound([
+                ("DataVersion", Tag::Int(DATA_VERSION)),
+                ("xPos", Tag::Int(stored.x)),
+                ("zPos", Tag::Int(stored.z)),
+                ("Status", status.to_nbt()),
+                (
+                    "sections",
+                    Tag::List(vec![Tag::compound([
+                        ("Y", Tag::Byte((pos.y >> 4) as i8)),
+                        (
+                            "block_states",
+                            Tag::compound([(
+                                "palette",
+                                Tag::List(vec![
+                                    BlockState {
+                                        name: block.to_owned(),
+                                        properties: Default::default(),
+                                    }
+                                    .to_nbt(),
+                                ]),
+                            )]),
+                        ),
+                    ])]),
+                ),
+                (ATTACHMENTS_KEY, Tag::compound([("example", string(block))])),
+            ]),
+        };
+        let read = || save.read_saved_block_column(chunk);
+        assert!(read().unwrap().is_none() && !root.exists());
+        save.write_records(
+            "region",
+            vec![(
+                (chunk.x, chunk.z),
+                Some(record("minecraft:stone", ChunkStatus::Full, chunk)),
+            )],
+            true,
+        )
+        .unwrap();
+        let expect = |name| {
+            let saved = read().unwrap().unwrap();
+            assert_eq!(saved.block(pos).unwrap().unwrap().name, name);
+            assert_eq!(
+                text(
+                    saved
+                        .root()
+                        .tag
+                        .get(ATTACHMENTS_KEY)
+                        .unwrap()
+                        .get("example")
+                )
+                .as_deref(),
+                Some(name)
+            );
+        };
+        expect("minecraft:stone");
+        let install = |value| {
+            save.pending
+                .lock()
+                .unwrap()
+                .insert((Folder::Region, chunk.x, chunk.z), (2, value));
+        };
+        install(Record::Tag(Arc::new(record(
+            "example:machine",
+            ChunkStatus::Full,
+            chunk,
+        ))));
+        expect("example:machine");
+        install(Record::Tag(Arc::new(record(
+            "minecraft:stone",
+            ChunkStatus::Features,
+            chunk,
+        ))));
+        assert!(read().unwrap().is_none());
+        install(Record::Tag(Arc::new(record(
+            "minecraft:stone",
+            ChunkStatus::Full,
+            ChunkPos::new(9, 9),
+        ))));
+        assert_eq!(read().unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        install(Record::Delete);
+        assert!(read().unwrap().is_none());
+
+        let bad_region = save.region_path("region", 1, 0);
+        let mut header = vec![0; 8192];
+        // Slot zero points inside its own header, not to a chunk.
+        header[..4].copy_from_slice(&0x0000_0101_u32.to_be_bytes());
+        fs::write(bad_region, header).unwrap();
+        let bad = ChunkPos::new(32, 0);
+        assert!(save.raw_chunk(bad.x, bad.z).is_none());
+        assert!(save.read_saved_block_column(bad).is_err());
+        assert!(
+            save.read_saved_block_column(ChunkPos::new(33, 0))
+                .unwrap()
+                .is_none()
+        );
+        fs::create_dir(save.region_path("region", 2, 0)).unwrap();
+        let inaccessible = ChunkPos::new(64, 0);
+        assert!(save.raw_chunk(inaccessible.x, inaccessible.z).is_none());
+        assert!(save.read_saved_block_column(inaccessible).is_err());
+        drop(save);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn saved_preset_editor_stems_supply_shapes_and_facts_below_pack_stems() {
