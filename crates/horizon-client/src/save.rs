@@ -1549,6 +1549,60 @@ pub fn decode_with(
     }
     decode_column(root, registry, biomes, tables, layout)
 }
+fn validate_existing_full_sections(
+    root: &NamedTag,
+    registry: &BlockRegistry,
+    layout: ColumnLayout,
+) -> std::io::Result<()> {
+    use horizon_world::chunk::PalettedContainer as SavedPalette;
+    use std::io::{Error, ErrorKind};
+
+    let Some(Tag::List(sections)) = root.tag.get("sections") else {
+        return Ok(());
+    };
+    for section in sections {
+        let (blocks, biomes) = (section.get("block_states"), section.get("biomes"));
+        if blocks.is_none() && biomes.is_none() {
+            // Boundary sections can contain only light, including outside the build height.
+            continue;
+        }
+        let Some(Tag::Byte(y)) = section.get("Y") else {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "invalid saved section Y",
+            ));
+        };
+        if layout.section_index(i32::from(*y) * 16).is_none() {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "saved section outside level height",
+            ));
+        }
+        if let Some(blocks) = blocks {
+            SavedPalette::from_nbt(blocks, 4096, 4)?;
+            if let Some(Tag::List(palette)) = blocks.get("palette")
+                && palette
+                    .iter()
+                    .any(|state| registry.saved_state_id(state).is_none())
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "unknown saved block state",
+                ));
+            }
+        }
+        if let Some(biomes) = biomes {
+            SavedPalette::from_nbt(biomes, 64, 1)?;
+            if let Some(Tag::List(palette)) = biomes.get("palette")
+                && palette.iter().any(|entry| !matches!(entry, Tag::String(_)))
+            {
+                return Err(Error::new(ErrorKind::InvalidData, "invalid saved biome"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A full chunk with the light saved with it (`isLightOn`), as far terrain
 /// reads another client's cache of a server; `None` without its light.
 pub fn decode_lit(
@@ -2333,6 +2387,54 @@ impl Folder {
     }
 }
 
+/// A prepared saved Full column. It is tied to this opening of the save and the
+/// writes that were authoritative when the read began.
+pub struct ExistingFullChunk {
+    chunk: Chunk,
+    has_legacy_entities: bool,
+    save: std::sync::Weak<SaveDir>,
+    revision: u64,
+}
+
+#[derive(Debug)]
+pub enum ExistingFullRefusal {
+    /// This save was reopened or its queued contents changed. A new read is required.
+    Stale,
+    /// The terrain still owns legacy entity tags. The full entity migration path
+    /// must move these tags before a temporary install can write to the entity region.
+    LegacyEntities,
+    /// The pending writes could not be checked for changes.
+    Read(std::io::Error),
+}
+
+impl ExistingFullChunk {
+    /// Consume a disk result at the level-owner barrier. A live column in this
+    /// instance takes precedence over the saved image. Only a validated existing
+    /// column is returned for installation, and no world is changed here.
+    pub fn claim(
+        self,
+        current: &Arc<SaveDir>,
+        is_resident: impl FnOnce(ChunkPos) -> bool,
+    ) -> std::result::Result<Option<Chunk>, ExistingFullRefusal> {
+        use ExistingFullRefusal::{LegacyEntities, Read, Stale};
+
+        if !self.save.ptr_eq(&Arc::downgrade(current)) {
+            return Err(Stale);
+        }
+        let pos = ChunkPos::new(self.chunk.x, self.chunk.z);
+        if is_resident(pos) {
+            return Ok(None);
+        }
+        if self.revision != current.full_chunk_source_revision().map_err(Read)? {
+            return Err(Stale);
+        }
+        if self.has_legacy_entities {
+            return Err(LegacyEntities);
+        }
+        Ok(Some(self.chunk))
+    }
+}
+
 /// One dimension folder (`dimensions/minecraft/<name>`). Region files are
 /// read lazily by worker threads.
 pub struct SaveDir {
@@ -2850,12 +2952,18 @@ impl SaveDir {
     pub fn saved_block_revision(&self) -> u64 {
         self.sequence.load(Ordering::Relaxed)
     }
-    /// A full saved block column, preferring a pending write to its region record.
-    /// Only the saved representation is read. No residency or runtime registration changes.
+    /// Inspect a full saved terrain record, preferring a pending write to its region record.
+    /// No residency or runtime registration changes.
     pub fn read_saved_block_column(
         &self,
         pos: ChunkPos,
     ) -> std::io::Result<Option<horizon_world::chunk::ChunkData>> {
+        self.checked_full_root(pos)?
+            .map(horizon_world::chunk::ChunkData::new)
+            .transpose()
+    }
+
+    fn checked_full_root(&self, pos: ChunkPos) -> std::io::Result<Option<NamedTag>> {
         use std::io::{Error, ErrorKind};
         let Some(root) = self
             .try_read_record("region", pos.x, pos.z, RecordRead::SavedBlock)
@@ -2883,8 +2991,93 @@ impl SaveDir {
                 "invalid saved chunk position or sections",
             ));
         }
-        horizon_world::chunk::ChunkData::new(root).map(Some)
+        Ok(Some(root))
     }
+
+    /// A revision read synchronized with the writer's pending-map update so a
+    /// sequence allocation cannot be mistaken for an already published record.
+    fn full_chunk_source_revision(&self) -> std::io::Result<u64> {
+        let _pending = self
+            .pending
+            .lock()
+            .map_err(|_| std::io::Error::other("pending writes poisoned"))?;
+        Ok(self.saved_block_revision())
+    }
+
+    /// Prepare exactly one existing Full chunk for the server's regular installation and
+    /// removal paths. A missing or proto terrain record is absent. An invalid terrain or
+    /// entity record is an error, so a temporary install cannot overwrite unreadable data.
+    /// No generation, entity admission, or residency changes occur here.
+    pub fn load_existing_full(
+        self: &Arc<Self>,
+        pos: ChunkPos,
+        registry: &BlockRegistry,
+        biomes: &Biomes,
+    ) -> std::io::Result<Option<ExistingFullChunk>> {
+        use std::io::{Error, ErrorKind};
+
+        let revision = self.full_chunk_source_revision()?;
+        let Some(column) = self.read_saved_block_column(pos)? else {
+            return Ok(None);
+        };
+        let root = column.into_nbt();
+        // Normal gameplay loading tolerates malformed palettes as air. A temporary
+        // column might be saved by a load listener, so it cannot take that fallback.
+        validate_existing_full_sections(&root, registry, self.shape.column())?;
+        let legacy = match root.tag.get("entities") {
+            None => &[][..],
+            Some(Tag::List(list)) => &list[..],
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "invalid legacy entities",
+                ));
+            }
+        };
+        let entities = self
+            .try_read_record("entities", pos.x, pos.z, RecordRead::SavedBlock)
+            .map_err(|_| Error::other("saved entity chunk read failed"))?;
+        let mut current = &[][..];
+        if let Some(entities) = &entities {
+            let matches_pos = matches!(
+                entities.tag.get("Position"),
+                Some(Tag::IntArray(at)) if at.as_slice() == [pos.x, pos.z]
+            );
+            if let (true, Some(Tag::List(list))) = (matches_pos, entities.tag.get("Entities")) {
+                current = list;
+            } else {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "invalid saved entity chunk",
+                ));
+            }
+        }
+        if legacy
+            .iter()
+            .chain(current)
+            .any(|entity| !matches!(entity, Tag::Compound(_)))
+        {
+            return Err(Error::new(ErrorKind::InvalidData, "invalid saved entity"));
+        }
+        if self.trusted_fluid_load {
+            intern_saved_fluids(&root);
+        }
+        let tables = self.tables.get().map(Arc::as_ref);
+        let mut chunk = decode_with(&root, registry, biomes, tables, self.shape.column())
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid saved full chunk"))?;
+        load_light(&root.tag, &mut chunk, self.shape.sky_light);
+        for section in &mut chunk.sections {
+            Arc::make_mut(section).compact();
+        }
+        chunk.entities = legacy.iter().chain(current).cloned().collect();
+        Ok(Some(ExistingFullChunk {
+            chunk,
+            has_legacy_entities: !legacy.is_empty(),
+            save: Arc::downgrade(self),
+            revision,
+        }))
+    }
+
     /// `load`, telling a chunk that isn't saved as a full chunk (`Ok(None)`) from a read that
     /// failed (`Err`): a later read may succeed.
     fn try_load(
@@ -5407,6 +5600,225 @@ mod tests {
         assert!(save.read_saved_block_column(inaccessible).is_err());
         drop(save);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn existing_full_materialization_requires_a_complete_terrain_and_entity_source() {
+        use super::*;
+
+        let (_, biomes) = loot_tests::fixture();
+        let root = std::env::temp_dir().join(format!(
+            "horizon-saved-full-materialize-{}",
+            std::process::id(),
+        ));
+        let save = Arc::new(SaveDir::new(root.clone(), LevelShape::OVERWORLD));
+        let names = ["minecraft:air", "minecraft:stone", "minecraft:water"];
+        let registry = BlockRegistry::from_nbt(&Tag::compound([
+            ("DataVersion", Tag::Int(DATA_VERSION)),
+            (
+                "states",
+                Tag::List(
+                    names
+                        .map(|name| Tag::compound([("id", string(name))]))
+                        .to_vec(),
+                ),
+            ),
+            (
+                "defaults",
+                Tag::compound(
+                    names
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, name)| (name, Tag::Int(i as i32))),
+                ),
+            ),
+        ]))
+        .unwrap();
+        let col = ChunkPos::new(-2, 3);
+        let pig = Tag::compound([("id", string("minecraft:pig"))]);
+        let sheep = Tag::compound([("id", string("minecraft:sheep"))]);
+        let goat = Tag::compound([("id", string("minecraft:goat"))]);
+        let record = |status: Option<ChunkStatus>, block| {
+            let mut tag = Tag::compound([
+                ("DataVersion", Tag::Int(DATA_VERSION)),
+                ("xPos", Tag::Int(col.x)),
+                ("zPos", Tag::Int(col.z)),
+                (
+                    "sections",
+                    Tag::List(vec![Tag::compound([
+                        ("Y", Tag::Byte(4)),
+                        (
+                            "block_states",
+                            Tag::compound([(
+                                "palette",
+                                Tag::List(vec![
+                                    BlockState {
+                                        name: block,
+                                        properties: Default::default(),
+                                    }
+                                    .to_nbt(),
+                                ]),
+                            )]),
+                        ),
+                    ])]),
+                ),
+                ("entities", Tag::List(vec![pig.clone()])),
+            ]);
+            if let (Tag::Compound(root), Some(status)) = (&mut tag, status) {
+                root.insert("Status".into(), status.to_nbt());
+            }
+            NamedTag {
+                name: "".into(),
+                tag,
+            }
+        };
+        let pending = |folder, value| {
+            save.pending
+                .lock()
+                .unwrap()
+                .insert((folder, col.x, col.z), (1, value));
+        };
+        let read = || save.load_existing_full(col, &registry, &biomes);
+        assert!(read().unwrap().is_none());
+        pending(
+            Folder::Region,
+            Record::Tag(Arc::new(record(
+                Some(ChunkStatus::Features),
+                "minecraft:stone".into(),
+            ))),
+        );
+        assert!(read().unwrap().is_none());
+        pending(
+            Folder::Region,
+            Record::Tag(Arc::new(record(
+                Some(ChunkStatus::Full),
+                "example:missing_mod_block".into(),
+            ))),
+        );
+        assert!(
+            read().is_err(),
+            "ordinary palette fallback must not quietly replace unknown blocks with air"
+        );
+        pending(
+            Folder::Region,
+            Record::Tag(Arc::new(record(None, "minecraft:stone".into()))),
+        );
+        assert!(
+            read().is_err(),
+            "a materialized column requires explicit Full status"
+        );
+
+        save.write_records(
+            "region",
+            vec![(
+                (col.x, col.z),
+                Some(record(Some(ChunkStatus::Full), "minecraft:stone".into())),
+            )],
+            true,
+        )
+        .unwrap();
+        save.save_entities(vec![((col.x, col.z), vec![sheep])])
+            .unwrap();
+        pending(
+            Folder::Region,
+            Record::Tag(Arc::new(record(
+                Some(ChunkStatus::Full),
+                "minecraft:water".into(),
+            ))),
+        );
+        let entity_record = |entities| {
+            Record::Tag(Arc::new(NamedTag {
+                name: "".into(),
+                tag: Tag::compound([
+                    ("DataVersion", Tag::Int(DATA_VERSION)),
+                    ("Position", Tag::IntArray(vec![col.x, col.z])),
+                    ("Entities", entities),
+                ]),
+            }))
+        };
+        pending(
+            Folder::Entities,
+            entity_record(Tag::List(vec![goat.clone()])),
+        );
+        let material = read().unwrap().unwrap();
+        assert!(material.has_legacy_entities);
+        assert!(matches!(
+            read().unwrap().unwrap().claim(&save, |_| false),
+            Err(ExistingFullRefusal::LegacyEntities)
+        ));
+        let loaded = material.chunk;
+        assert_eq!(
+            loaded.block(0, 64, 0),
+            registry.default_state("minecraft:water").unwrap()
+        );
+        assert_eq!(loaded.entities, vec![pig.clone(), goat]);
+        assert!(!loaded.generated && !loaded.fresh);
+
+        pending(Folder::Entities, Record::Delete);
+        assert_eq!(read().unwrap().unwrap().chunk.entities, vec![pig.clone()]);
+        pending(Folder::Entities, entity_record(string("corrupt")));
+        assert!(
+            read().is_err(),
+            "a failed entity read must not become an empty entity save"
+        );
+
+        let mut modern = record(Some(ChunkStatus::Full), "minecraft:water".into());
+        *modern.tag.get_mut("entities").unwrap() = Tag::List(Vec::new());
+        pending(Folder::Region, Record::Tag(Arc::new(modern)));
+        let cow = Tag::compound([("id", string("minecraft:cow"))]);
+        pending(
+            Folder::Entities,
+            entity_record(Tag::List(vec![cow.clone()])),
+        );
+        let claimed = read()
+            .unwrap()
+            .unwrap()
+            .claim(&save, |_| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.entities, vec![cow]);
+        assert_eq!(
+            claimed.block(0, 64, 0),
+            registry.default_state("minecraft:water").unwrap()
+        );
+        drop(save);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn existing_full_claim_prioritizes_live_in_the_same_save_instance_only() {
+        use super::*;
+
+        let root = std::env::temp_dir().join("horizon-existing-full-claim");
+        let first = Arc::new(SaveDir::new(root.clone(), LevelShape::OVERWORLD));
+        let reopened = Arc::new(SaveDir::new(root, LevelShape::OVERWORLD));
+        let pos = ChunkPos::new(-2, 3);
+        let prepare = || ExistingFullChunk {
+            chunk: Chunk::empty(pos.x, pos.z),
+            has_legacy_entities: false,
+            save: Arc::downgrade(&first),
+            revision: first.saved_block_revision(),
+        };
+        assert!(matches!(
+            prepare().claim(&reopened, |_| unreachable!()),
+            Err(ExistingFullRefusal::Stale)
+        ));
+        let stale = prepare();
+        first.sequence.fetch_add(1, Ordering::Relaxed);
+        assert!(matches!(
+            stale.claim(&first, |_| false),
+            Err(ExistingFullRefusal::Stale)
+        ));
+        let stale = prepare();
+        first.sequence.fetch_add(1, Ordering::Relaxed);
+        assert!(matches!(
+            stale.claim(&first, |asked| asked == pos),
+            Ok(None)
+        ));
+        assert!(matches!(
+            prepare().claim(&first, |_| false),
+            Ok(Some(chunk)) if (chunk.x, chunk.z) == (pos.x, pos.z)
+        ));
     }
 
     #[test]
