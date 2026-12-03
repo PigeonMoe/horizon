@@ -15,6 +15,8 @@ mod fire_contact;
 mod liquid_contact;
 #[path = "tests/fall_contact.rs"]
 mod fall_contact;
+#[path = "tests/farmland_trample.rs"]
+mod farmland_trample;
 #[path = "tests/sprint_attempt.rs"]
 mod sprint_attempt;
 #[path = "tests/starvation.rs"]

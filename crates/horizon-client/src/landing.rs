@@ -40,6 +40,42 @@ pub fn native_farmland_trample(
     crate::native_client_hooks::farmland_trample(context, entity, pos, state, distance, cancel);
 }
 
+#[derive(Clone, Copy)]
+pub struct FarmlandTramplePlayer<'a> {
+    pub uuid: u128,
+    pub name: &'a str,
+    pub permission_level: u8,
+}
+
+/// The policy dispatch shares the actual landing, after the original hook.
+#[inline(never)]
+pub fn native_farmland_trample_pre(
+    context: &LoopContext,
+    dimension: &str,
+    pos: [i32; 3],
+    player: Option<u128>,
+    name: &str,
+    permission_level: u8,
+    cancel: &mut bool,
+) {
+    if *cancel
+        || context.side() != horizon_world::native_load_context::LoopSide::Server
+        || !mod_api::__private::listened(mod_api::HookId::FarmlandTramplePre)
+    {
+        return;
+    }
+    let reader = horizon_client_render::api_context::LoopReader(context);
+    mod_api::dispatch_farmland_trample_pre(
+        &reader.context(),
+        dimension,
+        pos,
+        player,
+        name,
+        permission_level,
+        cancel,
+    );
+}
+
 /// Call the footwear policy only while the action owns the worn feet item.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -207,6 +243,7 @@ fn registered_sound(context: &LoopContext, id: Option<&str>) -> Option<&'static 
 pub struct LandingEquipment<'a> {
     boots: Option<PlayerFootwear<'a>>,
     helmet: Option<FlightHelmet<'a>>,
+    farmland_player: Option<(&'static str, FarmlandTramplePlayer<'a>)>,
     origin: Option<Vec3>,
     check_environment_damage: bool,
     paused_fall: Option<Box<PausedFallDamage>>,
@@ -291,6 +328,7 @@ impl<'a> LandingEquipment<'a> {
         saved: Option<&'a horizon_core::nbt::Tag>,
         just_stopped_gliding: bool,
         check_environment_damage: bool,
+        farmland_player: Option<(&'static str, FarmlandTramplePlayer<'a>)>,
     ) -> Option<Self> {
         let [head, _, _, feet] = armor;
         let boots = PlayerFootwear::new(uuid, mode, feet.as_ref(), saved);
@@ -305,9 +343,14 @@ impl<'a> LandingEquipment<'a> {
             None
         };
         let check_environment_damage = uuid.is_some() && check_environment_damage;
-        (boots.is_some() || helmet.is_some() || check_environment_damage).then_some(Self {
+        (boots.is_some()
+            || helmet.is_some()
+            || check_environment_damage
+            || farmland_player.is_some())
+        .then_some(Self {
             boots,
             helmet,
+            farmland_player,
             origin: None,
             check_environment_damage,
             paused_fall: None,
@@ -919,6 +962,21 @@ impl BlockLandingWorld for MotionWorld<'_, '_, '_> {
             distance,
             &mut cancel,
         );
+        if let Some((dimension, player)) = self
+            .landing_equipment
+            .as_ref()
+            .and_then(|equipment| equipment.farmland_player)
+        {
+            native_farmland_trample_pre(
+                self.loop_context,
+                dimension,
+                [position.x, position.y, position.z],
+                Some(player.uuid),
+                player.name,
+                player.permission_level,
+                &mut cancel,
+            );
+        }
         cancel
             || self
                 .landing_equipment
