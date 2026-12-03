@@ -29,6 +29,12 @@ impl Game<'_> {
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
         }
+        self.strike_dragon_target(id);
+        true
+    }
+
+    /// Player melee on a selected part or End crystal.
+    pub(super) fn strike_dragon_target(&mut self, id: u32) {
         // A dragon part is no LivingEntity: `canCriticalAttack` is false.
         let (amount, scale, _, _) = self.melee_damage(
             "minecraft:ender_dragon",
@@ -56,7 +62,6 @@ impl Game<'_> {
             self.special_attack_exhaustion();
         }
         self.attack_ticks = 0;
-        true
     }
     /// `VehicleEntity.hurtServer` from the player's attack.
     pub(super) fn attack_cart(&mut self) -> bool {

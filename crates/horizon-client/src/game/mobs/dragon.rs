@@ -6082,6 +6082,125 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn a_guest_dragon_attack_uses_the_selected_part_at_the_edge_of_reach() {
+        use mod_api::ActionRefused;
+
+        super::super::native_guest_turn_tests::with_guests(|game| {
+            const DRAGON_ID: u32 = 701;
+            const GUEST: u32 = 12;
+            const HEAD: usize = 0;
+            const FEET: [f64; 3] = [8.0, 60.0, 4.25];
+            let dragon_at = Vec3::new(4.5, 64.0, 4.75);
+            let set_dragon = |game: &mut Game<'_>| {
+                let mut dragon = Dragon::new(dragon_at, 0.0, 0);
+                dragon.id = DRAGON_ID;
+                game.replace_resident_dragon(dragon);
+                game.place_dragon_parts();
+            };
+            let place_guest = |game: &mut Game<'_>, at: [f64; 3], aim: [f64; 3]| {
+                game.lan.as_mut().unwrap().hub.update_guest(GUEST, |guest| {
+                    guest.position = at;
+                    guest.previous_position = at;
+                    if let Some(body) = guest.motion.as_mut() {
+                        body.position = Vec3::new(at[0], at[1], at[2]);
+                    }
+                    let [x, y, z] = aim;
+                    let vertical = y - at[1] - guest.eye_height();
+                    let (x, z) = (x - at[0], z - at[2]);
+                    guest.yaw = (-x.atan2(z)).to_degrees() as f32;
+                    guest.pitch = (-vertical.atan2(x.hypot(z))).to_degrees() as f32;
+                });
+            };
+            let guest_index = game.guest_index(GUEST).unwrap();
+            let body_id = (DRAGON_ID + 1 + BODY as u32) as i32;
+            let aim = [6.5, 64.45, 4.25];
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
+                .unwrap();
+            set_dragon(game);
+
+            place_guest(game, [20.0, FEET[1], FEET[2]], aim);
+            assert_eq!(
+                game.guest_attack(GUEST, guest_index, body_id),
+                Err(ActionRefused::OutOfReach)
+            );
+            place_guest(game, FEET, aim);
+            game.border.set_center([8.0, 4.25]);
+            game.border.set_size(2.0);
+            assert_eq!(
+                game.guest_attack(GUEST, guest_index, body_id),
+                Err(ActionRefused::Protected)
+            );
+            game.border.set_size(100.0);
+            assert_eq!(game.dragon.as_ref().unwrap().health, MAX_HEALTH);
+
+            let cover = [7, 63, 4];
+            let registry = game.pack.assets.registry;
+            game.level_set(cover, registry.default_state("minecraft:stone").unwrap())
+                .unwrap();
+            game.as_guest(GUEST, |game| {
+                let (eye, direction) = game.aim().unwrap();
+                let (_, distance, _) = game.remote_dragon_part_hit(eye, direction, 3.0).unwrap();
+                assert!(!game.before_block(distance));
+            })
+            .unwrap();
+            game.level_set(cover, registry.default_state("minecraft:air").unwrap())
+                .unwrap();
+
+            let (yaw, pitch) = game
+                .as_guest(GUEST, |game| {
+                    game.attack_ticks = 100;
+                    let (eye, direction) = game.aim().unwrap();
+                    let (target, distance, _) =
+                        game.remote_dragon_part_hit(eye, direction, 3.0).unwrap();
+                    assert_eq!(target, body_id);
+                    assert!((2.68..2.71).contains(&distance));
+                    assert!(game.before_block(distance));
+                    let center = game.dragon.as_ref().unwrap().part_box(BODY).center();
+                    let ray = [center.x - eye[0], center.y - eye[1], center.z - eye[2]];
+                    let length = ray
+                        .iter()
+                        .map(|component| component * component)
+                        .sum::<f64>()
+                        .sqrt();
+                    assert!(
+                        game.remote_dragon_part_hit(eye, ray.map(|axis| axis / length), 3.0)
+                            .is_none()
+                    );
+                    (game.yaw, game.pitch)
+                })
+                .unwrap();
+
+            assert_eq!(game.guest_attack(GUEST, guest_index, body_id), Ok(true));
+            let dragon = game.dragon.as_ref().unwrap();
+            assert_eq!(dragon.health, MAX_HEALTH - 1.25);
+            assert_eq!(dragon.hurt_by_player.unwrap().0, FightWho::Guest(GUEST));
+            let guest = game.lan.as_ref().unwrap().hub.guest(GUEST).unwrap();
+            assert_eq!((guest.yaw, guest.pitch), (yaw, pitch));
+            assert_eq!(guest.position, FEET);
+
+            set_dragon(game);
+            let head_id = (DRAGON_ID + 1 + HEAD as u32) as i32;
+            place_guest(game, [6.0, 63.0, -1.75], [4.5, 64.25, -1.75]);
+            game.as_guest(GUEST, |game| game.attack_ticks = 100)
+                .unwrap();
+            assert_eq!(game.guest_attack(GUEST, guest_index, head_id), Ok(true));
+            assert_eq!(game.dragon.as_ref().unwrap().health, MAX_HEALTH - 1.0);
+
+            game.discard_resident_dragon();
+            assert_eq!(
+                game.guest_attack(GUEST, guest_index, head_id),
+                Err(ActionRefused::InvalidTarget)
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn a_guests_dragon_part_swing_checks_the_parent_at_the_damage_boundary() {
         use mod_api::{EntityDamageTargetPreEvent, Flow, Hooks, LevelRandomHost, ModEntry};
         use std::sync::{Arc, Mutex};

@@ -691,9 +691,13 @@ impl Game<'_> {
         };
         let (old_yaw, old_pitch) = (host.hub.guests[gi].yaw, host.hub.guests[gi].pitch);
         let boat = self.boats.iter().position(|boat| boat.id as i32 == id);
-        // A packet names its target already. Keep the attacker's actual yaw
-        // for the boat's knockback instead of aiming a ray at its center.
-        if boat.is_none() && self.look_at_entity(gi, id, None).is_none() {
+        let dragon_part = u32::try_from(id)
+            .ok()
+            .and_then(|id| self.resident_dragon_part(id))
+            .and_then(|(dragon, part)| dragon.alive().then_some(part));
+        // The packet's boat or dragon part already passed border and box range
+        // checks. Keep the attacker's look and use the selected target.
+        if boat.is_none() && dragon_part.is_none() && self.look_at_entity(gi, id, None).is_none() {
             return Err(ActionRefused::InvalidTarget);
         }
         // A mace's smash sets the attacker's velocity and sends it at once, before the
@@ -707,6 +711,8 @@ impl Game<'_> {
                 if let Some(index) = boat {
                     g.strike_boat(index);
                     g.swing_arm();
+                } else if let Some(part) = dragon_part {
+                    g.strike_dragon_target(crate::game::dragon::SPECIAL + part as u32);
                 } else {
                     g.attack();
                 }
