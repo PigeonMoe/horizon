@@ -53,6 +53,25 @@ macro_rules! acting_landing_equipment {
             $game.level.player_extra.as_ref(),
             $stopped_gliding,
             mod_api::__private::listened(mod_api::HookId::PlayerEnvironmentDamagePre),
+            match (
+                $game.lan_acting_uuid,
+                $game.lan_acting_name.as_deref(),
+                $game.lan_acting_permission,
+            ) {
+                (Some(uuid), Some(name), Some(permission_level))
+                    if mod_api::__private::listened(mod_api::HookId::FarmlandTramplePre) =>
+                {
+                    Some((
+                        $game.dim.id(),
+                        horizon_client::landing::FarmlandTramplePlayer {
+                            uuid,
+                            name,
+                            permission_level,
+                        },
+                    ))
+                }
+                _ => None,
+            },
         )
     };
 }

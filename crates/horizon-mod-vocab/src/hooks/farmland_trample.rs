@@ -13,6 +13,21 @@ pub trait Hooks {
         target = "horizon_client_lib::landing::native_farmland_trample"
     )]
     fn farmland_trample();
+
+    /// Cancels the pending farmland conversion by a real server player or living mob.
+    /// The level and optional player identity are captured by the engine at the
+    /// landing. Vanilla's chance, size and griefing checks have already passed.
+    /// A veto keeps the farmland and crop while the fall itself keeps running.
+    #[hook(
+        side = "server",
+        contract = "cancel",
+        out = "cancel",
+        context = "loop",
+        paper = "PlayerInteractEvent (PHYSICAL), EntityInteractEvent",
+        cancellable = true,
+        target = "horizon_client_lib::landing::native_farmland_trample_pre"
+    )]
+    fn farmland_trample_pre();
 }
 
 /// Original upstream notes; the existing fork event above owns this moment.
