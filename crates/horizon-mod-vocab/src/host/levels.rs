@@ -21,6 +21,22 @@ pub trait LevelsHost {
 #[doc(hidden)]
 #[horizon_mod_api_macros::host_area]
 pub trait LevelsBackend {
+    /// Side: server. Ask the regular inventory transfer policy for two verified
+    /// mod-owned endpoints in this active level, including nonresident Full columns.
+    /// The engine checks the current carrier and exact caller-owned marker at both
+    /// positions before dispatch. Valid live markers take precedence over disk.
+    /// Returns false for a missing or mismatched installation or a policy veto.
+    /// This call neither moves items nor loads a chunk. Policy callbacks cannot
+    /// recursively authorize another move. Use the answer immediately for the same
+    /// move and keep both inventory writes in one transaction.
+    #[access(WorldOnly)]
+    fn level_allow_verified_inventory_transfer(
+        &self,
+        level: LevelRef,
+        source: &InventoryTransferEndpoint,
+        destination: &InventoryTransferEndpoint,
+        stack: &ItemStack,
+    ) -> Result<bool, SavedBlockReadError>;
     /// Side: server. A nonresident block's id and named attachment from a single saved
     /// chunk record, including an authoritative pending save. Reads only the calling mod's
     /// namespace and does not load or generate a chunk, add tickets or run attachment codecs.

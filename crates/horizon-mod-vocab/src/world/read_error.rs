@@ -50,6 +50,30 @@ pub enum ExistingFullBlock {
     Present(String),
 }
 
+/// The physical holder of a mod-owned inventory marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+pub enum InventoryMarkerHolder {
+    /// A block entity at the endpoint position.
+    BlockEntity,
+    /// The entry named `x,y,z` in the endpoint's chunk attachment, using its actual coordinates.
+    ChunkEntry,
+}
+
+/// Expected installation identity of one endpoint of a mod-owned inventory transfer.
+#[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+pub struct InventoryTransferEndpoint {
+    /// The block position to verify in the level passed to the policy check.
+    pub position: [i32; 3],
+    /// The actual block resource id, including its namespace.
+    pub carrier: crate::Identifier,
+    /// The caller-owned persisted attachment to check.
+    pub marker: crate::Identifier,
+    /// The physical holder in which that marker must exist at this position.
+    pub holder: InventoryMarkerHolder,
+    /// The full persisted marker, including any installation generation the caller uses.
+    pub expected: crate::Compound,
+}
+
 /// Why an authoritative saved block snapshot could not be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
 #[non_exhaustive]

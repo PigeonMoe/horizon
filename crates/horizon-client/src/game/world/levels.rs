@@ -217,7 +217,7 @@ impl Parked {
 
 impl Game<'_> {
     /// The authoritative save of an open server level, without activating a parked level.
-    pub(super) fn saved_level_directory(&self, level: LevelRef) -> Option<&SaveDir> {
+    pub(super) fn saved_level_directory(&self, level: LevelRef) -> Option<&Arc<SaveDir>> {
         if !self.is_logical_server() || !self.level_handle_current(level) {
             return None;
         }

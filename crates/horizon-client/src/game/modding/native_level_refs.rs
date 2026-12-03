@@ -33,11 +33,20 @@ const SAVED_BLOCK_REQUESTS_PER_TICK: usize = 64;
 
 type SavedColumn = Result<Option<ChunkData>, SavedBlockReadError>;
 
-#[derive(PartialEq, Eq)]
 struct SavedColumnKey {
     level: LevelRef,
+    save: std::sync::Weak<horizon_client::save::SaveDir>,
     pos: ChunkPos,
     revision: u64,
+}
+
+impl PartialEq for SavedColumnKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.level == other.level
+            && self.save.ptr_eq(&other.save)
+            && self.pos == other.pos
+            && self.revision == other.revision
+    }
 }
 
 /// Bounded raw column snapshots. Keys include the level's world epoch and open generation.
@@ -219,6 +228,7 @@ impl Game<'_> {
         let save = self.saved_level_directory(level).ok_or(Unavailable)?;
         let key = SavedColumnKey {
             level,
+            save: std::sync::Arc::downgrade(save),
             pos: chunk,
             revision: save.saved_block_revision(),
         };
@@ -480,6 +490,120 @@ impl Game<'_> {
             return false;
         }
         !self.container_move_canceled(source, destination, stack)
+    }
+    pub(super) fn level_allow_verified_inventory_transfer(
+        &self,
+        level: LevelRef,
+        source: &mod_api::InventoryTransferEndpoint,
+        destination: &mod_api::InventoryTransferEndpoint,
+        stack: &ItemStack,
+    ) -> Result<bool, SavedBlockReadError> {
+        use SavedBlockReadError::{Busy, ForeignAttachment, InvalidPosition, Stale, Unavailable};
+
+        if !self.level_handle_current(level) {
+            return Err(Stale);
+        }
+        if !self.level_in_place(level) || self.world_root.as_os_str().is_empty() {
+            return Err(Unavailable);
+        }
+        let calling = mod_api::content::crash::current_native_call()
+            .filter(|calling| mod_api::__private::mod_dispatch_enabled(calling.id))
+            .ok_or(Unavailable)?;
+        // This also has a read-only Host route, as do the policy listeners.
+        // Do not let a listener enter the same cancellation phase recursively.
+        if matches!(calling.hook, "inventory_move_item" | "inventory_stack_move") {
+            return Err(Busy);
+        }
+        for endpoint in [source, destination] {
+            if endpoint.marker.namespace() != calling.id {
+                return Err(ForeignAttachment);
+            }
+            let [x, y, z] = endpoint.position;
+            if !chunk_in_world([x >> 4, z >> 4]) || !self.world.shape.contains_y(y) {
+                return Err(InvalidPosition);
+            }
+            if self.world.carrier_fences.locks_cell(&endpoint.position) {
+                return Err(Busy);
+            }
+        }
+        if stack.count == 0
+            || stack.item.as_ref() == "minecraft:air"
+            || source.expected.is_empty()
+            || destination.expected.is_empty()
+        {
+            return Ok(false);
+        }
+
+        // Both proofs come from the same in-place save opening. If the writer's
+        // authoritative pending record changes between the reads, retry the pair.
+        let revision = self.save.saved_block_revision();
+        let valid = self.verified_inventory_endpoint(level, source)?
+            && self.verified_inventory_endpoint(level, destination)?;
+        if self.save.saved_block_revision() != revision {
+            return Err(Busy);
+        }
+        Ok(valid && !self.container_move_canceled(source.position, destination.position, stack))
+    }
+
+    fn verified_inventory_endpoint(
+        &self,
+        level: LevelRef,
+        endpoint: &mod_api::InventoryTransferEndpoint,
+    ) -> Result<bool, SavedBlockReadError> {
+        use SavedBlockReadError::ReadFailed;
+        use mod_api::InventoryMarkerHolder::{BlockEntity, ChunkEntry};
+
+        let [x, y, z] = endpoint.position;
+        let carrier = endpoint.carrier.to_string();
+        if self.pack.assets.registry.default_state(&carrier).is_none() {
+            return Ok(false);
+        }
+        let target = match endpoint.holder {
+            BlockEntity => SavedBlockAttachment::BlockEntity,
+            ChunkEntry => SavedBlockAttachment::ChunkEntry(format!("{x},{y},{z}")),
+        };
+        let namespace = endpoint.marker.namespace();
+        let name = endpoint.marker.path();
+        if !self.world.loaded(x, z) {
+            return self
+                .level_saved_block_at(level, endpoint.position, target, namespace, name)
+                .map(|saved| {
+                    saved.is_some_and(|saved| {
+                        saved.block == carrier
+                            && saved.attachment.as_ref() == Some(&endpoint.expected)
+                    })
+                });
+        }
+
+        let block = self.world.block(x, y, z);
+        if self.res.facts().get(block).name.as_ref() != carrier.as_str() {
+            return Ok(false);
+        }
+        let key = (x, y, z);
+        let attachments = match endpoint.holder {
+            BlockEntity => self
+                .world
+                .block_entities
+                .get(&key)
+                .and_then(|_| self.world.block_entities.attachments(key)),
+            ChunkEntry => self
+                .world
+                .chunks
+                .get(&(x >> 4, z >> 4))
+                .and_then(|chunk| chunk.saved.as_ref())
+                .map(|extras| &extras.attachments),
+        };
+        let Some(attachments) = attachments else {
+            return Ok(false);
+        };
+        let mut marker = attachments
+            .persisted_value(namespace, name)
+            .map_err(|_| ReadFailed)?;
+        if let SavedBlockAttachment::ChunkEntry(key) = target {
+            marker = attachment_compound(marker.and_then(|map| map.get(&key.as_str().into())))
+                .map_err(|_| ReadFailed)?;
+        }
+        Ok(marker == Some(&endpoint.expected))
     }
     /// The single residency boundary for typed server-level reads.
     pub(super) fn native_level_world_result(
@@ -1184,6 +1308,7 @@ mod tests {
         };
         let key = |x, revision| SavedColumnKey {
             level,
+            save: std::sync::Weak::new(),
             pos: ChunkPos::new(x, -1),
             revision,
         };
@@ -1355,6 +1480,305 @@ mod tests {
                 read(level, [-129, 64, -129], "saved_probe", "marker"),
                 Ok(None)
             );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn verified_cold_inventory_transfer_reuses_the_read_only_policy_inside_guest_transactions() {
+        use super::super::api_values::TryIntoApi;
+        use super::*;
+        use horizon_client::{
+            chunk::{Chunk, ChunkExtras},
+            containers::BlockEntity,
+        };
+        use mod_api::{
+            Compound, Flow, HostTransaction, InventoryMarkerHolder, InventoryTransferEndpoint,
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicU8, Ordering},
+        };
+
+        const BODY: [i32; 3] = [2049, 69, -2078];
+        const PORT: [i32; 3] = [2049, 72, -2078];
+        const PLAIN: [i32; 3] = [2050, 72, -2078];
+        const COL: (i32, i32) = (128, -130);
+
+        type Calls = Arc<Mutex<Vec<(&'static str, [i32; 3], [i32; 3])>>>;
+
+        struct InventoryOwner;
+
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for InventoryOwner {}
+
+        struct Policy {
+            mode: Arc<AtomicU8>,
+            calls: Calls,
+            source: InventoryTransferEndpoint,
+            destination: InventoryTransferEndpoint,
+        }
+
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Policy {
+            fn inventory_move_item(
+                &self,
+                host: &dyn mod_api::Host,
+                event: &mut mod_api::InventoryMoveItemEvent<'_>,
+            ) -> Flow {
+                assert_eq!(host.dimension(), "minecraft:overworld");
+                assert_eq!(event.item, "minecraft:stone");
+                let level = host.level(host.dimension()).unwrap();
+                let stack = ItemStack::new(event.item, 3).try_into_api().unwrap();
+                assert_eq!(
+                    level.allow_verified_inventory_transfer(
+                        host,
+                        &self.source,
+                        &self.destination,
+                        &stack,
+                    ),
+                    Err(SavedBlockReadError::Busy),
+                );
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(("policy", event.source, event.destination));
+                // Same position-only contract as PurtmarsArea's redstone policy.
+                let blocked = match self.mode.load(Ordering::Relaxed) {
+                    1 => event.source == PORT,
+                    2 => event.destination == BODY,
+                    3 => (event.source == BODY) != (event.destination == BODY),
+                    _ => false,
+                };
+                if blocked {
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                }
+            }
+
+            fn inventory_stack_move(
+                &self,
+                _: &dyn mod_api::Host,
+                event: &mut mod_api::InventoryStackMoveEvent<'_>,
+            ) -> Flow {
+                assert_eq!(event.dimension, "minecraft:overworld");
+                assert_eq!(event.stack.count(), 3);
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(("stack", event.source, event.destination));
+                Flow::Continue
+            }
+        }
+
+        let compound = |tag| match tag {
+            Tag::Compound(value) => value,
+            _ => unreachable!(),
+        };
+        let marker = |id: &str, generation| {
+            Compound::from([
+                ("id".into(), Tag::String(id.into())),
+                ("energy_generation".into(), Tag::Long(generation)),
+            ])
+        };
+        let id = |name| mod_api::Identifier::parse(name).unwrap();
+        let body = InventoryTransferEndpoint {
+            position: BODY,
+            carrier: id("minecraft:player_head"),
+            marker: id("saved_inventory:network_state"),
+            holder: InventoryMarkerHolder::BlockEntity,
+            expected: marker("NUCLEAR_REACTOR", 21),
+        };
+        let port = InventoryTransferEndpoint {
+            position: PORT,
+            carrier: id("minecraft:cyan_terracotta"),
+            marker: id("saved_inventory:plain_energy_nodes"),
+            holder: InventoryMarkerHolder::ChunkEntry,
+            expected: marker("REACTOR_ACCESS_PORT", 22),
+        };
+        let envelope = |name: &str, value: Tag| {
+            Attachments::from_nbt(compound(Tag::compound([(
+                "saved_inventory",
+                Tag::compound([(name, Tag::compound([("value", value)]))]),
+            )])))
+        };
+        let calls = Calls::default();
+        let mode = Arc::new(AtomicU8::new(0));
+        let mods = vec![
+            ModEntry::new("saved_inventory", Box::new(InventoryOwner)),
+            ModEntry::new(
+                "inventory_policy",
+                Box::new(Policy {
+                    mode: mode.clone(),
+                    calls: calls.clone(),
+                    source: port.clone(),
+                    destination: body.clone(),
+                }),
+            ),
+        ]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            super::super::native_guest_turn_tests::with_guests(|game| {
+                let first = tempfile::tempdir().unwrap();
+                game.world_root = first.path().to_owned();
+                game.save = Arc::new(horizon_client::save::SaveDir::new(
+                    game.world_root.clone(),
+                    game.world.shape,
+                ));
+                let _phase =
+                    mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+                let level = game.level("minecraft:overworld").unwrap();
+                let _mod = in_mod("saved_inventory");
+                let stone = ItemStack::new("minecraft:stone", 3).try_into_api().unwrap();
+                let column = |game: &Game<'_>, port_marker: Tag| {
+                    let mut column = Chunk::with_layout(COL.0, COL.1, game.world.layout());
+                    let registry = game.pack.assets.registry;
+                    for ([x, y, z], name) in [
+                        (BODY, "minecraft:player_head"),
+                        (PORT, "minecraft:cyan_terracotta"),
+                        (PLAIN, "minecraft:cyan_terracotta"),
+                    ] {
+                        column.set(x & 15, y, z & 15, registry.default_state(name).unwrap().0);
+                    }
+                    let body_pos = (BODY[0], BODY[1], BODY[2]);
+                    column.block_entities.push((
+                        body_pos,
+                        BlockEntity::for_block("minecraft:player_head").unwrap(),
+                    ));
+                    column.saved = Some(Arc::new(ChunkExtras {
+                        attachments: envelope(
+                            "plain_energy_nodes",
+                            Tag::compound([("2049,72,-2078", port_marker)]),
+                        ),
+                        block_entity_attachments: vec![(
+                            body_pos,
+                            envelope("network_state", Tag::Compound(body.expected.clone())),
+                        )],
+                        ..Default::default()
+                    }));
+                    column
+                };
+                let saved = Arc::new(column(game, Tag::Compound(port.expected.clone())));
+                game.save
+                    .save(
+                        &[saved.clone()],
+                        game.pack.assets.registry,
+                        world_biomes!(game),
+                    )
+                    .unwrap();
+                let revision = game.save.saved_block_revision();
+                assert!(!level.allow_inventory_transfer(game, PORT, BODY, &stone));
+
+                game.as_guest(12, |game| {
+                    game.transaction(|game, _outer| {
+                        game.transaction(|game, _inner| {
+                            assert_eq!(
+                                level.allow_verified_inventory_transfer(game, &port, &body, &stone),
+                                Ok(true)
+                            );
+                            for veto in 1..=3 {
+                                mode.store(veto, Ordering::Relaxed);
+                                assert_eq!(
+                                    level.allow_verified_inventory_transfer(
+                                        game, &port, &body, &stone
+                                    ),
+                                    Ok(false)
+                                );
+                            }
+                            Ok::<(), ()>(())
+                        })
+                    })
+                    .unwrap();
+                })
+                .unwrap();
+                assert_eq!(
+                    &*calls.lock().unwrap(),
+                    &[
+                        ("policy", PORT, BODY),
+                        ("stack", PORT, BODY),
+                        ("policy", PORT, BODY),
+                        ("policy", PORT, BODY),
+                        ("policy", PORT, BODY)
+                    ],
+                );
+                let mut plain = port.clone();
+                plain.position = PLAIN;
+                assert_eq!(
+                    level.allow_verified_inventory_transfer(game, &plain, &body, &stone),
+                    Ok(false)
+                );
+                let mut missing = port.clone();
+                missing.position = [4097, 72, -2078];
+                assert_eq!(
+                    level.allow_verified_inventory_transfer(game, &missing, &body, &stone),
+                    Ok(false)
+                );
+                let mut foreign = port.clone();
+                foreign.marker = id("other:plain_energy_nodes");
+                assert_eq!(
+                    level.allow_verified_inventory_transfer(game, &foreign, &body, &stone),
+                    Err(SavedBlockReadError::ForeignAttachment)
+                );
+                assert_eq!(calls.lock().unwrap().len(), 5);
+                assert!(!level.is_loaded(game, PORT));
+                assert_eq!(game.save.saved_block_revision(), revision);
+
+                let second = tempfile::tempdir().unwrap();
+                let new_save = Arc::new(horizon_client::save::SaveDir::new(
+                    second.path().to_owned(),
+                    game.world.shape,
+                ));
+                let superseded = Arc::new(column(
+                    game,
+                    Tag::Compound(marker("REACTOR_ACCESS_PORT", 23)),
+                ));
+                new_save
+                    .save(
+                        &[superseded],
+                        game.pack.assets.registry,
+                        world_biomes!(game),
+                    )
+                    .unwrap();
+                assert_eq!(new_save.saved_block_revision(), revision);
+                game.save = new_save;
+                game.world_root = second.path().to_owned();
+                assert_eq!(
+                    level.allow_verified_inventory_transfer(game, &port, &body, &stone),
+                    Ok(false)
+                );
+                assert_eq!(calls.lock().unwrap().len(), 5);
+
+                let corrupt = Arc::new(column(game, Tag::Int(7)));
+                game.save
+                    .save(&[corrupt], game.pack.assets.registry, world_biomes!(game))
+                    .unwrap();
+                assert_eq!(
+                    level.allow_verified_inventory_transfer(game, &port, &body, &stone),
+                    Err(SavedBlockReadError::ReadFailed)
+                );
+                assert_eq!(calls.lock().unwrap().len(), 5);
+
+                mode.store(0, Ordering::Relaxed);
+                let mut live = (*saved).clone();
+                game.world.install_chunk_block_entities(&mut live);
+                game.world.chunks.insert(COL, Arc::new(live));
+                assert_eq!(
+                    level.allow_verified_inventory_transfer(game, &port, &body, &stone),
+                    Ok(true)
+                );
+                assert_eq!(calls.lock().unwrap().len(), 7);
+
+                game.world.chunks.insert(
+                    COL,
+                    Arc::new(Chunk::with_layout(COL.0, COL.1, game.world.layout())),
+                );
+                assert_eq!(
+                    level.allow_verified_inventory_transfer(game, &port, &body, &stone),
+                    Ok(false)
+                );
+                assert_eq!(calls.lock().unwrap().len(), 7);
+            });
         });
     }
 
