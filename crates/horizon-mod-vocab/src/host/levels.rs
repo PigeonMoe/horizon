@@ -811,6 +811,19 @@ pub trait LevelsBackend {
 #[doc(hidden)]
 #[horizon_mod_api_macros::host_area]
 pub trait LevelsBackendMut {
+    /// Side: server. Sample one block from live terrain, or briefly materialize
+    /// its existing Full saved column at a later level barrier. Poll using the
+    /// same position until ready. The result can be shared by polls in the
+    /// first tick that observes it; a later poll starts a new read. The request
+    /// never generates terrain or adds tickets. Ordinary streaming can take ownership of the column independently.
+    /// Dormant saved mobile entities stay on disk unless normal loading takes over.
+    /// Use this only for a read with chunk load and unload lifecycle semantics.
+    #[access(WorldOnly)]
+    fn level_materialize_saved_full_block(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Result<ExistingFullBlock, SavedBlockReadError>;
     /// Side: server.
     /// Ask `inventory_move_item` before a mod moves a stack between or within block inventories.
     /// The caller must preserve both inventories on refusal. This call neither moves items

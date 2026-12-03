@@ -38,6 +38,18 @@ pub struct SavedBlock {
     pub attachment: Option<crate::Compound>,
 }
 
+/// Outcome of reading one material with brief Full terrain residency.
+#[derive(Clone, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum ExistingFullBlock {
+    /// The server will process the read at its next available level barrier.
+    Waiting,
+    /// No Full saved column exists at this position.
+    Absent,
+    /// The current live block, or the material observed while its saved column was resident.
+    Present(String),
+}
+
 /// Why an authoritative saved block snapshot could not be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
 #[non_exhaustive]

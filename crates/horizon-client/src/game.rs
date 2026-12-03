@@ -1274,6 +1274,7 @@ struct Game<'a> {
     message: Option<(String, Instant)>,
     save: Arc<SaveDir>,
     saved_block_reads: std::cell::RefCell<native_level_refs::SavedBlockReads>,
+    saved_full_reads: saved_full_reads::SavedFullReads,
     level: Level,
     /// Must precede session_lock: dropping the writer drains writes while the world is locked.
     player_autosaves: horizon_client::lan::playerdata::Autosaves,
@@ -10911,6 +10912,7 @@ impl<'a> Game<'a> {
             message: None,
             save,
             saved_block_reads: Default::default(),
+            saved_full_reads: Default::default(),
             level,
             player_autosaves: Default::default(),
             session_lock: None,

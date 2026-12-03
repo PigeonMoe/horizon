@@ -23,7 +23,7 @@ fn block_pos([x, y, z]: [i32; 3]) -> BlockPos {
 }
 
 /// Whether chunk `pos` lies inside the world (`/forceload`'s 30 million block bound).
-fn chunk_in_world(pos: [i32; 2]) -> bool {
+pub(super) fn chunk_in_world(pos: [i32; 2]) -> bool {
     const LIMIT: i32 = 30_000_000 >> 4;
     pos.iter().all(|c| (-LIMIT..LIMIT).contains(c))
 }

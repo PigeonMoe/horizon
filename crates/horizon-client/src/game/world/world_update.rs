@@ -4,6 +4,24 @@
 use super::*;
 
 impl Game<'_> {
+    pub(super) fn unload_chunk_block_entities(
+        &mut self,
+        unloaded: &[std::sync::Arc<horizon_client::chunk::Chunk>],
+    ) {
+        if unloaded.is_empty() {
+            return;
+        }
+        let _span = horizon_client::spans::guard("unload_block_entities");
+        let gone: horizon_client::fast_hash::FxHashSet<(i32, i32)> =
+            unloaded.iter().map(|c| (c.x, c.z)).collect();
+        self.world
+            .block_entities
+            .unload(|p| gone.contains(&(p.0 >> 4, p.2 >> 4)));
+        self.world
+            .block_names
+            .retain(|p, _| !gone.contains(&(p.0 >> 4, p.2 >> 4)));
+    }
+
     pub(super) fn clear_lod(&mut self) {
         // The samplers waiting on the server stop first: dropping the far
         // terrain joins them.
@@ -285,17 +303,7 @@ impl Game<'_> {
             self.world.modified.unloaded(&(chunk.x, chunk.z));
         }
         horizon_client::spans::time("unload_entities", || self.unload_entities(&unloaded));
-        if !unloaded.is_empty() {
-            let _span = horizon_client::spans::guard("unload_block_entities");
-            let gone: horizon_client::fast_hash::FxHashSet<(i32, i32)> =
-                unloaded.iter().map(|c| (c.x, c.z)).collect();
-            self.world
-                .block_entities
-                .unload(|p| gone.contains(&(p.0 >> 4, p.2 >> 4)));
-            self.world
-                .block_names
-                .retain(|p, _| !gone.contains(&(p.0 >> 4, p.2 >> 4)));
-        }
+        self.unload_chunk_block_entities(&unloaded);
         // LevelChunk.registerTickContainerInLevel: a chunk that became
         // resident has its tick containers before a command can schedule into
         // it, even in a frozen level that runs no world tick. The unloaded

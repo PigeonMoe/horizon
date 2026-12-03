@@ -113,6 +113,11 @@ pub fn mods() -> &'static [ModEntry] {
     crate::mods()
 }
 
+/// Whether a queued engine action still has an installed, enabled code owner.
+pub fn mod_dispatch_enabled(id: &str) -> bool {
+    crate::runtime::mod_dispatch_enabled(id)
+}
+
 /// Actual installed code identities, including mods with no hook subscriptions.
 /// The engine uses this dispatch inventory to apply its saved code switches.
 pub fn installed_code_ids() -> impl Iterator<Item = &'static str> {
