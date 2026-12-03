@@ -820,7 +820,12 @@ pub trait LevelsBackend {
     /// position. False for stale handles, a player outside this level, or an unloaded target.
     /// Does not require a victim, load chunks, deal damage, or check the player's origin.
     #[access(WorldOnly)]
-    fn level_allow_player_attack_at(&self, level: LevelRef, player: PlayerRef, pos: [i32; 3]) -> bool;
+    fn level_allow_player_attack_at(
+        &self,
+        level: LevelRef,
+        player: PlayerRef,
+        pos: [i32; 3],
+    ) -> bool;
 }
 /// The handles' writes of the `levels` area, implemented by the game and reached through [`BackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -840,6 +845,33 @@ pub trait LevelsBackendMut {
         level: LevelRef,
         pos: [i32; 3],
     ) -> Result<ExistingFullBlock, SavedBlockReadError>;
+    /// Side: server. At an available level barrier, replace exactly one verified block
+    /// entity with a different block type, using the normal neighbour and client updates.
+    /// The saved candidate and the installed block after load listeners must match the
+    /// exact caller-owned marker. Live terrain takes precedence. This never generates or
+    /// tickets terrain. A temporary write requires the immediate neighbours to be present
+    /// and no dormant mobile entities in the target column. Normal neighbour propagation
+    /// uses the level's existing residency rules.
+    /// The caller supplies a marker that changes when its installation is replaced. The
+    /// encoded marker must fit in 64 KiB.
+    /// Poll with the same arguments until a receipt arrives. Wait until the owning item or
+    /// attachment transaction has committed before asking; requests inside it are refused.
+    #[access(WorldOnly)]
+    fn level_replace_owned_saved_full_block(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        marker: &SavedBlockEntityMarker,
+        replacement: BlockState,
+    ) -> Result<SavedBlockReplacement, SavedBlockReadError>;
+    /// Side: server. Cancel the calling mod's queued saved Full replacement at this position.
+    /// False if the caller has no pending request there or execution has already begun.
+    #[access(WorldOnly)]
+    fn level_cancel_owned_saved_full_block(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Result<bool, SavedBlockReadError>;
     /// Side: server.
     /// Ask `inventory_move_item` before a mod moves a stack between or within block inventories.
     /// The caller must preserve both inventories on refusal. This call neither moves items

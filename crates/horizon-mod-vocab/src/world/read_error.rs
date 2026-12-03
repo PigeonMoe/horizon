@@ -50,6 +50,31 @@ pub enum ExistingFullBlock {
     Present(String),
 }
 
+/// Exact physical identity required to replace a mod's saved block entity.
+#[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+pub struct SavedBlockEntityMarker {
+    /// The block entity's actual block resource id.
+    pub carrier: crate::Identifier,
+    /// The caller-owned persisted attachment name.
+    pub marker: crate::Identifier,
+    /// The complete saved value, including the caller's placement generation.
+    pub expected: crate::Compound,
+}
+
+/// A retained receipt for one conditional saved Full block replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum SavedBlockReplacement {
+    /// The server has not reached an available level barrier.
+    Waiting,
+    /// The standard block write changed the block.
+    Applied,
+    /// The original saved or live installation no longer matches.
+    Changed,
+    /// The requested write could not be made under ordinary level rules.
+    Refused,
+}
+
 /// The physical holder of a mod-owned inventory marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
 pub enum InventoryMarkerHolder {
@@ -74,7 +99,7 @@ pub struct InventoryTransferEndpoint {
     pub expected: crate::Compound,
 }
 
-/// Why an authoritative saved block snapshot could not be read.
+/// Why authoritative saved block access could not proceed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
 #[non_exhaustive]
 pub enum SavedBlockReadError {
@@ -92,6 +117,14 @@ pub enum SavedBlockReadError {
     Busy,
     /// The record could not be read or decoded. This is distinct from a missing record.
     ReadFailed,
+    /// A replacement state cannot be used in the current block registry.
+    InvalidBlockState,
+}
+
+impl From<crate::BlockStateError> for SavedBlockReadError {
+    fn from(_: crate::BlockStateError) -> Self {
+        Self::InvalidBlockState
+    }
 }
 
 impl crate::NoBackend for SavedBlockReadError {

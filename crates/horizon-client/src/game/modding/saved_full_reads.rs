@@ -1,30 +1,58 @@
-//! One-shot saved Full reads at the current server level's update barrier.
+//! One-shot saved Full access at the current server level's update barrier.
 use super::*;
+use horizon_client::chunk::Chunk;
 use horizon_client::save::{ExistingFullRefusal, SaveDir};
 use horizon_core::position::ChunkPos;
-use mod_api::{ExistingFullBlock, LevelRef, SavedBlockReadError};
+use mod_api::{
+    BlockUpdateFlags, ExistingFullBlock, LevelRef, SavedBlockEntityMarker, SavedBlockReadError,
+    SavedBlockReplacement,
+};
 use std::{
     collections::VecDeque,
     sync::{Arc, Weak},
 };
 
 const MAX_WAITING: usize = 16;
+const MAX_MARKER_BYTES: usize = 64 * 1024;
 const RECEIPT_TICKS: u64 = 40;
-type Outcome = std::result::Result<ExistingFullBlock, SavedBlockReadError>;
+type Result<T> = std::result::Result<T, SavedBlockReadError>;
 
-struct Read {
+#[derive(PartialEq)]
+enum Request {
+    Material,
+    Replace {
+        marker: SavedBlockEntityMarker,
+        state: horizon_world::registry::BlockStateId,
+    },
+}
+
+impl Request {
+    fn same_kind(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+}
+
+#[derive(Clone)]
+enum Receipt {
+    Material(ExistingFullBlock),
+    Replace(SavedBlockReplacement),
+}
+
+struct Access {
     owner: &'static str,
     level: LevelRef,
     save: Weak<SaveDir>,
     pos: [i32; 3],
     expires: u64,
-    outcome: Option<Outcome>,
+    request: Request,
+    outcome: Option<Result<Receipt>>,
     observed: Option<u64>,
 }
 
 #[derive(Default)]
 pub(super) struct SavedFullReads {
-    reads: VecDeque<Read>,
+    reads: VecDeque<Access>,
+    processing: bool,
 }
 
 impl SavedFullReads {
@@ -36,6 +64,36 @@ impl SavedFullReads {
                 && mod_api::__private::mod_dispatch_enabled(read.owner)
         });
     }
+
+    fn enqueue(&mut self, work: Access, now: u64) -> Result<Option<Receipt>> {
+        use SavedBlockReadError::{Busy, Stale};
+
+        if let Some(index) = self.reads.iter().position(|entry| {
+            entry.owner == work.owner
+                && entry.level == work.level
+                && entry.pos == work.pos
+                && entry.request.same_kind(&work.request)
+        }) {
+            let entry = &mut self.reads[index];
+            if !entry.save.ptr_eq(&work.save) {
+                self.reads.remove(index);
+                return Err(Stale);
+            }
+            if entry.request != work.request {
+                return Err(Busy);
+            }
+            if let Some(result) = &entry.outcome {
+                entry.observed = Some(now);
+                return result.clone().map(Some);
+            }
+            return Ok(None);
+        }
+        if self.reads.len() + usize::from(self.processing) >= MAX_WAITING {
+            return Err(Busy);
+        }
+        self.reads.push_back(work);
+        Ok(None)
+    }
 }
 
 impl Game<'_> {
@@ -43,8 +101,100 @@ impl Game<'_> {
         &mut self,
         level: LevelRef,
         pos: [i32; 3],
-    ) -> Outcome {
-        use SavedBlockReadError::{Busy, InvalidPosition, Stale, Unavailable};
+    ) -> Result<ExistingFullBlock> {
+        let owner = self.saved_full_caller(level, pos)?;
+        self.saved_full_reads.prune(self.ticks);
+        if let Some(outcome) = self.saved_full_live_material(pos) {
+            let read = self.saved_full_reads.reads.iter().position(|r| {
+                r.owner == owner
+                    && r.level == level
+                    && r.pos == pos
+                    && r.request == Request::Material
+            });
+            if let Some(read) = read {
+                self.saved_full_reads.reads.remove(read);
+            }
+            return Ok(outcome);
+        }
+        match self.enqueue_saved_full(owner, level, pos, Request::Material)? {
+            Some(Receipt::Material(material)) => Ok(material),
+            None => Ok(ExistingFullBlock::Waiting),
+            Some(Receipt::Replace(_)) => unreachable!("material query received a replacement"),
+        }
+    }
+
+    pub(super) fn level_replace_owned_saved_full_block(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        marker: &SavedBlockEntityMarker,
+        state: horizon_world::registry::BlockStateId,
+    ) -> Result<SavedBlockReplacement> {
+        use SavedBlockReadError::{Busy, ForeignAttachment};
+        use SavedBlockReplacement::{Refused, Waiting};
+
+        let owner = self.saved_full_caller(level, pos)?;
+        if self.saved_full_reads.processing
+            || !self.transactions.is_empty()
+            || self.world.block_entities.defers_retirement()
+        {
+            return Err(Busy);
+        }
+        if marker.marker.namespace() != owner {
+            return Err(ForeignAttachment);
+        }
+        let registry = self.pack.assets.registry;
+        let carrier = marker.carrier.to_string();
+        if marker.expected.is_empty()
+            || registry.default_state(&carrier).is_none()
+            || registry.state(state).is_none()
+            || self.res.facts().get(state).name.as_ref() == carrier
+        {
+            return Ok(Refused);
+        }
+        let mut encoded = mod_api::wire::Writer::new();
+        encoded.limit(MAX_MARKER_BYTES);
+        encoded.put(&marker.expected);
+        if encoded.error().is_some() {
+            return Ok(Refused);
+        }
+        self.saved_full_reads.prune(self.ticks);
+        let request = Request::Replace {
+            marker: marker.clone(),
+            state,
+        };
+        match self.enqueue_saved_full(owner, level, pos, request)? {
+            Some(Receipt::Replace(replacement)) => Ok(replacement),
+            None => Ok(Waiting),
+            Some(Receipt::Material(_)) => unreachable!("replacement received a material"),
+        }
+    }
+
+    pub(super) fn level_cancel_owned_saved_full_block(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Result<bool> {
+        let owner = self.saved_full_caller(level, pos)?;
+        if !self.transactions.is_empty() || self.world.block_entities.defers_retirement() {
+            return Err(SavedBlockReadError::Busy);
+        }
+        self.saved_full_reads.prune(self.ticks);
+        let save = Arc::downgrade(&self.save);
+        let requests = &mut self.saved_full_reads.reads;
+        let index = requests.iter().position(|work| {
+            work.owner == owner
+                && work.level == level
+                && work.pos == pos
+                && work.save.ptr_eq(&save)
+                && work.request != Request::Material
+                && work.outcome.is_none()
+        });
+        Ok(index.is_some_and(|index| requests.remove(index).is_some()))
+    }
+
+    fn saved_full_caller(&self, level: LevelRef, pos: [i32; 3]) -> Result<&'static str> {
+        use SavedBlockReadError::{InvalidPosition, Stale, Unavailable};
 
         let owner = mod_api::content::crash::current_native_mod()
             .filter(|owner| mod_api::__private::mod_dispatch_enabled(owner))
@@ -59,44 +209,29 @@ impl Game<'_> {
         if !native_level_refs::chunk_in_world([x >> 4, z >> 4]) || !self.world.shape.contains_y(y) {
             return Err(InvalidPosition);
         }
-        self.saved_full_reads.prune(self.ticks);
-        let read = self
-            .saved_full_reads
-            .reads
-            .iter()
-            .position(|r| r.owner == owner && r.level == level && r.pos == pos);
-        if let Some(outcome) = self.saved_full_live_material(pos) {
-            if let Some(read) = read {
-                self.saved_full_reads.reads.remove(read);
-            }
-            return Ok(outcome);
-        }
-        let save = Arc::downgrade(&self.save);
-        if let Some(index) = read {
-            let entry = &mut self.saved_full_reads.reads[index];
-            if !entry.save.ptr_eq(&save) {
-                self.saved_full_reads.reads.remove(index);
-                return Err(Stale);
-            }
-            let Some(outcome) = &entry.outcome else {
-                return Ok(ExistingFullBlock::Waiting);
-            };
-            entry.observed = Some(self.ticks);
-            return outcome.clone();
-        }
-        if self.saved_full_reads.reads.len() >= MAX_WAITING {
-            return Err(Busy);
-        }
-        self.saved_full_reads.reads.push_back(Read {
-            owner,
-            level,
-            save,
-            pos,
-            expires: self.ticks.saturating_add(RECEIPT_TICKS),
-            outcome: None,
-            observed: None,
-        });
-        Ok(ExistingFullBlock::Waiting)
+        Ok(owner)
+    }
+
+    fn enqueue_saved_full(
+        &mut self,
+        owner: &'static str,
+        level: LevelRef,
+        pos: [i32; 3],
+        request: Request,
+    ) -> Result<Option<Receipt>> {
+        self.saved_full_reads.enqueue(
+            Access {
+                owner,
+                level,
+                save: Arc::downgrade(&self.save),
+                pos,
+                expires: self.ticks.saturating_add(RECEIPT_TICKS),
+                request,
+                outcome: None,
+                observed: None,
+            },
+            self.ticks,
+        )
     }
 
     fn saved_full_live_material(&self, [x, y, z]: [i32; 3]) -> Option<ExistingFullBlock> {
@@ -106,10 +241,14 @@ impl Game<'_> {
         })
     }
 
-    /// Normal streaming wins first. Process at most one queued read per level
+    /// Normal streaming wins first. Process at most one queued access per level
     /// pass, outside mod callbacks and before block/entity simulation.
     pub(super) fn run_saved_full_read(&mut self) {
-        if self.saved_full_reads.reads.is_empty() || self.lan_acting.is_some() {
+        if self.saved_full_reads.reads.is_empty()
+            || self.saved_full_reads.processing
+            || self.lan_acting.is_some()
+            || !self.transactions.is_empty()
+        {
             return;
         }
         self.saved_full_reads.prune(self.ticks);
@@ -122,22 +261,174 @@ impl Game<'_> {
             return;
         };
         let mut read = self.saved_full_reads.reads.remove(index).unwrap();
+        self.saved_full_reads.processing = true;
         let outcome = if !self.level_in_place(read.level) {
             Err(SavedBlockReadError::Stale)
         } else {
-            self.sample_saved_full_read(read.level, read.pos)
+            self.finish_saved_full_access(&read)
         };
         if !matches!(outcome, Err(SavedBlockReadError::Busy)) {
             read.outcome = Some(outcome);
         }
+        self.saved_full_reads.processing = false;
         self.saved_full_reads.reads.push_back(read);
     }
 
-    fn sample_saved_full_read(&mut self, level: LevelRef, pos: [i32; 3]) -> Outcome {
+    fn finish_saved_full_access(&mut self, work: &Access) -> Result<Receipt> {
+        use SavedBlockReadError::{Stale, Unavailable};
+        use SavedBlockReplacement::Changed;
+
+        let Access {
+            level,
+            pos,
+            request,
+            ..
+        } = work;
+        match request {
+            Request::Material => self
+                .with_saved_full_column(
+                    *level,
+                    *pos,
+                    false,
+                    |_, _| Ok(true),
+                    |game| game.saved_full_live_material(*pos).ok_or(Unavailable),
+                )
+                .map(|found| Receipt::Material(found.unwrap_or(ExistingFullBlock::Absent))),
+            Request::Replace { marker, state } => {
+                let carrier = marker.carrier.to_string();
+                self.with_saved_full_column(
+                    *level,
+                    *pos,
+                    true,
+                    |game, chunk| game.matches_saved_full_marker(chunk, *pos, &carrier, marker),
+                    |game| {
+                        if !work.save.ptr_eq(&Arc::downgrade(&game.save))
+                            || !game.level_in_place(*level)
+                        {
+                            return Err(Stale);
+                        }
+                        if !mod_api::__private::mod_dispatch_enabled(work.owner) {
+                            return Err(Unavailable);
+                        }
+                        game.replace_owned_full_block(*level, *pos, &carrier, marker, *state)
+                    },
+                )
+                .map(|found| Receipt::Replace(found.unwrap_or(Changed)))
+            }
+        }
+    }
+
+    fn matches_saved_full_marker(
+        &self,
+        chunk: &Chunk,
+        pos: [i32; 3],
+        carrier: &str,
+        marker: &SavedBlockEntityMarker,
+    ) -> Result<bool> {
+        let [x, y, z] = pos;
+        if self
+            .res
+            .facts()
+            .get(chunk.block(x & 15, y, z & 15))
+            .name
+            .as_ref()
+            != carrier
+        {
+            return Ok(false);
+        }
+        let Some((_, entry)) = chunk.saved.as_ref().and_then(|saved| {
+            saved
+                .block_entity_attachments
+                .iter()
+                .find(|(at, _)| *at == (x, y, z))
+        }) else {
+            return Ok(false);
+        };
+        if !matches_owned_marker(entry, marker)? {
+            return Ok(false);
+        }
+        let would_read_unloaded_neighbour = horizontal_neighbours(x, z)
+            .into_iter()
+            .any(|(nx, nz)| (nx >> 4, nz >> 4) != (chunk.x, chunk.z) && !self.world.loaded(nx, nz));
+        if !chunk.entities.is_empty() || would_read_unloaded_neighbour {
+            // Normal block updates may affect entities and inspect immediate
+            // neighbours. Only the target column is materialized here.
+            return Err(SavedBlockReadError::Unavailable);
+        }
+        Ok(true)
+    }
+
+    fn replace_owned_full_block(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        carrier: &str,
+        marker: &SavedBlockEntityMarker,
+        state: horizon_world::registry::BlockStateId,
+    ) -> Result<SavedBlockReplacement> {
+        use SavedBlockReadError::Busy;
+        use SavedBlockReplacement::{Applied, Changed, Refused};
+
+        let [x, y, z] = pos;
+        let column = (x >> 4, z >> 4);
+        let neighbouring_columns = horizontal_neighbours(x, z).map(|(x, z)| (x >> 4, z >> 4));
+        if self.world.carrier_fences.locks_cell(&pos)
+            || self.world.block_entities.defers_retirement()
+            || self.world.loaded_entities.iter().any(|(key, tags)| {
+                !tags.is_empty() && (*key == column || neighbouring_columns.contains(key))
+            })
+        {
+            return Err(Busy);
+        }
+        if self
+            .res
+            .facts()
+            .get(self.world.block(x, y, z))
+            .name
+            .as_ref()
+            != carrier
+        {
+            return Ok(Changed);
+        }
+        let key = (x, y, z);
+        let Some(entry) = self
+            .world
+            .block_entities
+            .get(&key)
+            .and_then(|_| self.world.block_entities.attachments(key))
+        else {
+            return Ok(Changed);
+        };
+        if !matches_owned_marker(entry, marker)? {
+            return Ok(Changed);
+        }
+        // Exact live compare-and-set. This is already outside the caller's
+        // transaction and uses the same mutation path as LevelRef::set_block.
+        let changed = self.level_set_block(
+            level,
+            pos,
+            state,
+            BlockUpdateFlags::CLIENTS | BlockUpdateFlags::NEIGHBORS,
+        );
+        Ok(if changed == Ok(true) {
+            Applied
+        } else {
+            Refused
+        })
+    }
+
+    fn with_saved_full_column<T>(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        report_live_result_on_save_failure: bool,
+        accept_saved: impl FnOnce(&Self, &Chunk) -> Result<bool>,
+        apply: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<Option<T>> {
         use SavedBlockReadError::{Busy, ReadFailed, Unavailable};
 
-        if let Some(material) = self.saved_full_live_material(pos) {
-            return Ok(material);
+        if self.world.is_loaded_at(pos[0], pos[1], pos[2]) {
+            return apply(self).map(Some);
         }
         let col = ChunkPos::new(pos[0] >> 4, pos[2] >> 4);
         let key = (col.x, col.z);
@@ -157,17 +448,23 @@ impl Game<'_> {
                 ReadFailed
             })?
         else {
-            return Ok(ExistingFullBlock::Absent);
+            return Ok(None);
         };
         let mut chunk = match prepared.claim(&self.save, |at| {
             self.world.chunks.contains_key(&(at.x, at.z))
         }) {
             Ok(Some(chunk)) => chunk,
-            Ok(None) => return self.saved_full_live_material(pos).ok_or(Unavailable),
+            Ok(None) if self.world.is_loaded_at(pos[0], pos[1], pos[2]) => {
+                return apply(self).map(Some);
+            }
+            Ok(None) => return Err(Unavailable),
             Err(ExistingFullRefusal::Stale) => return Err(Busy),
             Err(ExistingFullRefusal::LegacyEntities) => return Err(Unavailable),
             Err(ExistingFullRefusal::Read(_)) => return Err(ReadFailed),
         };
+        if !accept_saved(self, &chunk)? {
+            return Ok(None);
+        }
 
         // As with an ordinary ChunkLoad callback, old saved mobile entities
         // have not joined yet. Keep their exact entity-region record untouched
@@ -182,7 +479,7 @@ impl Game<'_> {
         self.world.entities_pending.insert(key);
         self.sync_tick_chunks();
         self.native_chunk_load(self.dim.id(), [col.x, col.z], false);
-        let material = self.saved_full_live_material(pos).ok_or(Unavailable);
+        let outcome = apply(self).map(Some);
 
         // A load listener can add a viewed area or move an ordinary player.
         // Refresh the ordinary stream's ranges before we decide who owns the column.
@@ -213,11 +510,22 @@ impl Game<'_> {
             if !entities.is_empty() {
                 self.world.queue_entity_nbt(key, entities);
             }
-            return material;
+            return outcome;
         }
 
         if self.world.modified.remove(&key) {
-            let saved = self.with_entities(self.world.chunks.get(&key));
+            let mut saved = self.with_entities(self.world.chunks.get(&key));
+            if self
+                .world
+                .light_edits
+                .iter()
+                .any(|(pos, _, _)| (pos.0 >> 4, pos.2 >> 4) == key)
+                && let Some(chunk) = saved.first_mut()
+            {
+                // This brief load retires before the next ordinary lighting
+                // pass. Never write old light as ready alongside new blocks.
+                Arc::make_mut(chunk).lit = false;
+            }
             self.native_full_chunk_snapshots(&saved);
             if let Err(error) =
                 self.save
@@ -232,7 +540,13 @@ impl Game<'_> {
                     col.x,
                     col.z
                 );
-                return Err(ReadFailed);
+                // A successful world write is already visible. Its receipt
+                // stays authoritative while the dirty column awaits normal save.
+                return if report_live_result_on_save_failure {
+                    outcome
+                } else {
+                    Err(ReadFailed)
+                };
             }
         }
 
@@ -245,8 +559,22 @@ impl Game<'_> {
         self.world.modified.unloaded(&key);
         self.unload_chunk_block_entities(unloaded);
         self.sync_tick_chunks();
-        material
+        outcome
     }
+}
+
+fn horizontal_neighbours(x: i32, z: i32) -> [(i32, i32); 4] {
+    [(x - 1, z), (x + 1, z), (x, z - 1), (x, z + 1)]
+}
+
+fn matches_owned_marker(
+    attachments: &horizon_mod_runtime::attachments::Attachments,
+    marker: &SavedBlockEntityMarker,
+) -> Result<bool> {
+    attachments
+        .persisted_value(marker.marker.namespace(), marker.marker.path())
+        .map(|saved| saved == Some(&marker.expected))
+        .map_err(|_| SavedBlockReadError::ReadFailed)
 }
 
 #[cfg(test)]
@@ -515,6 +843,367 @@ mod tests {
                         ("load", VIEW)
                     ]
                 );
+            });
+        });
+    }
+
+    const CHANGED: [i32; 2] = [911, -431];
+    const CANCELED: [i32; 2] = [914, -434];
+    const WRONG_GENERATION: [i32; 2] = [916, -436];
+    const DORMANT: [i32; 2] = [919, -439];
+    const EDGE: [i32; 2] = [920, -440];
+
+    fn owner_marker(generation: i64) -> SavedBlockEntityMarker {
+        SavedBlockEntityMarker {
+            carrier: mod_api::Identifier::parse("minecraft:player_head").unwrap(),
+            marker: mod_api::Identifier::parse("saved_full_action:installation").unwrap(),
+            expected: mod_api::Compound::from([("generation".into(), Tag::Long(generation))]),
+        }
+    }
+
+    struct ActionListener(Events);
+
+    #[mod_api::__subscriptions]
+    impl Hooks for ActionListener {
+        fn chunk_load(&self, host: &mut dyn ServerHost, event: &mut ChunkLoadEvent<'_>) {
+            let col = event.chunk;
+            self.0.lock().unwrap().push(("load", col));
+            if col == CHANGED {
+                let now = owner_marker(12).expected;
+                host.attachments()
+                    .store(
+                        mod_api::Holder::BlockEntity(pos(col)),
+                        "saved_full_action",
+                        "installation",
+                        Arc::new(now.clone()),
+                        mod_api::AttachmentForm {
+                            encoded: Some(now),
+                            policy: mod_api::AttachmentPolicy {
+                                copy_on_death: false,
+                                sync: false,
+                            },
+                            write: mod_api::AttachmentWrite::Set,
+                        },
+                    )
+                    .unwrap();
+            } else if col == KEEP {
+                let level = host.level(event.dimension).unwrap();
+                assert!(host.chunk(level, col).unwrap().set_forced(host, true));
+            }
+        }
+
+        fn chunk_unload(&self, _: &mut dyn ServerHost, event: &mut ChunkUnloadEvent<'_>) {
+            self.0.lock().unwrap().push(("unload", event.chunk));
+        }
+    }
+
+    fn write_owned_source(game: &Game<'_>, [x, y, z]: [i32; 3], generation: i64) {
+        use horizon_client::chunk::ChunkExtras;
+        use horizon_mod_runtime::attachments::Attachments;
+
+        let mut chunk = Chunk::with_layout(x >> 4, z >> 4, game.world.layout());
+        chunk.lit = (chunk.x, chunk.z) == (COLD[0], COLD[1]);
+        let registry = game.pack.assets.registry;
+        chunk.set(
+            x & 15,
+            y,
+            z & 15,
+            registry.default_state("minecraft:player_head").unwrap().0,
+        );
+        chunk.set(
+            x & 15,
+            y - 1,
+            z & 15,
+            registry.default_state("minecraft:stone").unwrap().0,
+        );
+        let at = (x, y, z);
+        chunk
+            .block_entities
+            .push((at, BlockEntity::for_block("minecraft:player_head").unwrap()));
+        let Tag::Compound(raw) = Tag::compound([(
+            "saved_full_action",
+            Tag::compound([(
+                "installation",
+                Tag::compound([("value", Tag::Compound(owner_marker(generation).expected))]),
+            )]),
+        )]) else {
+            unreachable!()
+        };
+        chunk.saved = Some(Arc::new(ChunkExtras {
+            block_entity_attachments: vec![(at, Attachments::from_nbt(raw))],
+            ..Default::default()
+        }));
+        game.save
+            .save(&[Arc::new(chunk)], registry, world_biomes!(game))
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs prepared HORIZON_TEST_RESOURCES"]
+    fn saved_full_replacement_validates_saved_and_live_owners_and_persists_lava_tick() {
+        use SavedBlockReplacement::{Applied, Changed, Waiting};
+        use horizon_core::position::BlockPos;
+        use horizon_world::fluid::FluidKind;
+        use mod_api::HostTransaction;
+
+        let events = Events::default();
+        let mods = vec![ModEntry::new(
+            "saved_full_action",
+            Box::new(ActionListener(events.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            let root = tempfile::tempdir().unwrap();
+            visibility_unwind_tests::with_save_game(root.path(), |game| {
+                // This fixture creates a SaveDir without opening a normal
+                // loader or encoder. Install the normal tick serialization table.
+                game.save.tables.get_or_init(|| {
+                    Arc::new(horizon_client::save::SaveTables::new(&game.pack.assets))
+                });
+                game.streaming.center = (0, 0);
+                game.streaming.radius = 1;
+                let _phase =
+                    mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+                let level = game.level("minecraft:overworld").unwrap();
+                let marker = owner_marker(11);
+                for col in [COLD, CHANGED, KEEP, CANCELED, WRONG_GENERATION, DORMANT] {
+                    let generation = if col == WRONG_GENERATION { 99 } else { 11 };
+                    write_owned_source(game, pos(col), generation);
+                }
+                let [edge_x, edge_y, edge_z] = pos(EDGE);
+                let edge = [edge_x + 13, edge_y, edge_z];
+                write_owned_source(game, edge, 11);
+                let mut neighbour = Chunk::with_layout(EDGE[0] + 1, EDGE[1], game.world.layout());
+                let registry = game.pack.assets.registry;
+                neighbour.set(
+                    0,
+                    edge_y,
+                    edge_z & 15,
+                    registry.default_state("minecraft:water").unwrap().0,
+                );
+                game.save
+                    .save(&[Arc::new(neighbour)], registry, world_biomes!(game))
+                    .unwrap();
+                let [x, y, z] = pos(DORMANT);
+                let pig = Tag::compound([
+                    ("id", Tag::String("minecraft:pig".into())),
+                    (
+                        "Pos",
+                        Tag::List(
+                            [x, y, z]
+                                .map(|p| Tag::Double(f64::from(p).to_bits()))
+                                .into(),
+                        ),
+                    ),
+                    ("UUID", Tag::IntArray(vec![1, 2, 3, 4])),
+                ]);
+                game.save
+                    .save_entities(vec![((DORMANT[0], DORMANT[1]), vec![pig.clone()])])
+                    .unwrap();
+                let _owner = mod_platform::content::crash::enter_native_mod(
+                    mod_api::content::crash::ModCall {
+                        id: "saved_full_action",
+                        hook: "test",
+                        part: None,
+                    },
+                );
+                let lava =
+                    mod_api::prelude::BlockStatesHost::block_state_id(&*game, "minecraft:lava")
+                        .unwrap();
+                let request = |game: &mut Game<'_>, col| {
+                    level.replace_owned_saved_full_block(game, pos(col), &marker, lava)
+                };
+
+                let mut foreign = marker.clone();
+                foreign.marker = mod_api::Identifier::parse("somebody_else:installation").unwrap();
+                assert_eq!(
+                    level.replace_owned_saved_full_block(game, pos(CANCELED), &foreign, lava),
+                    Err(SavedBlockReadError::ForeignAttachment)
+                );
+                let mut oversized = marker.clone();
+                oversized
+                    .expected
+                    .insert("padding".into(), Tag::ByteArray(vec![0; MAX_MARKER_BYTES]));
+                assert_eq!(
+                    level.replace_owned_saved_full_block(game, pos(CANCELED), &oversized, lava),
+                    Ok(SavedBlockReplacement::Refused)
+                );
+                let queued = (0..MAX_WAITING as i32).map(|i| [1300 + i, -610]);
+                for col in queued.clone() {
+                    assert_eq!(request(game, col), Ok(Waiting));
+                }
+                assert_eq!(request(game, CANCELED), Err(SavedBlockReadError::Busy));
+                for col in queued {
+                    assert_eq!(
+                        level.cancel_owned_saved_full_block(game, pos(col)),
+                        Ok(true)
+                    );
+                }
+                assert_eq!(request(game, CANCELED), Ok(Waiting));
+                assert_eq!(
+                    level.cancel_owned_saved_full_block(game, pos(CANCELED)),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.cancel_owned_saved_full_block(game, pos(CANCELED)),
+                    Ok(false)
+                );
+                game.run_saved_full_read();
+                assert!(events.lock().unwrap().is_empty());
+
+                assert_eq!(request(game, CANCELED), Ok(Waiting));
+                let other = tempfile::tempdir().unwrap();
+                let original = std::mem::replace(
+                    &mut game.save,
+                    Arc::new(SaveDir::new(other.path().into(), game.world.shape)),
+                );
+                game.run_saved_full_read();
+                assert_eq!(request(game, CANCELED), Err(SavedBlockReadError::Stale));
+                game.save = original;
+                assert!(events.lock().unwrap().is_empty());
+
+                assert!(
+                    game.transaction(|host, _| {
+                        assert_eq!(
+                            level.replace_owned_saved_full_block(
+                                host,
+                                pos(CANCELED),
+                                &marker,
+                                lava
+                            ),
+                            Err(SavedBlockReadError::Busy),
+                        );
+                        Err::<(), _>(())
+                    })
+                    .is_err()
+                );
+                assert_eq!(request(game, WRONG_GENERATION), Ok(Waiting));
+                game.run_saved_full_read();
+                assert_eq!(request(game, WRONG_GENERATION), Ok(Changed));
+                assert!(
+                    events.lock().unwrap().is_empty(),
+                    "a stale saved marker must not load"
+                );
+
+                assert_eq!(
+                    level.replace_owned_saved_full_block(game, edge, &marker, lava),
+                    Ok(Waiting)
+                );
+                game.run_saved_full_read();
+                assert_eq!(
+                    level.replace_owned_saved_full_block(game, edge, &marker, lava),
+                    Err(SavedBlockReadError::Unavailable)
+                );
+                assert!(events.lock().unwrap().is_empty());
+
+                assert_eq!(request(game, DORMANT), Ok(Waiting));
+                game.run_saved_full_read();
+                assert_eq!(
+                    request(game, DORMANT),
+                    Err(SavedBlockReadError::Unavailable)
+                );
+                assert!(events.lock().unwrap().is_empty());
+                assert_eq!(
+                    game.save.load_entities(DORMANT[0], DORMANT[1]),
+                    vec![pig.clone()]
+                );
+
+                assert_eq!(request(game, CHANGED), Ok(Waiting));
+                game.run_saved_full_read();
+                assert_eq!(request(game, CHANGED), Ok(Changed));
+                assert_eq!(
+                    &*events.lock().unwrap(),
+                    &[("load", CHANGED), ("unload", CHANGED)]
+                );
+
+                assert_eq!(request(game, COLD), Ok(Waiting));
+                assert!(!level.is_loaded(game, pos(COLD)));
+                game.run_saved_full_read();
+                assert_eq!(request(game, COLD), Ok(Applied));
+                assert_eq!(request(game, COLD), Ok(Applied));
+                assert!(!level.is_loaded(game, pos(COLD)));
+                assert!(!game.streaming.owns_full_column((COLD[0], COLD[1])));
+                game.run_saved_full_read();
+                assert_eq!(
+                    &*events.lock().unwrap(),
+                    &[
+                        ("load", CHANGED),
+                        ("unload", CHANGED),
+                        ("load", COLD),
+                        ("unload", COLD)
+                    ],
+                );
+                game.save.flush().unwrap();
+                let cold = ChunkPos::new(COLD[0], COLD[1]);
+                let [x, y, z] = pos(COLD);
+                let saved = game.save.read_saved_block_column(cold).unwrap().unwrap();
+                assert_eq!(
+                    saved.block(BlockPos::new(x, y, z)).unwrap().unwrap().name,
+                    "minecraft:lava"
+                );
+                let saved = game
+                    .save
+                    .load_existing_full(cold, game.pack.assets.registry, world_biomes!(game))
+                    .unwrap()
+                    .unwrap()
+                    .claim(&game.save, |_| false)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    !saved.light_loaded,
+                    "stale light must not be saved as ready"
+                );
+                let extras = saved.saved.unwrap();
+                assert!(extras.block_entity_attachments.is_empty());
+                assert!(
+                    extras
+                        .fluid_ticks
+                        .iter()
+                        .any(|entry| entry.pos == BlockPos::new(x, y, z)
+                            && entry.kind.0 == FluidKind::Lava.tick_id())
+                );
+
+                assert_eq!(request(game, KEEP), Ok(Waiting));
+                game.run_saved_full_read();
+                assert_eq!(request(game, KEEP), Ok(Applied));
+                assert!(level.is_loaded(game, pos(KEEP)));
+                assert!(game.streaming.commanded().contains(&(KEEP[0], KEEP[1])));
+                assert_eq!(
+                    level.block(game, pos(KEEP)).unwrap().id(game),
+                    "minecraft:lava"
+                );
+                assert_eq!(events.lock().unwrap().last(), Some(&("load", KEEP)));
+
+                // The ordinary loader installs terrain before its entity join
+                // pass. Keep the real saved entity in that queue until it runs.
+                game.ticks += 1;
+                let dormant = ChunkPos::new(DORMANT[0], DORMANT[1]);
+                let mut chunk = game
+                    .save
+                    .load_existing_full(dormant, game.pack.assets.registry, world_biomes!(game))
+                    .unwrap()
+                    .unwrap()
+                    .claim(&game.save, |_| false)
+                    .unwrap()
+                    .unwrap();
+                let pending = std::mem::take(&mut chunk.entities);
+                assert_eq!(pending, vec![pig]);
+                game.streaming
+                    .install_saved_full_column(&mut game.world, chunk);
+                game.world.entities_pending.insert((dormant.x, dormant.z));
+                game.world.queue_entity_nbt((dormant.x, dormant.z), pending);
+                game.sync_tick_chunks();
+                assert_eq!(request(game, DORMANT), Ok(Waiting));
+                game.run_saved_full_read();
+                assert_eq!(request(game, DORMANT), Ok(Waiting));
+                assert_eq!(
+                    level.block(game, pos(DORMANT)).unwrap().id(game),
+                    "minecraft:player_head"
+                );
+                game.spawn_loaded_entities();
+                assert!(game.world.loaded_entities.is_empty());
+                game.run_saved_full_read();
+                assert_eq!(request(game, DORMANT), Ok(Applied));
             });
         });
     }
