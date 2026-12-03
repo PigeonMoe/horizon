@@ -868,6 +868,7 @@ impl Game<'_> {
             }
         }
         let t = self.res.mob_types().get(kind).cloned()?;
+        let tadpole_growth = from.species() == Species::Tadpole && kind == "minecraft:frog";
         let mut cancel = false;
         let from_kind = (mod_api::__private::listened(mod_api::HookId::LivingConversionPre)
             || mod_api::__private::listened(mod_api::HookId::LivingConversionPost))
@@ -876,6 +877,11 @@ impl Game<'_> {
             self.native_living_conversion_pre(from.id, from_kind, kind, &mut cancel);
         }
         if cancel {
+            if tadpole_growth && let Some(tadpole) = self.mobs.iter_mut().find(|m| m.id == from.id)
+            {
+                // Paper's Tadpole.ageUp resets the age on a canceled transform.
+                tadpole.extra.age = 0;
+            }
             return None;
         }
         let from = self.mobs.iter().find(|m| m.id == from.id)?.clone();
@@ -912,7 +918,15 @@ impl Game<'_> {
         // ConversionType.SINGLE: `to.startRiding(vehicle, false, false)`.
         self.seat_mob(id);
         self.copy_conversion_attachments(from.id, id, kind);
-        self.native_mobs_joined(self.mobs.len() - 1, false);
+        let admitted = self.native_mobs_joined(self.mobs.len() - 1, false);
+        if tadpole_growth
+            && !admitted
+            && let Some(tadpole) = self.mobs.iter_mut().find(|m| m.id == from.id)
+        {
+            // Paper's Mob.convertTo discards the tadpole even when the frog's
+            // CreatureSpawnEvent cancels admission.
+            tadpole.removed = true;
+        }
         let transformed = self.mobs.iter().find(|m| m.id == id)?;
         let transformed_kind = from_kind.as_ref().map(|_| transformed.kind.id.clone());
         // Only move passengers once the new mob's join has succeeded.

@@ -20,3 +20,7 @@ impl Game<'_> {
         self.convert_to(from, kind, params, after.pre_checked(), |_, _| {});
     }
 }
+
+#[cfg(test)]
+#[path = "tadpole_metamorphosis_tests.rs"]
+mod tadpole_metamorphosis_tests;

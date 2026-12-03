@@ -2793,16 +2793,19 @@ impl Game<'_> {
             self.native_player_logged_out(player, &name);
         }
     }
-    /// The mobs from index `from` on are new in the world.
-    pub(super) fn native_mobs_joined(&mut self, from: usize, natural: bool) {
+    /// Announce the mobs from index `from` on. Returns false if the first
+    /// mob's own join event denied admission.
+    pub(super) fn native_mobs_joined(&mut self, from: usize, natural: bool) -> bool {
+        let watch = self.mobs.get(from).map_or(0, |mob| mob.id);
         self.join_spawn_tags(from);
         // A mod can keep a mob out; it is then taken out and not told of.
-        self.native_joins_flush(false, 0);
+        let admitted = self.native_joins_flush(false, watch);
         for i in from..self.mobs.len() {
             let m = &self.mobs[i];
             let (kind, pos) = (mob_kind(m), [m.position.x, m.position.y, m.position.z]);
             self.native_mob_spawned(self.dim.id(), &kind, pos, natural);
         }
+        admitted
     }
     /// The acting player's blow killed mob `index`.
     pub(super) fn native_kill_event(&mut self, index: usize) {
