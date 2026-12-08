@@ -2,8 +2,9 @@
 use super::*;
 use horizon_client::chunk::Chunk;
 use horizon_client::save::{ExistingFullRefusal, SaveDir};
-use horizon_core::nbt::JavaString;
+use horizon_core::nbt::{JavaString, Tag};
 use horizon_core::position::ChunkPos;
+use horizon_core::ticks::SavedTick;
 use mod_api::{
     ActiveEffect, BlockUpdateFlags, ExistingFullBlock, ExplosionInteraction, ExplosionSettings,
     LevelRef, SavedBlockEntityMarker, SavedBlockReadError, SavedBlockReplacement,
@@ -20,6 +21,19 @@ const MAX_SERVER_GUARD_FIELDS: usize = 8;
 const MAX_PULSE_HALF_EXTENT: u8 = 8;
 const RECEIPT_TICKS: u64 = 40;
 type Result<T> = std::result::Result<T, SavedBlockReadError>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Residency {
+    MaterialRead,
+    Replacement,
+    GuardedReplacement,
+}
+
+struct InstalledColumn {
+    key: (i32, i32),
+    entities: Vec<Tag>,
+    initial_ticks: Option<(Vec<SavedTick>, Vec<SavedTick>)>,
+}
 
 #[derive(PartialEq)]
 enum Request {
@@ -371,10 +385,10 @@ impl Game<'_> {
         } = work;
         match request {
             Request::Material => self
-                .with_saved_full_column(
+                .with_saved_full_columns(
                     *level,
                     *pos,
-                    false,
+                    Residency::MaterialRead,
                     |_, _| Ok(true),
                     |game| game.saved_full_live_material(*pos).ok_or(Unavailable),
                 )
@@ -389,11 +403,28 @@ impl Game<'_> {
                 if !self.matches_server_attachment(server_guard)? {
                     return Ok(Receipt::Replace(Changed));
                 }
-                self.with_saved_full_column(
+                let residency = if server_guard.is_some() {
+                    if self.world.is_loaded_at(pos[0], pos[1], pos[2])
+                        && !self.matches_live_full_replacement(
+                            work,
+                            &carrier,
+                            marker,
+                            server_guard,
+                        )?
+                    {
+                        return Ok(Receipt::Replace(Changed));
+                    }
+                    Residency::GuardedReplacement
+                } else {
+                    Residency::Replacement
+                };
+                self.with_saved_full_columns(
                     *level,
                     *pos,
-                    true,
-                    |game, chunk| game.matches_saved_full_marker(chunk, *pos, &carrier, marker),
+                    residency,
+                    |game, chunk| {
+                        game.matches_saved_full_marker(chunk, *pos, &carrier, marker, residency)
+                    },
                     |game| {
                         game.replace_owned_full_block(
                             work,
@@ -415,6 +446,7 @@ impl Game<'_> {
         pos: [i32; 3],
         carrier: &str,
         marker: &SavedBlockEntityMarker,
+        residency: Residency,
     ) -> Result<bool> {
         let [x, y, z] = pos;
         if self
@@ -438,12 +470,13 @@ impl Game<'_> {
         if !matches_owned_marker(entry, marker)? {
             return Ok(false);
         }
-        let would_read_unloaded_neighbour = horizontal_neighbours(x, z)
-            .into_iter()
-            .any(|(nx, nz)| (nx >> 4, nz >> 4) != (chunk.x, chunk.z) && !self.world.loaded(nx, nz));
+        let would_read_unloaded_neighbour = residency == Residency::Replacement
+            && horizontal_neighbours(x, z).into_iter().any(|(nx, nz)| {
+                (nx >> 4, nz >> 4) != (chunk.x, chunk.z) && !self.world.loaded(nx, nz)
+            });
         if !chunk.entities.is_empty() || would_read_unloaded_neighbour {
-            // Normal block updates may affect entities and inspect immediate
-            // neighbours. Only the target column is materialized here.
+            // Dormant entity admission is separate from terrain residency.
+            // Unguarded requests retain their single-column behavior.
             return Err(SavedBlockReadError::Unavailable);
         }
         Ok(true)
@@ -540,8 +573,15 @@ impl Game<'_> {
         let pos = work.pos;
         let center = pos.map(f64::from);
         let server_guard = replacement_server_guard(effect);
-        let current =
-            |game: &Self| game.matches_live_full_replacement(work, carrier, marker, server_guard);
+        let current = |game: &Self| -> Result<bool> {
+            Ok(
+                game.matches_live_full_replacement(work, carrier, marker, server_guard)?
+                    && (server_guard.is_none()
+                        || horizontal_neighbours(pos[0], pos[2])
+                            .into_iter()
+                            .all(|(x, z)| game.world.loaded(x, z))),
+            )
+        };
         if !current(self)? {
             return Ok(Changed);
         }
@@ -614,155 +654,262 @@ impl Game<'_> {
         Ok(Applied)
     }
 
-    fn with_saved_full_column<T>(
+    fn with_saved_full_columns<T>(
         &mut self,
         level: LevelRef,
         pos: [i32; 3],
-        report_live_result_on_retirement_failure: bool,
-        accept_saved: impl FnOnce(&Self, &Chunk) -> Result<bool>,
+        residency: Residency,
+        accept_saved: impl Fn(&Self, &Chunk) -> Result<bool>,
         apply: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<Option<T>> {
         use SavedBlockReadError::{Busy, ReadFailed, Unavailable};
 
-        if self.world.is_loaded_at(pos[0], pos[1], pos[2]) {
+        let [x, y, z] = pos;
+        let target = (x >> 4, z >> 4);
+        let guarded = residency == Residency::GuardedReplacement;
+        let mut cols = Vec::new();
+        if !self.world.is_loaded_at(x, y, z) {
+            cols.push(target);
+        }
+        if guarded {
+            for (nx, nz) in horizontal_neighbours(x, z) {
+                let neighbour = (nx >> 4, nz >> 4);
+                if neighbour != target && !self.world.loaded(nx, nz) {
+                    cols.push(neighbour);
+                }
+            }
+        }
+        if cols.is_empty() {
             return apply(self).map(Some);
         }
-        let col = ChunkPos::new(pos[0] >> 4, pos[2] >> 4);
-        let key = (col.x, col.z);
         self.lan_update_streaming();
-        if self.world.block_entities.defers_retirement() || self.streaming.owns_full_column(key) {
+        if self.world.block_entities.defers_retirement()
+            || cols.iter().any(|&key| self.streaming.owns_full_column(key))
+        {
             return Err(Busy);
         }
-        let Some(prepared) = self
-            .save
-            .load_existing_full(col, self.pack.assets.registry, world_biomes!(self))
-            .map_err(|error| {
-                log::warn!(
-                    "Horizon: cannot prepare saved full column ({}, {}): {error}",
-                    col.x,
-                    col.z
-                );
-                ReadFailed
-            })?
-        else {
-            return Ok(None);
-        };
-        let mut chunk = match prepared.claim(&self.save, |at| {
-            self.world.chunks.contains_key(&(at.x, at.z))
-        }) {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) if self.world.is_loaded_at(pos[0], pos[1], pos[2]) => {
-                return apply(self).map(Some);
+
+        let save = Arc::clone(&self.save);
+        let revision = save.saved_block_revision();
+        let mut chunks = Vec::with_capacity(cols.len());
+        for key in cols {
+            let Some(prepared) = save
+                .load_existing_full(
+                    ChunkPos::new(key.0, key.1),
+                    self.pack.assets.registry,
+                    world_biomes!(self),
+                )
+                .map_err(|error| {
+                    log::warn!("Horizon: cannot prepare saved full column {key:?}: {error}");
+                    ReadFailed
+                })?
+            else {
+                return if key == target {
+                    Ok(None)
+                } else {
+                    Err(Unavailable)
+                };
+            };
+            let chunk =
+                match prepared.claim(&save, |at| self.world.chunks.contains_key(&(at.x, at.z))) {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => continue,
+                    Err(ExistingFullRefusal::Stale) => return Err(Busy),
+                    Err(ExistingFullRefusal::LegacyEntities) => return Err(Unavailable),
+                    Err(ExistingFullRefusal::Read(_)) => return Err(ReadFailed),
+                };
+            if key == target && !accept_saved(self, &chunk)? {
+                return Ok(None);
             }
-            Ok(None) => return Err(Unavailable),
-            Err(ExistingFullRefusal::Stale) => return Err(Busy),
-            Err(ExistingFullRefusal::LegacyEntities) => return Err(Unavailable),
-            Err(ExistingFullRefusal::Read(_)) => return Err(ReadFailed),
-        };
-        if !accept_saved(self, &chunk)? {
-            return Ok(None);
+            if guarded && !chunk.entities.is_empty() {
+                return Err(Unavailable);
+            }
+            chunks.push(chunk);
+        }
+        if guarded && save.saved_block_revision() != revision {
+            return Err(Busy);
         }
 
         // As with an ordinary ChunkLoad callback, old saved mobile entities
         // have not joined yet. Keep their exact entity-region record untouched
         // unless ownership transfers to ordinary residency.
-        let entities = std::mem::take(&mut chunk.entities);
         // An explicit save-all from either callback might see this temporary
         // terrain without its dormant mobile entities. Use the same save refusal
         // as the game's other incomplete entity visibility passes.
         let _save_pass = horizon_client::join_seq::visibility::PassLease::enter();
-        self.streaming
-            .install_saved_full_column(&mut self.world, chunk);
-        self.world.entities_pending.insert(key);
+        let mut installed = Vec::with_capacity(chunks.len());
+        for mut chunk in chunks {
+            let key = (chunk.x, chunk.z);
+            installed.push(InstalledColumn {
+                key,
+                entities: std::mem::take(&mut chunk.entities),
+                initial_ticks: None,
+            });
+            self.streaming
+                .install_saved_full_column(&mut self.world, chunk);
+            self.world.entities_pending.insert(key);
+        }
         self.sync_tick_chunks();
-        self.native_chunk_load(self.dim.id(), [col.x, col.z], false);
-        let outcome = apply(self).map(Some);
-
-        // A load listener can add a viewed area or move an ordinary player.
-        // Refresh the ordinary stream's ranges before we decide who owns the column.
-        self.lan_update_streaming();
-        let from = [
-            f64::from(col.x * 16),
-            f64::from(self.world.shape.min_y),
-            f64::from(col.z * 16),
-        ];
-        let to = [
-            from[0] + 16.0,
-            f64::from(self.world.shape.max_y()),
-            from[2] + 16.0,
-        ];
-        let has_live_entities = self
-            .level_entities_in(level, from, to)
-            .is_none_or(|entities| !entities.is_empty())
-            || self
-                .entity_chunks(&HashSet::from([key]), false)
-                .into_iter()
-                .any(|(_, entities)| !entities.is_empty());
-        if self.streaming.owns_full_column(key)
-            || self.world.block_entities.defers_retirement()
-            || has_live_entities
-        {
-            // A listener can claim a ticket or spawn a live entity. Do not
-            // discard either. Give the raw saved entities to the normal owner.
-            if !entities.is_empty() {
-                self.world.queue_entity_nbt(key, entities);
+        if guarded {
+            for column in &mut installed {
+                column.initial_ticks = Some(self.saved_full_column_ticks(column.key));
             }
+        }
+        for column in &installed {
+            let (x, z) = column.key;
+            if guarded && (!self.level_in_place(level) || !Arc::ptr_eq(&save, &self.save)) {
+                return Err(SavedBlockReadError::Stale);
+            }
+            self.native_chunk_load(self.dim.id(), [x, z], false);
+        }
+        let outcome = apply(self).map(Some);
+        if guarded && (!self.level_in_place(level) || !Arc::ptr_eq(&save, &self.save)) {
             return outcome;
         }
+        if let Err(error) = self.finish_saved_full_columns(level, installed)
+            && residency == Residency::MaterialRead
+        {
+            return Err(error);
+        }
+        outcome
+    }
 
-        if self.world.modified.remove(&key) {
-            let mut saved = self.with_entities(self.world.chunks.get(&key));
-            if self
-                .world
-                .light_edits
-                .iter()
-                .any(|(pos, _, _)| (pos.0 >> 4, pos.2 >> 4) == key)
-                && let Some(chunk) = saved.first_mut()
+    fn finish_saved_full_columns(
+        &mut self,
+        level: LevelRef,
+        installed: Vec<InstalledColumn>,
+    ) -> Result<()> {
+        use SavedBlockReadError::{ReadFailed, Unavailable};
+        // A load listener can add a viewed area or move an ordinary player.
+        // Refresh the ordinary stream's ranges before deciding who owns each column.
+        self.lan_update_streaming();
+        let mut retiring = Vec::with_capacity(installed.len());
+        let mut relight = HashSet::new();
+        for column in installed {
+            let key = column.key;
+            let guarded = column.initial_ticks.is_some();
+            let light_pending = self.world.light_edits.iter().any(|(pos, _, _)| {
+                let source = (pos.0 >> 4, pos.2 >> 4);
+                source == key
+                    || (guarded && source.0.abs_diff(key.0) <= 1 && source.1.abs_diff(key.1) <= 1)
+            }) || (guarded && self.world.dirty_light.contains(&key));
+            if light_pending {
+                relight.insert(key);
+                // A neighbouring write can invalidate previously saved light
+                // even when this column's own blocks still match the disk.
+                if guarded && self.world.chunks.get(&key).is_some_and(|chunk| chunk.lit) {
+                    self.world.modified.insert(key);
+                }
+            }
+            if column
+                .initial_ticks
+                .as_ref()
+                .is_some_and(|initial| *initial != self.saved_full_column_ticks(key))
             {
-                // This brief load retires before the next ordinary lighting
-                // pass. Never write old light as ready alongside new blocks.
-                Arc::make_mut(chunk).lit = false;
+                // Scheduling alone does not mark the terrain dirty. Keep the
+                // ticks even if ordinary residency adopts this column.
+                self.world.modified.insert(key);
+            }
+            if self.streaming.owns_full_column(key)
+                || self.world.block_entities.defers_retirement()
+                || self.saved_full_column_has_entities(level, key)
+            {
+                if !column.entities.is_empty() {
+                    self.world.queue_entity_nbt(key, column.entities);
+                }
+            } else {
+                retiring.push(column);
+            }
+        }
+        if retiring.is_empty() {
+            return Ok(());
+        }
+
+        let dirty: Vec<_> = retiring
+            .iter()
+            .map(|column| column.key)
+            .filter(|key| self.world.modified.remove(key))
+            .collect();
+        if !dirty.is_empty() {
+            let mut saved =
+                self.with_entities(dirty.iter().filter_map(|key| self.world.chunks.get(key)));
+            for chunk in &mut saved {
+                if relight.contains(&(chunk.x, chunk.z)) {
+                    // This brief load retires before the next ordinary lighting
+                    // pass. Never write old light as ready alongside new blocks.
+                    Arc::make_mut(chunk).lit = false;
+                }
             }
             self.native_full_chunk_snapshots(&saved);
             if let Err(error) =
                 self.save
                     .save_later(&saved, self.pack.assets.registry, world_biomes!(self))
             {
-                self.world.modified.insert(key);
-                if !entities.is_empty() {
-                    self.world.queue_entity_nbt(key, entities);
+                for key in dirty {
+                    self.world.modified.insert(key);
                 }
-                log::warn!(
-                    "Horizon: cannot retire dirty saved full column ({}, {}): {error}",
-                    col.x,
-                    col.z
-                );
-                // A successful world write is already visible. Its receipt
-                // stays authoritative while the dirty column awaits normal save.
-                return if report_live_result_on_retirement_failure {
-                    outcome
-                } else {
-                    Err(ReadFailed)
-                };
+                for column in retiring {
+                    if !column.entities.is_empty() {
+                        self.world.queue_entity_nbt(column.key, column.entities);
+                    }
+                }
+                log::warn!("Horizon: cannot retire dirty saved Full columns: {error}");
+                return Err(ReadFailed);
             }
         }
 
-        let Some(removed) = self
-            .streaming
-            .retire_saved_full_column(&mut self.world, key)
-        else {
-            return if report_live_result_on_retirement_failure {
-                outcome
-            } else {
-                Err(Unavailable)
-            };
-        };
-        let unloaded = std::slice::from_ref(&removed);
-        self.native_chunks_unloaded(unloaded);
-        self.world.modified.unloaded(&key);
-        self.unload_chunk_block_entities(unloaded);
+        let count = retiring.len();
+        let unloaded: Vec<_> = retiring
+            .into_iter()
+            .filter_map(|column| {
+                self.streaming
+                    .retire_saved_full_column(&mut self.world, column.key)
+            })
+            .collect();
+        self.native_chunks_unloaded(&unloaded);
+        for chunk in &unloaded {
+            self.world.modified.unloaded(&(chunk.x, chunk.z));
+        }
+        self.unload_chunk_block_entities(&unloaded);
         self.sync_tick_chunks();
-        outcome
+        if unloaded.len() != count {
+            return Err(Unavailable);
+        }
+        Ok(())
+    }
+
+    fn saved_full_column_ticks(&self, key: (i32, i32)) -> (Vec<SavedTick>, Vec<SavedTick>) {
+        let pos = ChunkPos::new(key.0, key.1);
+        let time = self.world.game_time;
+        (
+            self.block_ticks
+                .blocks
+                .chunk(pos)
+                .map_or_else(Vec::new, |ticks| ticks.pack(time)),
+            self.block_ticks
+                .fluids
+                .chunk(pos)
+                .map_or_else(Vec::new, |ticks| ticks.pack(time)),
+        )
+    }
+
+    fn saved_full_column_has_entities(&mut self, level: LevelRef, key: (i32, i32)) -> bool {
+        let from = [
+            f64::from(key.0 * 16),
+            f64::from(self.world.shape.min_y),
+            f64::from(key.1 * 16),
+        ];
+        let to = [
+            from[0] + 16.0,
+            f64::from(self.world.shape.max_y()),
+            from[2] + 16.0,
+        ];
+        self.level_entities_in(level, from, to)
+            .is_none_or(|entities| !entities.is_empty())
+            || self
+                .entity_chunks(&HashSet::from([key]), false)
+                .into_iter()
+                .any(|(_, entities)| !entities.is_empty())
     }
 }
 
@@ -1084,7 +1231,10 @@ mod tests {
     }
 
     fn guard_account(col: [i32; 2]) -> SavedServerAttachmentGuard {
-        let [x, y, z] = pos(col);
+        guard_account_at(pos(col))
+    }
+
+    fn guard_account_at([x, y, z]: [i32; 3]) -> SavedServerAttachmentGuard {
         SavedServerAttachmentGuard {
             attachment: mod_api::Identifier::parse(&format!(
                 "saved_full_action:accounts/minecraft/overworld/{x}/{y}/{z}"
@@ -1947,6 +2097,351 @@ mod tests {
                     assert_eq!(
                         saved.block(BlockPos::new(x, y, z)).unwrap().unwrap().name,
                         expected,
+                    );
+                }
+            });
+        });
+    }
+
+    fn edge_position([x, z]: [i32; 2]) -> [i32; 3] {
+        [x * 16 + 15, 66, z * 16 + 8]
+    }
+
+    struct EdgeListener {
+        events: Events,
+        dirty_east: [i32; 2],
+        adopted_east: [i32; 2],
+        stale_east: [i32; 2],
+    }
+
+    #[mod_api::__subscriptions]
+    impl Hooks for EdgeListener {
+        fn chunk_load(&self, host: &mut dyn ServerHost, event: &mut ChunkLoadEvent<'_>) {
+            let col = event.chunk;
+            self.events.lock().unwrap().push(("load", col));
+            if col == self.stale_east {
+                let mut guard = guard_account_at(edge_position([col[0] - 1, col[1]]));
+                guard
+                    .expected_fields
+                    .insert("generation".into(), Tag::Long(12));
+                put_action_attachment(
+                    host,
+                    mod_api::Holder::Server,
+                    &guard.attachment,
+                    guard.expected_fields,
+                );
+            }
+            if col == self.dirty_east {
+                let level = host.level(event.dimension).unwrap();
+                let dirt = host.block_state_id("minecraft:dirt").unwrap();
+                assert_eq!(
+                    level.set_block(host, pos(col), dirt, BlockUpdateFlags::KNOWN_SHAPE),
+                    Ok(true)
+                );
+            }
+            if col == self.adopted_east {
+                let level = host.level(event.dimension).unwrap();
+                let guest = host
+                    .players()
+                    .server_players()
+                    .into_iter()
+                    .find(|p| p.uuid() == 12)
+                    .unwrap();
+                let area = mod_api::ChunkArea::new(
+                    level,
+                    mod_api::ChunkPos::new(col[0], col[1]),
+                    0,
+                    mod_api::ChunkAreaMode::Loaded,
+                );
+                assert_eq!(guest.set_chunk_areas(host, &[area]), Ok(()));
+            }
+        }
+
+        fn chunk_unload(&self, _: &mut dyn ServerHost, event: &mut ChunkUnloadEvent<'_>) {
+            self.events.lock().unwrap().push(("unload", event.chunk));
+        }
+
+        fn explosion_start(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut ExplosionStartEvent<'_>,
+        ) -> Flow {
+            let [x, y, z] = event.explosion.center.map(|n| n.floor() as i32);
+            let col = [x >> 4, z >> 4];
+            assert_eq!([x, y, z], edge_position(col));
+            let level = host.level(event.explosion.dimension).unwrap();
+            let block = level.block(host, [x, y, z]).unwrap().id(host);
+            let material = match &*block {
+                "minecraft:obsidian" => "obsidian",
+                "minecraft:lava" => "lava",
+                other => panic!("unexpected block at explosion start: {other}"),
+            };
+            self.events.lock().unwrap().push((material, col));
+            Flow::Continue
+        }
+    }
+
+    #[test]
+    #[ignore = "needs prepared HORIZON_TEST_RESOURCES"]
+    fn guarded_edge_replacement_resolves_existing_full_neighbours_before_running_physics() {
+        use SavedBlockReplacement::{Applied, Changed, Waiting};
+        use horizon_core::position::BlockPos;
+        use horizon_world::fluid::FluidKind;
+        use mod_api::prelude::BlockStatesHost;
+
+        const WET_TWIN: [i32; 2] = [950, -480];
+        const DRY_TWIN: [i32; 2] = [954, -484];
+        const COLD_WET: [i32; 2] = [958, -488];
+        const LIVE_WET: [i32; 2] = [962, -492];
+        const COLD_DRY: [i32; 2] = [966, -496];
+        const MISSING: [i32; 2] = [970, -500];
+        const STALE: [i32; 2] = [974, -504];
+        const TICK_ONLY: [i32; 2] = [978, -508];
+        let east = |[x, z]: [i32; 2]| -> [i32; 2] { [x + 1, z] };
+        let events = Events::default();
+        let mods = vec![ModEntry::new(
+            "saved_full_action",
+            Box::new(EdgeListener {
+                events: events.clone(),
+                dirty_east: east(COLD_WET),
+                adopted_east: east(LIVE_WET),
+                stale_east: east(STALE),
+            }),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            let root = tempfile::tempdir().unwrap();
+            visibility_unwind_tests::with_save_game(root.path(), |game| {
+                game.save.tables.get_or_init(|| {
+                    Arc::new(horizon_client::save::SaveTables::new(&game.pack.assets))
+                });
+                let _phase =
+                    mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+                let _owner = mod_platform::content::crash::enter_native_mod(
+                    mod_api::content::crash::ModCall {
+                        id: "saved_full_action",
+                        hook: "test",
+                        part: None,
+                    },
+                );
+                game.streaming.center = (0, 0);
+                game.streaming.radius = 1;
+                game.level_pass.running = Some(true);
+                let level = game.level("minecraft:overworld").unwrap();
+                let registry = game.pack.assets.registry;
+                let load = |game: &Game<'_>, [x, z]: [i32; 2]| -> Chunk {
+                    game.save
+                        .load_existing_full(ChunkPos::new(x, z), registry, world_biomes!(game))
+                        .unwrap()
+                        .unwrap()
+                        .claim(&game.save, |_| false)
+                        .unwrap()
+                        .unwrap()
+                };
+                for col in [
+                    WET_TWIN, DRY_TWIN, COLD_WET, LIVE_WET, COLD_DRY, MISSING, STALE, TICK_ONLY,
+                ] {
+                    let edge = edge_position(col);
+                    write_owned_source(game, edge, 11);
+                    if col == COLD_DRY {
+                        let mut source = load(game, col);
+                        source.lit = true;
+                        game.save
+                            .save(&[Arc::new(source)], registry, world_biomes!(game))
+                            .unwrap();
+                    }
+                    let guard = guard_account_at(edge);
+                    put_action_attachment(
+                        game,
+                        mod_api::Holder::Server,
+                        &guard.attachment,
+                        guard.expected_fields,
+                    );
+                    if col != MISSING {
+                        let [x, z] = east(col);
+                        let material = if [DRY_TWIN, COLD_DRY].contains(&col) {
+                            "minecraft:stone"
+                        } else {
+                            "minecraft:water"
+                        };
+                        let mut chunk = Chunk::with_layout(x, z, game.world.layout());
+                        chunk.lit = col == COLD_DRY;
+                        chunk.set(
+                            0,
+                            edge[1],
+                            edge[2] & 15,
+                            registry.default_state(material).unwrap().0,
+                        );
+                        game.save
+                            .save(&[Arc::new(chunk)], registry, world_biomes!(game))
+                            .unwrap();
+                    }
+                }
+                for col in [WET_TWIN, east(WET_TWIN), DRY_TWIN, east(DRY_TWIN), LIVE_WET] {
+                    let chunk = load(game, col);
+                    game.streaming
+                        .install_saved_full_column(&mut game.world, chunk);
+                }
+                assert!(load(game, COLD_DRY).light_loaded);
+                assert!(load(game, east(COLD_DRY)).light_loaded);
+                game.sync_tick_chunks();
+                let original_generation_count = game.streaming.generated_total;
+                let marker = owner_marker(11);
+                let lava = BlockStatesHost::block_state_id(&*game, "minecraft:lava").unwrap();
+                let request =
+                    |game: &mut Game<'_>, col: [i32; 2]| -> Result<SavedBlockReplacement> {
+                        let edge = edge_position(col);
+                        level.replace_owned_saved_full_block_with_effect(
+                            game,
+                            edge,
+                            &marker,
+                            lava,
+                            SavedBlockReplacementEffect::GuardedZeroRadiusExplosion {
+                                server_guard: guard_account_at(edge),
+                            },
+                        )
+                    };
+                let cases = [
+                    (WET_TWIN, Ok(Applied), vec![("obsidian", WET_TWIN)]),
+                    (DRY_TWIN, Ok(Applied), vec![("lava", DRY_TWIN)]),
+                    (
+                        COLD_WET,
+                        Ok(Applied),
+                        vec![
+                            ("load", COLD_WET),
+                            ("load", east(COLD_WET)),
+                            ("obsidian", COLD_WET),
+                            ("unload", COLD_WET),
+                            ("unload", east(COLD_WET)),
+                        ],
+                    ),
+                    (
+                        LIVE_WET,
+                        Ok(Applied),
+                        vec![("load", east(LIVE_WET)), ("obsidian", LIVE_WET)],
+                    ),
+                    (
+                        COLD_DRY,
+                        Ok(Applied),
+                        vec![
+                            ("load", COLD_DRY),
+                            ("load", east(COLD_DRY)),
+                            ("lava", COLD_DRY),
+                            ("unload", COLD_DRY),
+                            ("unload", east(COLD_DRY)),
+                        ],
+                    ),
+                    (MISSING, Err(SavedBlockReadError::Unavailable), vec![]),
+                    (
+                        STALE,
+                        Ok(Changed),
+                        vec![
+                            ("load", STALE),
+                            ("load", east(STALE)),
+                            ("unload", STALE),
+                            ("unload", east(STALE)),
+                        ],
+                    ),
+                ];
+                for (col, receipt, expected) in cases {
+                    assert_eq!(request(game, col), Ok(Waiting));
+                    game.run_saved_full_read();
+                    assert_eq!(request(game, col), receipt);
+                    assert_eq!(request(game, col), receipt);
+                    assert_eq!(std::mem::take(&mut *events.lock().unwrap()), expected);
+                }
+                let tick_source = edge_position(TICK_ONLY);
+                let tick_col = east(TICK_ONLY);
+                let tick_pos = BlockPos::new(tick_source[0] + 1, tick_source[1], tick_source[2]);
+                assert_eq!(
+                    game.with_saved_full_columns(
+                        level,
+                        tick_source,
+                        Residency::GuardedReplacement,
+                        |_, _| Ok(true),
+                        |game| {
+                            game.block_ticks.schedule_fluid(
+                                game.world.game_time,
+                                tick_pos,
+                                FluidKind::Water,
+                                7,
+                            );
+                            assert!(!game.world.modified.contains(&(tick_col[0], tick_col[1])));
+                            Ok(())
+                        },
+                    ),
+                    Ok(Some(())),
+                );
+                assert_eq!(
+                    std::mem::take(&mut *events.lock().unwrap()),
+                    [
+                        ("load", TICK_ONLY),
+                        ("load", tick_col),
+                        ("unload", TICK_ONLY),
+                        ("unload", tick_col)
+                    ],
+                );
+                assert_eq!(game.streaming.generated_total, original_generation_count);
+                assert!(game.streaming.commanded().is_empty());
+                assert!(level.is_loaded(game, edge_position(LIVE_WET)));
+                assert!(level.is_loaded(game, pos(east(LIVE_WET))));
+                assert!(!level.is_loaded(game, pos(east(COLD_WET))));
+                assert!(!level.is_loaded(game, pos(east(MISSING))));
+                assert!(
+                    game.save
+                        .read_saved_block_column(ChunkPos::new(east(MISSING)[0], MISSING[1]))
+                        .unwrap()
+                        .is_none()
+                );
+
+                game.save.flush().unwrap();
+                for (col, expected) in [
+                    (COLD_WET, "minecraft:obsidian"),
+                    (COLD_DRY, "minecraft:lava"),
+                    (MISSING, "minecraft:player_head"),
+                    (STALE, "minecraft:player_head"),
+                    (east(COLD_WET), "minecraft:dirt"),
+                ] {
+                    let at = if col == east(COLD_WET) {
+                        pos(col)
+                    } else {
+                        edge_position(col)
+                    };
+                    let record = game
+                        .save
+                        .read_saved_block_column(ChunkPos::new(col[0], col[1]))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        record
+                            .block(BlockPos::new(at[0], at[1], at[2]))
+                            .unwrap()
+                            .unwrap()
+                            .name,
+                        expected
+                    );
+                }
+                let dry_twin =
+                    game.with_entities(game.world.chunks.get(&(DRY_TWIN[0], DRY_TWIN[1])));
+                let cold_dry = load(game, COLD_DRY);
+                assert!(!cold_dry.light_loaded);
+                assert!(!load(game, east(COLD_DRY)).light_loaded);
+                assert!(load(game, tick_col).saved.unwrap().fluid_ticks.iter().any(
+                    |tick| tick.pos == tick_pos
+                        && tick.kind.0 == FluidKind::Water.tick_id()
+                        && tick.delay == 7
+                ));
+                for chunk in [&*dry_twin[0], &cold_dry] {
+                    let [x, y, z] = edge_position([chunk.x, chunk.z]);
+                    assert!(
+                        chunk
+                            .saved
+                            .as_ref()
+                            .unwrap()
+                            .fluid_ticks
+                            .iter()
+                            .any(|tick| tick.pos == BlockPos::new(x, y, z)
+                                && tick.kind.0 == FluidKind::Lava.tick_id())
                     );
                 }
             });
