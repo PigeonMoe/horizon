@@ -2,11 +2,12 @@
 use super::*;
 use horizon_client::chunk::Chunk;
 use horizon_client::save::{ExistingFullRefusal, SaveDir};
+use horizon_core::nbt::JavaString;
 use horizon_core::position::ChunkPos;
 use mod_api::{
-    BlockUpdateFlags, ExistingFullBlock, ExplosionInteraction, ExplosionSettings, LevelRef,
-    SavedBlockEntityMarker, SavedBlockReadError, SavedBlockReplacement,
-    SavedBlockReplacementEffect,
+    ActiveEffect, BlockUpdateFlags, ExistingFullBlock, ExplosionInteraction, ExplosionSettings,
+    LevelRef, SavedBlockEntityMarker, SavedBlockReadError, SavedBlockReplacement,
+    SavedBlockReplacementEffect, SavedServerAttachmentGuard,
 };
 use std::{
     collections::VecDeque,
@@ -15,6 +16,8 @@ use std::{
 
 const MAX_WAITING: usize = 16;
 const MAX_MARKER_BYTES: usize = 64 * 1024;
+const MAX_SERVER_GUARD_FIELDS: usize = 8;
+const MAX_PULSE_HALF_EXTENT: u8 = 8;
 const RECEIPT_TICKS: u64 = 40;
 type Result<T> = std::result::Result<T, SavedBlockReadError>;
 
@@ -31,6 +34,10 @@ enum Request {
 impl Request {
     fn same_kind(&self, other: &Self) -> bool {
         std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+
+    fn requires_running_tick(&self) -> bool {
+        matches!(self, Self::Replace { effect, .. } if replacement_server_guard(effect.as_ref()).is_some())
     }
 }
 
@@ -143,9 +150,6 @@ impl Game<'_> {
         state: horizon_world::registry::BlockStateId,
         effect: SavedBlockReplacementEffect,
     ) -> Result<SavedBlockReplacement> {
-        if effect != SavedBlockReplacementEffect::ZeroRadiusExplosion {
-            return Ok(SavedBlockReplacement::Refused);
-        }
         self.request_owned_saved_full_replacement(level, pos, marker, state, Some(effect))
     }
 
@@ -169,6 +173,37 @@ impl Game<'_> {
         }
         if marker.marker.namespace() != owner {
             return Err(ForeignAttachment);
+        }
+        if let Some(effect) = effect.as_ref() {
+            use SavedBlockReplacementEffect::*;
+            match effect {
+                ZeroRadiusExplosion | GuardedZeroRadiusExplosion { .. } => {}
+                AmbientLivingEffectThenZeroRadiusExplosion {
+                    effect,
+                    duration,
+                    half_extent,
+                    ..
+                } if *duration > 0
+                    && (1..=MAX_PULSE_HALF_EXTENT).contains(half_extent)
+                    && mod_api::__private::effect_index(*effect)
+                        .and_then(horizon_client_core::potions::effect_by_index)
+                        .is_some() => {}
+                _ => return Ok(Refused),
+            }
+        }
+        if let Some(guard) = replacement_server_guard(effect.as_ref()) {
+            if guard.attachment.namespace() != owner || guard.attachment.path().is_empty() {
+                return Err(ForeignAttachment);
+            }
+            let mut encoded = mod_api::wire::Writer::new();
+            encoded.limit(MAX_MARKER_BYTES);
+            encoded.put(guard);
+            if guard.expected_fields.is_empty()
+                || guard.expected_fields.len() + guard.absent_fields.len() > MAX_SERVER_GUARD_FIELDS
+                || encoded.error().is_some()
+            {
+                return Ok(Refused);
+            }
         }
         let registry = self.pack.assets.registry;
         let carrier = marker.carrier.to_string();
@@ -279,12 +314,34 @@ impl Game<'_> {
         {
             return;
         }
-        self.saved_full_reads.prune(self.ticks);
         let current_save = Arc::downgrade(&self.save);
+        let dimension = self.dim.key();
+        let running = self.level_pass.running == Some(true);
+        let here =
+            |read: &Access| read.level.dimension() == dimension && read.save.ptr_eq(&current_save);
+        if !running {
+            // The server tick counter still advances during freeze. Keep
+            // guarded work ready for the first step and keep an unobserved
+            // partial pulse receipt from being lost between steps.
+            let level = self.level(self.dim.id());
+            for read in &mut self.saved_full_reads.reads {
+                let unobserved_pulse = read.observed.is_none()
+                    && matches!(
+                        &read.outcome,
+                        Some(Ok(Receipt::Replace(SavedBlockReplacement::PreEffectOnly)))
+                    );
+                if here(read)
+                    && Some(read.level) == level
+                    && read.request.requires_running_tick()
+                    && (read.outcome.is_none() || unobserved_pulse)
+                {
+                    read.expires = self.ticks.saturating_add(RECEIPT_TICKS);
+                }
+            }
+        }
+        self.saved_full_reads.prune(self.ticks);
         let Some(index) = self.saved_full_reads.reads.iter().position(|r| {
-            r.level.dimension() == self.dim.key()
-                && r.save.ptr_eq(&current_save)
-                && r.outcome.is_none()
+            here(r) && r.outcome.is_none() && (running || !r.request.requires_running_tick())
         }) else {
             return;
         };
@@ -303,7 +360,7 @@ impl Game<'_> {
     }
 
     fn finish_saved_full_access(&mut self, work: &Access) -> Result<Receipt> {
-        use SavedBlockReadError::{Stale, Unavailable};
+        use SavedBlockReadError::Unavailable;
         use SavedBlockReplacement::Changed;
 
         let Access {
@@ -328,36 +385,23 @@ impl Game<'_> {
                 effect,
             } => {
                 let carrier = marker.carrier.to_string();
+                let server_guard = replacement_server_guard(effect.as_ref());
+                if !self.matches_server_attachment(server_guard)? {
+                    return Ok(Receipt::Replace(Changed));
+                }
                 self.with_saved_full_column(
                     *level,
                     *pos,
                     true,
                     |game, chunk| game.matches_saved_full_marker(chunk, *pos, &carrier, marker),
                     |game| {
-                        if !work.save.ptr_eq(&Arc::downgrade(&game.save))
-                            || !game.level_in_place(*level)
-                        {
-                            return Err(Stale);
-                        }
-                        if !mod_api::__private::mod_dispatch_enabled(work.owner) {
-                            return Err(Unavailable);
-                        }
-                        let replacement =
-                            game.replace_owned_full_block(*level, *pos, &carrier, marker, *state)?;
-                        if replacement == SavedBlockReplacement::Applied
-                            && *effect == Some(SavedBlockReplacementEffect::ZeroRadiusExplosion)
-                        {
-                            let _ = game.level_explode(
-                                *level,
-                                None,
-                                pos.map(f64::from),
-                                0.0,
-                                false,
-                                ExplosionInteraction::Block,
-                                ExplosionSettings::default(),
-                            );
-                        }
-                        Ok(replacement)
+                        game.replace_owned_full_block(
+                            work,
+                            &carrier,
+                            marker,
+                            *state,
+                            effect.as_ref(),
+                        )
                     },
                 )
                 .map(|found| Receipt::Replace(found.unwrap_or(Changed)))
@@ -405,21 +449,27 @@ impl Game<'_> {
         Ok(true)
     }
 
-    fn replace_owned_full_block(
-        &mut self,
-        level: LevelRef,
-        pos: [i32; 3],
+    fn matches_live_full_replacement(
+        &self,
+        work: &Access,
         carrier: &str,
         marker: &SavedBlockEntityMarker,
-        state: horizon_world::registry::BlockStateId,
-    ) -> Result<SavedBlockReplacement> {
-        use SavedBlockReadError::Busy;
-        use SavedBlockReplacement::{Applied, Changed, Refused};
+        server_guard: Option<&SavedServerAttachmentGuard>,
+    ) -> Result<bool> {
+        use SavedBlockReadError::{Busy, Stale, Unavailable};
 
+        if !work.save.ptr_eq(&Arc::downgrade(&self.save)) || !self.level_in_place(work.level) {
+            return Err(Stale);
+        }
+        if !mod_api::__private::mod_dispatch_enabled(work.owner) {
+            return Err(Unavailable);
+        }
+        let pos = work.pos;
         let [x, y, z] = pos;
         let column = (x >> 4, z >> 4);
         let neighbouring_columns = horizontal_neighbours(x, z).map(|(x, z)| (x >> 4, z >> 4));
-        if self.world.carrier_fences.locks_cell(&pos)
+        if !self.transactions.is_empty()
+            || self.world.carrier_fences.locks_cell(&pos)
             || self.world.block_entities.defers_retirement()
             || self.world.loaded_entities.iter().any(|(key, tags)| {
                 !tags.is_empty() && (*key == column || neighbouring_columns.contains(key))
@@ -427,15 +477,17 @@ impl Game<'_> {
         {
             return Err(Busy);
         }
-        if self
-            .res
-            .facts()
-            .get(self.world.block(x, y, z))
-            .name
-            .as_ref()
-            != carrier
+        if !self.world.is_loaded_at(x, y, z)
+            || !self.matches_server_attachment(server_guard)?
+            || self
+                .res
+                .facts()
+                .get(self.world.block(x, y, z))
+                .name
+                .as_ref()
+                != carrier
         {
-            return Ok(Changed);
+            return Ok(false);
         }
         let key = (x, y, z);
         let Some(entry) = self
@@ -444,11 +496,95 @@ impl Game<'_> {
             .get(&key)
             .and_then(|_| self.world.block_entities.attachments(key))
         else {
-            return Ok(Changed);
+            return Ok(false);
         };
-        if !matches_owned_marker(entry, marker)? {
+        matches_owned_marker(entry, marker)
+    }
+
+    fn matches_server_attachment(
+        &self,
+        guard: Option<&SavedServerAttachmentGuard>,
+    ) -> Result<bool> {
+        let Some(guard) = guard else {
+            return Ok(true);
+        };
+        let value = self
+            .level
+            .server_attachments
+            .persisted_value(guard.attachment.namespace(), guard.attachment.path())
+            .map_err(|_| SavedBlockReadError::ReadFailed)?;
+        Ok(value.is_some_and(|current| {
+            guard
+                .expected_fields
+                .iter()
+                .all(|(field, expected)| current.get(field) == Some(expected))
+                && guard
+                    .absent_fields
+                    .iter()
+                    .all(|field| !current.contains_key(&JavaString::from(field.as_str())))
+        }))
+    }
+
+    fn replace_owned_full_block(
+        &mut self,
+        work: &Access,
+        carrier: &str,
+        marker: &SavedBlockEntityMarker,
+        state: horizon_world::registry::BlockStateId,
+        effect: Option<&SavedBlockReplacementEffect>,
+    ) -> Result<SavedBlockReplacement> {
+        use SavedBlockReplacement::{Applied, Changed, PreEffectOnly, Refused};
+        use SavedBlockReplacementEffect::AmbientLivingEffectThenZeroRadiusExplosion;
+
+        let level = work.level;
+        let pos = work.pos;
+        let center = pos.map(f64::from);
+        let server_guard = replacement_server_guard(effect);
+        let current =
+            |game: &Self| game.matches_live_full_replacement(work, carrier, marker, server_guard);
+        if !current(self)? {
             return Ok(Changed);
         }
+        let attempted_pulse = if let Some(AmbientLivingEffectThenZeroRadiusExplosion {
+            effect,
+            duration,
+            amplifier,
+            half_extent,
+            ..
+        }) = effect
+        {
+            let extent = f64::from(*half_extent);
+            let entities = self
+                .level_entities_in(
+                    level,
+                    center.map(|x| x - extent),
+                    center.map(|x| x + extent),
+                )
+                .ok_or(SavedBlockReadError::Unavailable)?;
+            let pulse = ActiveEffect::new(
+                *effect,
+                i32::from(*duration),
+                i32::from(*amplifier),
+                true,
+                true,
+                true,
+            );
+            for entity in entities {
+                if self.entity_level(entity) == Some(level)
+                    && let Some(living) = self.living(entity)
+                {
+                    // The normal applicability listener can change the
+                    // installation before the effect reaches the entity.
+                    self.living_add_effect_if(living, &pulse, |game| current(game) == Ok(true));
+                    if current(self) != Ok(true) {
+                        return Ok(PreEffectOnly);
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        };
         // Exact live compare-and-set. This is already outside the caller's
         // transaction and uses the same mutation path as LevelRef::set_block.
         let changed = self.level_set_block(
@@ -457,18 +593,32 @@ impl Game<'_> {
             state,
             BlockUpdateFlags::CLIENTS | BlockUpdateFlags::NEIGHBORS,
         );
-        Ok(if changed == Ok(true) {
-            Applied
-        } else {
-            Refused
-        })
+        if changed != Ok(true) {
+            return Ok(if attempted_pulse {
+                PreEffectOnly
+            } else {
+                Refused
+            });
+        }
+        if effect.is_some() {
+            let _ = self.level_explode(
+                level,
+                None,
+                center,
+                0.0,
+                false,
+                ExplosionInteraction::Block,
+                ExplosionSettings::default(),
+            );
+        }
+        Ok(Applied)
     }
 
     fn with_saved_full_column<T>(
         &mut self,
         level: LevelRef,
         pos: [i32; 3],
-        report_live_result_on_save_failure: bool,
+        report_live_result_on_retirement_failure: bool,
         accept_saved: impl FnOnce(&Self, &Chunk) -> Result<bool>,
         apply: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<Option<T>> {
@@ -589,7 +739,7 @@ impl Game<'_> {
                 );
                 // A successful world write is already visible. Its receipt
                 // stays authoritative while the dirty column awaits normal save.
-                return if report_live_result_on_save_failure {
+                return if report_live_result_on_retirement_failure {
                     outcome
                 } else {
                     Err(ReadFailed)
@@ -597,10 +747,16 @@ impl Game<'_> {
             }
         }
 
-        let removed = self
+        let Some(removed) = self
             .streaming
             .retire_saved_full_column(&mut self.world, key)
-            .ok_or(Unavailable)?;
+        else {
+            return if report_live_result_on_retirement_failure {
+                outcome
+            } else {
+                Err(Unavailable)
+            };
+        };
         let unloaded = std::slice::from_ref(&removed);
         self.native_chunks_unloaded(unloaded);
         self.world.modified.unloaded(&key);
@@ -612,6 +768,19 @@ impl Game<'_> {
 
 fn horizontal_neighbours(x: i32, z: i32) -> [(i32, i32); 4] {
     [(x - 1, z), (x + 1, z), (x, z - 1), (x, z + 1)]
+}
+
+fn replacement_server_guard(
+    effect: Option<&SavedBlockReplacementEffect>,
+) -> Option<&SavedServerAttachmentGuard> {
+    use SavedBlockReplacementEffect::*;
+    match effect {
+        Some(GuardedZeroRadiusExplosion { server_guard })
+        | Some(AmbientLivingEffectThenZeroRadiusExplosion { server_guard, .. }) => {
+            Some(server_guard)
+        }
+        _ => None,
+    }
 }
 
 fn matches_owned_marker(
@@ -630,8 +799,8 @@ mod tests {
     use horizon_client::chunk::Chunk;
     use horizon_core::nbt::Tag;
     use mod_api::{
-        BlockUpdateFlags, ChunkLoadEvent, ChunkUnloadEvent, ExplosionStartEvent, Flow, Hooks,
-        ModEntry, ServerHost, VanillaGameEventEvent,
+        BlockUpdateFlags, ChunkLoadEvent, ChunkUnloadEvent, EffectApplicable, ExplosionStartEvent,
+        Flow, Hooks, MobEffectApplicableEvent, ModEntry, ServerHost, VanillaGameEventEvent,
     };
     use std::sync::Mutex;
 
@@ -901,6 +1070,10 @@ mod tests {
     const DORMANT: [i32; 2] = [919, -439];
     const EDGE: [i32; 2] = [920, -440];
     const VETO: [i32; 2] = [923, -443];
+    const GUARD_STALE_AT_LOAD: [i32; 2] = [930, -450];
+    const GUARD_ACCOUNT_MUTATES: [i32; 2] = [933, -453];
+    const GUARD_BODY_MUTATES: [i32; 2] = [936, -456];
+    const FROZEN_READ: [i32; 2] = [940, -460];
 
     fn owner_marker(generation: i64) -> SavedBlockEntityMarker {
         SavedBlockEntityMarker {
@@ -908,6 +1081,67 @@ mod tests {
             marker: mod_api::Identifier::parse("saved_full_action:installation").unwrap(),
             expected: mod_api::Compound::from([("generation".into(), Tag::Long(generation))]),
         }
+    }
+
+    fn guard_account(col: [i32; 2]) -> SavedServerAttachmentGuard {
+        let [x, y, z] = pos(col);
+        SavedServerAttachmentGuard {
+            attachment: mod_api::Identifier::parse(&format!(
+                "saved_full_action:accounts/minecraft/overworld/{x}/{y}/{z}"
+            ))
+            .unwrap(),
+            expected_fields: mod_api::Compound::from([
+                ("id".into(), Tag::String("NETHER_STAR_REACTOR".into())),
+                ("generation".into(), Tag::Long(11)),
+            ]),
+            absent_fields: vec!["retired".into()],
+        }
+    }
+
+    fn put_action_attachment(
+        host: &mut dyn ServerHost,
+        holder: mod_api::Holder,
+        attachment: &mod_api::Identifier,
+        value: mod_api::Compound,
+    ) {
+        host.attachments()
+            .store(
+                holder,
+                attachment.namespace(),
+                attachment.path(),
+                Arc::new(value.clone()),
+                mod_api::AttachmentForm {
+                    encoded: Some(value),
+                    policy: mod_api::AttachmentPolicy {
+                        copy_on_death: false,
+                        sync: false,
+                    },
+                    write: mod_api::AttachmentWrite::Set,
+                },
+            )
+            .unwrap();
+    }
+
+    fn put_action_account(
+        host: &mut dyn ServerHost,
+        col: [i32; 2],
+        generation: i64,
+        revision: i64,
+    ) {
+        let SavedServerAttachmentGuard {
+            attachment,
+            mut expected_fields,
+            ..
+        } = guard_account(col);
+        expected_fields.insert("generation".into(), Tag::Long(generation));
+        expected_fields.insert("revision".into(), Tag::Long(revision));
+        put_action_attachment(host, mod_api::Holder::Server, &attachment, expected_fields);
+    }
+
+    fn refreshed_body_marker() -> SavedBlockEntityMarker {
+        let mut marker = owner_marker(11);
+        marker.expected.insert("revision".into(), Tag::Long(31));
+        marker
     }
 
     struct ActionListener(Events);
@@ -938,6 +1172,8 @@ mod tests {
             } else if col == KEEP {
                 let level = host.level(event.dimension).unwrap();
                 assert!(host.chunk(level, col).unwrap().set_forced(host, true));
+            } else if col == GUARD_STALE_AT_LOAD {
+                put_action_account(host, col, 12, 1);
             }
         }
 
@@ -978,6 +1214,37 @@ mod tests {
                 self.0.lock().unwrap().push(("explode", [x >> 4, z >> 4]));
             }
             Flow::Continue
+        }
+
+        fn mob_effect_applicable(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut MobEffectApplicableEvent,
+        ) -> Option<EffectApplicable> {
+            if Some(event.effect) != host.effect_key("minecraft:wither") {
+                return None;
+            }
+            let [x, _, z] = event.entity.entity().position(host).unwrap();
+            let col = [((x + 4.0).floor() as i32) >> 4, (z.floor() as i32) >> 4];
+            let level = host.level("minecraft:overworld").unwrap();
+            assert_eq!(
+                level.block(host, pos(col)).unwrap().id(host),
+                "minecraft:player_head",
+                "the applicable hook must see the original carrier"
+            );
+            self.0.lock().unwrap().push(("wither", col));
+            if col == GUARD_ACCOUNT_MUTATES {
+                put_action_account(host, col, 12, 7);
+            } else if col == GUARD_BODY_MUTATES {
+                let fresh = refreshed_body_marker();
+                put_action_attachment(
+                    host,
+                    mod_api::Holder::BlockEntity(pos(col)),
+                    &fresh.marker,
+                    fresh.expected,
+                );
+            }
+            None
         }
     }
 
@@ -1403,6 +1670,283 @@ mod tests {
                     assert_eq!(
                         saved.block(BlockPos::new(x, y, z)).unwrap().unwrap().name,
                         expected
+                    );
+                }
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "needs prepared HORIZON_TEST_RESOURCES"]
+    fn guarded_saved_full_pulse_requires_a_running_tick_and_current_authority() {
+        use SavedBlockReplacement::{Applied, Changed, PreEffectOnly, Waiting};
+        use horizon_core::position::BlockPos;
+        use mod_api::prelude::{BlockStatesHost, KeysHost};
+
+        let events = Events::default();
+        let mods = vec![ModEntry::new(
+            "saved_full_action",
+            Box::new(ActionListener(events.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            let root = tempfile::tempdir().unwrap();
+            visibility_unwind_tests::with_save_game(root.path(), |game| {
+                let _phase =
+                    mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+                let _owner = mod_platform::content::crash::enter_native_mod(
+                    mod_api::content::crash::ModCall {
+                        id: "saved_full_action",
+                        hook: "test",
+                        part: None,
+                    },
+                );
+                game.streaming.center = (0, 0);
+                game.streaming.radius = 1;
+                let level = game.level("minecraft:overworld").unwrap();
+                let wither = KeysHost::effect_key(&*game, "minecraft:wither").unwrap();
+                let lava = BlockStatesHost::block_state_id(&*game, "minecraft:lava").unwrap();
+                let marker = owner_marker(11);
+                let mut witnesses = std::collections::BTreeMap::new();
+                for col in [
+                    COLD,
+                    CANCELED,
+                    GUARD_STALE_AT_LOAD,
+                    GUARD_ACCOUNT_MUTATES,
+                    GUARD_BODY_MUTATES,
+                ] {
+                    write_owned_source(game, pos(col), 11);
+                    put_action_account(game, col, 11, 1);
+                    let adjacent = (col[0] - 1, col[1]);
+                    let chunk = Chunk::with_layout(adjacent.0, adjacent.1, game.world.layout());
+                    game.world.chunks.insert(adjacent, Arc::new(chunk));
+                    let [x, y, z] = pos(col).map(f64::from);
+                    let living = [0.0, 2.0].map(|z_offset| {
+                        let id = game
+                            .spawn_mob_raw("minecraft:cow", [x - 4.0, y, z + z_offset], true)
+                            .unwrap();
+                        game.living(game.entity(id).unwrap()).unwrap()
+                    });
+                    witnesses.insert(col, living);
+                    assert!(!level.is_loaded(game, pos(col)));
+                }
+                write_owned_source(game, pos(FROZEN_READ), 11);
+                let request = |game: &mut Game<'_>, col, marker, effect| {
+                    level.replace_owned_saved_full_block_with_effect(
+                        game,
+                        pos(col),
+                        marker,
+                        lava,
+                        effect,
+                    )
+                };
+                let pulse =
+                    |col| SavedBlockReplacementEffect::AmbientLivingEffectThenZeroRadiusExplosion {
+                        server_guard: guard_account(col),
+                        effect: wither,
+                        duration: 60,
+                        amplifier: 1,
+                        half_extent: 5,
+                    };
+                let guarded_zero = |col| SavedBlockReplacementEffect::GuardedZeroRadiusExplosion {
+                    server_guard: guard_account(col),
+                };
+                let freeze_past_receipt_ttl = |game: &mut Game<'_>| {
+                    game.clock.set_frozen(true);
+                    for _ in 0..=RECEIPT_TICKS {
+                        game.ticks += 1;
+                        game.level_pass.running = Some(game.clock.tick_world_runs());
+                        game.run_saved_full_read();
+                    }
+                };
+                let mut foreign = guard_account(CANCELED);
+                foreign.attachment = mod_api::Identifier::parse("foreign:reactor").unwrap();
+                assert_eq!(
+                    request(
+                        game,
+                        CANCELED,
+                        &marker,
+                        SavedBlockReplacementEffect::GuardedZeroRadiusExplosion {
+                            server_guard: foreign,
+                        }
+                    ),
+                    Err(SavedBlockReadError::ForeignAttachment),
+                );
+                assert_eq!(
+                    request(game, CANCELED, &marker, pulse(CANCELED)),
+                    Ok(Waiting)
+                );
+                assert_eq!(
+                    level.cancel_owned_saved_full_block(game, pos(CANCELED)),
+                    Ok(true)
+                );
+
+                assert_eq!(request(game, COLD, &marker, pulse(COLD)), Ok(Waiting));
+                put_action_account(game, COLD, 11, 6); // Non-identity data may change.
+                assert_eq!(game.level_pass.running, None);
+                game.run_saved_full_read();
+                assert!(events.lock().unwrap().is_empty());
+                game.clock.set_frozen(true);
+                game.level_pass.running = Some(game.clock.tick_world_runs());
+                assert_eq!(game.level_pass.running, Some(false));
+                assert_eq!(
+                    level.materialize_saved_full_block(game, pos(FROZEN_READ)),
+                    Ok(ExistingFullBlock::Waiting)
+                );
+                game.run_saved_full_read();
+                assert_eq!(
+                    level.materialize_saved_full_block(game, pos(FROZEN_READ)),
+                    Ok(ExistingFullBlock::Present("minecraft:player_head".into()))
+                );
+                assert_eq!(request(game, COLD, &marker, pulse(COLD)), Ok(Waiting));
+                assert_eq!(
+                    &*events.lock().unwrap(),
+                    &[("load", FROZEN_READ), ("unload", FROZEN_READ)]
+                );
+                events.lock().unwrap().clear();
+                freeze_past_receipt_ttl(game);
+                assert!(events.lock().unwrap().is_empty());
+                assert!(
+                    game.saved_full_reads
+                        .reads
+                        .iter()
+                        .all(|read| read.pos != pos(FROZEN_READ)),
+                    "the ordinary material receipt may expire during freeze"
+                );
+
+                game.clock.set_frozen_ticks_to_run(1);
+                game.level_pass.running = Some(game.clock.tick_world_runs());
+                assert!(game.clock.frozen());
+                assert_eq!(game.level_pass.running, Some(true));
+                game.run_saved_full_read();
+                assert_eq!(request(game, COLD, &marker, pulse(COLD)), Ok(Applied));
+                for living in witnesses[&COLD] {
+                    assert_eq!(
+                        game.living_effect(living, wither),
+                        Some(ActiveEffect::new(wither, 60, 1, true, true, true))
+                    );
+                }
+                assert_eq!(
+                    &*events.lock().unwrap(),
+                    &[
+                        ("load", COLD),
+                        ("wither", COLD),
+                        ("wither", COLD),
+                        ("start", COLD),
+                        ("explode", COLD),
+                        ("unload", COLD),
+                    ]
+                );
+                events.lock().unwrap().clear();
+                game.clock.set_frozen(false);
+                game.level_pass.running = Some(game.clock.tick_world_runs());
+
+                for (col, outcome) in [
+                    (GUARD_STALE_AT_LOAD, Changed),
+                    (GUARD_ACCOUNT_MUTATES, PreEffectOnly),
+                    (GUARD_BODY_MUTATES, PreEffectOnly),
+                ] {
+                    assert_eq!(request(game, col, &marker, pulse(col)), Ok(Waiting));
+                    game.run_saved_full_read();
+                    if col == GUARD_BODY_MUTATES {
+                        // A step may finish a partial pulse just before the
+                        // server stops again. Keep its unobserved receipt.
+                        freeze_past_receipt_ttl(game);
+                        game.clock.set_frozen(false);
+                        game.level_pass.running = Some(game.clock.tick_world_runs());
+                    }
+                    assert_eq!(request(game, col, &marker, pulse(col)), Ok(outcome));
+                    assert_eq!(request(game, col, &marker, pulse(col)), Ok(outcome));
+                    for living in witnesses[&col] {
+                        assert_eq!(game.living_effect(living, wither), None);
+                    }
+                    assert!(!level.is_loaded(game, pos(col)));
+                }
+                for living in witnesses[&CANCELED] {
+                    assert_eq!(game.living_effect(living, wither), None);
+                }
+                assert_eq!(
+                    &*events.lock().unwrap(),
+                    &[
+                        ("load", GUARD_STALE_AT_LOAD),
+                        ("unload", GUARD_STALE_AT_LOAD),
+                        ("load", GUARD_ACCOUNT_MUTATES),
+                        ("wither", GUARD_ACCOUNT_MUTATES),
+                        ("unload", GUARD_ACCOUNT_MUTATES),
+                        ("load", GUARD_BODY_MUTATES),
+                        ("wither", GUARD_BODY_MUTATES),
+                        ("unload", GUARD_BODY_MUTATES),
+                    ]
+                );
+                events.lock().unwrap().clear();
+                game.ticks += 1;
+
+                let fresh = refreshed_body_marker();
+                assert_eq!(
+                    request(
+                        game,
+                        GUARD_ACCOUNT_MUTATES,
+                        &marker,
+                        guarded_zero(GUARD_ACCOUNT_MUTATES)
+                    ),
+                    Ok(Waiting)
+                );
+                game.run_saved_full_read();
+                assert_eq!(
+                    request(
+                        game,
+                        GUARD_ACCOUNT_MUTATES,
+                        &marker,
+                        guarded_zero(GUARD_ACCOUNT_MUTATES)
+                    ),
+                    Ok(Changed)
+                );
+                assert!(events.lock().unwrap().is_empty());
+                assert_eq!(
+                    request(
+                        game,
+                        GUARD_BODY_MUTATES,
+                        &fresh,
+                        guarded_zero(GUARD_BODY_MUTATES)
+                    ),
+                    Ok(Waiting)
+                );
+                game.run_saved_full_read();
+                assert_eq!(
+                    request(
+                        game,
+                        GUARD_BODY_MUTATES,
+                        &fresh,
+                        guarded_zero(GUARD_BODY_MUTATES)
+                    ),
+                    Ok(Applied)
+                );
+                assert_eq!(
+                    &*events.lock().unwrap(),
+                    &[
+                        ("load", GUARD_BODY_MUTATES),
+                        ("start", GUARD_BODY_MUTATES),
+                        ("explode", GUARD_BODY_MUTATES),
+                        ("unload", GUARD_BODY_MUTATES),
+                    ]
+                );
+                game.save.flush().unwrap();
+                for (col, expected) in [
+                    (COLD, "minecraft:lava"),
+                    (CANCELED, "minecraft:player_head"),
+                    (GUARD_STALE_AT_LOAD, "minecraft:player_head"),
+                    (GUARD_ACCOUNT_MUTATES, "minecraft:player_head"),
+                    (GUARD_BODY_MUTATES, "minecraft:lava"),
+                ] {
+                    let [x, y, z] = pos(col);
+                    let saved = game
+                        .save
+                        .read_saved_block_column(ChunkPos::new(col[0], col[1]))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        saved.block(BlockPos::new(x, y, z)).unwrap().unwrap().name,
+                        expected,
                     );
                 }
             });

@@ -96,6 +96,17 @@ impl Game<'_> {
     /// stand, the dragon, a stale handle or a client, or when the active
     /// instance did not change, as in vanilla's `addEffect`.
     pub(super) fn living_add_effect(&mut self, living: LivingRef, effect: &ActiveEffect) -> bool {
+        self.living_add_effect_if(living, effect, |_| true)
+    }
+
+    /// For a compound native action, recheck its authority after the mutable
+    /// applicability hooks and before the normal effect state is written.
+    pub(super) fn living_add_effect_if(
+        &mut self,
+        living: LivingRef,
+        effect: &ActiveEffect,
+        still_current: impl FnOnce(&Self) -> bool,
+    ) -> bool {
         let Some(def) = mod_api::__private::effect_index(effect.id)
             .and_then(horizon_client_core::potions::effect_by_index)
         else {
@@ -111,7 +122,7 @@ impl Game<'_> {
         instance.show_icon = effect.show_icon;
         match self.native_living_target(living) {
             Some(t @ (Target::Player | Target::Guest(_))) => self
-                .for_player(t, |g| g.add_player_effect(instance))
+                .for_player(t, |g| g.add_player_effect_if(instance, still_current))
                 .unwrap_or(false),
             Some(Target::Mob(id)) => {
                 let Some(m) = self.mobs.iter().find(|m| m.id == id && !m.removed) else {
@@ -127,7 +138,9 @@ impl Game<'_> {
                     .any(|e| e.registry_index == Some(def.index));
                 // `LivingEntity.addEffect` refuses what the mob cannot be
                 // affected by, the `mob_effect_applicable` hook asked first.
-                if !self.can_be_affected_resolved(Some(id as i32), &kind, name, Some(effect.id)) {
+                if !self.can_be_affected_resolved(Some(id as i32), &kind, name, Some(effect.id))
+                    || !still_current(self)
+                {
                     return false;
                 }
                 let Some(m) = self.mobs.iter_mut().find(|m| m.id == id && !m.removed) else {

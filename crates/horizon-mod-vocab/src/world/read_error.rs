@@ -73,15 +73,49 @@ pub enum SavedBlockReplacement {
     Changed,
     /// The requested write could not be made under ordinary level rules.
     Refused,
+    /// The pre-replacement pulse was attempted, but the block was not replaced.
+    /// Use a fresh marker and the guarded explosion-only request to retry the write.
+    PreEffectOnly,
 }
 
-/// An optional native effect of an applied saved Full replacement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+/// A caller-owned server attachment that must still describe the installation.
+#[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+pub struct SavedServerAttachmentGuard {
+    /// The server attachment's caller-owned resource id.
+    pub attachment: crate::Identifier,
+    /// The top-level fields that must match their canonical persisted values exactly.
+    pub expected_fields: crate::Compound,
+    /// The top-level fields that must be absent.
+    pub absent_fields: Vec<String>,
+}
+
+/// The native effects of a verified saved Full replacement.
+#[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
 #[non_exhaustive]
 pub enum SavedBlockReplacementEffect {
     /// A source-less block explosion at the replaced position with radius zero
     /// and no fire. The normal explosion policy may cancel it.
     ZeroRadiusExplosion,
+    /// The same explosion after a write on a running level tick whose server
+    /// attachment and physical marker both still match.
+    GuardedZeroRadiusExplosion {
+        /// The caller-owned identity required alongside the physical marker.
+        server_guard: SavedServerAttachmentGuard,
+    },
+    /// On a running level tick, attempt one ambient effect pulse with particles
+    /// and an icon, then perform the guarded block write and explosion.
+    AmbientLivingEffectThenZeroRadiusExplosion {
+        /// The caller-owned identity required before the pulse and write.
+        server_guard: SavedServerAttachmentGuard,
+        /// The effect's resolved registry key.
+        effect: crate::EffectKey,
+        /// The effect duration in ticks, greater than zero.
+        duration: u16,
+        /// The amplifier, from zero.
+        amplifier: u8,
+        /// The half extent of the same-level entity box, from one to eight blocks.
+        half_extent: u8,
+    },
 }
 
 /// The physical holder of a mod-owned inventory marker.

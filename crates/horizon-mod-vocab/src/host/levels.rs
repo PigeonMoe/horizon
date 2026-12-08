@@ -864,10 +864,12 @@ pub trait LevelsBackendMut {
         marker: &SavedBlockEntityMarker,
         replacement: BlockState,
     ) -> Result<SavedBlockReplacement, SavedBlockReadError>;
-    /// Side: server. Apply a verified saved Full replacement with one native effect while
-    /// the changed column is still resident. The effect runs only after a successful write.
-    /// Poll with the same marker, state, and effect. Polling a receipt never repeats the effect
-    /// and an explosion veto leaves the completed block write in place.
+    /// Side: server. Apply a verified saved Full replacement with native effects while
+    /// the column is resident. An explosion follows a successful write. A guarded request runs on a running level tick and checks a caller-owned server
+    /// attachment alongside the physical marker. The guard must name at least one expected
+    /// field, select at most eight fields in total, and fit in 64 KiB.
+    /// Poll with the same marker, state, and effect. Polling a receipt never repeats the effects.
+    /// An explosion veto leaves the completed block write in place.
     #[access(WorldOnly)]
     fn level_replace_owned_saved_full_block_with_effect(
         &mut self,
