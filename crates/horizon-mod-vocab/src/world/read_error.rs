@@ -75,6 +75,15 @@ pub enum SavedBlockReplacement {
     Refused,
 }
 
+/// An optional native effect of an applied saved Full replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum SavedBlockReplacementEffect {
+    /// A source-less block explosion at the replaced position with radius zero
+    /// and no fire. The normal explosion policy may cancel it.
+    ZeroRadiusExplosion,
+}
+
 /// The physical holder of a mod-owned inventory marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
 pub enum InventoryMarkerHolder {

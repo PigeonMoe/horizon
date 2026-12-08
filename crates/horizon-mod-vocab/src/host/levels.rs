@@ -864,6 +864,19 @@ pub trait LevelsBackendMut {
         marker: &SavedBlockEntityMarker,
         replacement: BlockState,
     ) -> Result<SavedBlockReplacement, SavedBlockReadError>;
+    /// Side: server. Apply a verified saved Full replacement with one native effect while
+    /// the changed column is still resident. The effect runs only after a successful write.
+    /// Poll with the same marker, state, and effect. Polling a receipt never repeats the effect
+    /// and an explosion veto leaves the completed block write in place.
+    #[access(WorldOnly)]
+    fn level_replace_owned_saved_full_block_with_effect(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        marker: &SavedBlockEntityMarker,
+        replacement: BlockState,
+        effect: SavedBlockReplacementEffect,
+    ) -> Result<SavedBlockReplacement, SavedBlockReadError>;
     /// Side: server. Cancel the calling mod's queued saved Full replacement at this position.
     /// False if the caller has no pending request there or execution has already begun.
     #[access(WorldOnly)]

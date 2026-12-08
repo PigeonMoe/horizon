@@ -4,8 +4,9 @@ use horizon_client::chunk::Chunk;
 use horizon_client::save::{ExistingFullRefusal, SaveDir};
 use horizon_core::position::ChunkPos;
 use mod_api::{
-    BlockUpdateFlags, ExistingFullBlock, LevelRef, SavedBlockEntityMarker, SavedBlockReadError,
-    SavedBlockReplacement,
+    BlockUpdateFlags, ExistingFullBlock, ExplosionInteraction, ExplosionSettings, LevelRef,
+    SavedBlockEntityMarker, SavedBlockReadError, SavedBlockReplacement,
+    SavedBlockReplacementEffect,
 };
 use std::{
     collections::VecDeque,
@@ -23,6 +24,7 @@ enum Request {
     Replace {
         marker: SavedBlockEntityMarker,
         state: horizon_world::registry::BlockStateId,
+        effect: Option<SavedBlockReplacementEffect>,
     },
 }
 
@@ -130,6 +132,31 @@ impl Game<'_> {
         marker: &SavedBlockEntityMarker,
         state: horizon_world::registry::BlockStateId,
     ) -> Result<SavedBlockReplacement> {
+        self.request_owned_saved_full_replacement(level, pos, marker, state, None)
+    }
+
+    pub(super) fn level_replace_owned_saved_full_block_with_effect(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        marker: &SavedBlockEntityMarker,
+        state: horizon_world::registry::BlockStateId,
+        effect: SavedBlockReplacementEffect,
+    ) -> Result<SavedBlockReplacement> {
+        if effect != SavedBlockReplacementEffect::ZeroRadiusExplosion {
+            return Ok(SavedBlockReplacement::Refused);
+        }
+        self.request_owned_saved_full_replacement(level, pos, marker, state, Some(effect))
+    }
+
+    fn request_owned_saved_full_replacement(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        marker: &SavedBlockEntityMarker,
+        state: horizon_world::registry::BlockStateId,
+        effect: Option<SavedBlockReplacementEffect>,
+    ) -> Result<SavedBlockReplacement> {
         use SavedBlockReadError::{Busy, ForeignAttachment};
         use SavedBlockReplacement::{Refused, Waiting};
 
@@ -162,6 +189,7 @@ impl Game<'_> {
         let request = Request::Replace {
             marker: marker.clone(),
             state,
+            effect,
         };
         match self.enqueue_saved_full(owner, level, pos, request)? {
             Some(Receipt::Replace(replacement)) => Ok(replacement),
@@ -294,7 +322,11 @@ impl Game<'_> {
                     |game| game.saved_full_live_material(*pos).ok_or(Unavailable),
                 )
                 .map(|found| Receipt::Material(found.unwrap_or(ExistingFullBlock::Absent))),
-            Request::Replace { marker, state } => {
+            Request::Replace {
+                marker,
+                state,
+                effect,
+            } => {
                 let carrier = marker.carrier.to_string();
                 self.with_saved_full_column(
                     *level,
@@ -310,7 +342,22 @@ impl Game<'_> {
                         if !mod_api::__private::mod_dispatch_enabled(work.owner) {
                             return Err(Unavailable);
                         }
-                        game.replace_owned_full_block(*level, *pos, &carrier, marker, *state)
+                        let replacement =
+                            game.replace_owned_full_block(*level, *pos, &carrier, marker, *state)?;
+                        if replacement == SavedBlockReplacement::Applied
+                            && *effect == Some(SavedBlockReplacementEffect::ZeroRadiusExplosion)
+                        {
+                            let _ = game.level_explode(
+                                *level,
+                                None,
+                                pos.map(f64::from),
+                                0.0,
+                                false,
+                                ExplosionInteraction::Block,
+                                ExplosionSettings::default(),
+                            );
+                        }
+                        Ok(replacement)
                     },
                 )
                 .map(|found| Receipt::Replace(found.unwrap_or(Changed)))
@@ -583,7 +630,8 @@ mod tests {
     use horizon_client::chunk::Chunk;
     use horizon_core::nbt::Tag;
     use mod_api::{
-        BlockUpdateFlags, ChunkLoadEvent, ChunkUnloadEvent, Hooks, ModEntry, ServerHost,
+        BlockUpdateFlags, ChunkLoadEvent, ChunkUnloadEvent, ExplosionStartEvent, Flow, Hooks,
+        ModEntry, ServerHost, VanillaGameEventEvent,
     };
     use std::sync::Mutex;
 
@@ -852,6 +900,7 @@ mod tests {
     const WRONG_GENERATION: [i32; 2] = [916, -436];
     const DORMANT: [i32; 2] = [919, -439];
     const EDGE: [i32; 2] = [920, -440];
+    const VETO: [i32; 2] = [923, -443];
 
     fn owner_marker(generation: i64) -> SavedBlockEntityMarker {
         SavedBlockEntityMarker {
@@ -894,6 +943,41 @@ mod tests {
 
         fn chunk_unload(&self, _: &mut dyn ServerHost, event: &mut ChunkUnloadEvent<'_>) {
             self.0.lock().unwrap().push(("unload", event.chunk));
+        }
+
+        fn explosion_start(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut ExplosionStartEvent<'_>,
+        ) -> Flow {
+            let blast = event.explosion;
+            let at = blast.center.map(|axis| axis.floor() as i32);
+            let chunk = [at[0] >> 4, at[2] >> 4];
+            assert_eq!(blast.center, pos(chunk).map(f64::from));
+            assert_eq!(blast.radius, 0.0);
+            assert!(!blast.fire);
+            assert_eq!((blast.source, blast.owner), (None, None));
+            let level = host.level(blast.dimension).unwrap();
+            assert_eq!(level.block(host, at).unwrap().id(host), "minecraft:lava");
+            self.0.lock().unwrap().push(("start", chunk));
+            if chunk == VETO {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            }
+        }
+
+        fn vanilla_game_event(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut VanillaGameEventEvent<'_>,
+        ) -> Flow {
+            if event.event == "minecraft:explode" {
+                let [x, _, z] = event.pos.map(|axis| axis.floor() as i32);
+                assert_eq!(event.cause, None);
+                self.0.lock().unwrap().push(("explode", [x >> 4, z >> 4]));
+            }
+            Flow::Continue
         }
     }
 
@@ -1204,6 +1288,123 @@ mod tests {
                 assert!(game.world.loaded_entities.is_empty());
                 game.run_saved_full_read();
                 assert_eq!(request(game, DORMANT), Ok(Applied));
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "needs prepared HORIZON_TEST_RESOURCES"]
+    fn saved_full_replacement_explodes_once_after_the_write_and_before_unload() {
+        use SavedBlockReplacement::{Applied, Changed, Waiting};
+        use horizon_core::position::BlockPos;
+
+        let events = Events::default();
+        let mods = vec![ModEntry::new(
+            "saved_full_action",
+            Box::new(ActionListener(events.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            let root = tempfile::tempdir().unwrap();
+            visibility_unwind_tests::with_save_game(root.path(), |game| {
+                let _phase =
+                    mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+                game.streaming.center = (0, 0);
+                game.streaming.radius = 1;
+                let level = game.level("minecraft:overworld").unwrap();
+                let marker = owner_marker(11);
+                for (col, generation) in [
+                    (COLD, 11),
+                    (VETO, 11),
+                    (CHANGED, 11),
+                    (CANCELED, 11),
+                    (WRONG_GENERATION, 99),
+                ] {
+                    write_owned_source(game, pos(col), generation);
+                }
+                let lava =
+                    mod_api::prelude::BlockStatesHost::block_state_id(&*game, "minecraft:lava")
+                        .unwrap();
+                let request = |game: &mut Game<'_>, col| {
+                    level.replace_owned_saved_full_block_with_effect(
+                        game,
+                        pos(col),
+                        &marker,
+                        lava,
+                        SavedBlockReplacementEffect::ZeroRadiusExplosion,
+                    )
+                };
+                let _owner = mod_platform::content::crash::enter_native_mod(
+                    mod_api::content::crash::ModCall {
+                        id: "saved_full_action",
+                        hook: "test",
+                        part: None,
+                    },
+                );
+
+                assert_eq!(request(game, CANCELED), Ok(Waiting));
+                assert_eq!(
+                    level.cancel_owned_saved_full_block(game, pos(CANCELED)),
+                    Ok(true)
+                );
+                assert_eq!(request(game, WRONG_GENERATION), Ok(Waiting));
+                game.run_saved_full_read();
+                assert_eq!(request(game, WRONG_GENERATION), Ok(Changed));
+                assert!(events.lock().unwrap().is_empty());
+
+                for (col, expected) in [(CHANGED, Changed), (COLD, Applied), (VETO, Applied)] {
+                    assert!(!level.is_loaded(game, pos(col)));
+                    assert_eq!(request(game, col), Ok(Waiting));
+                    assert_eq!(
+                        level.replace_owned_saved_full_block(game, pos(col), &marker, lava),
+                        Err(SavedBlockReadError::Busy),
+                        "a request without the effect cannot share the receipt"
+                    );
+                    game.run_saved_full_read();
+                    assert_eq!(request(game, col), Ok(expected));
+                    assert_eq!(request(game, col), Ok(expected));
+                    assert!(!level.is_loaded(game, pos(col)));
+                }
+
+                // Even after the receipt is retired, the old installation no longer matches.
+                game.ticks += 1;
+                assert_eq!(request(game, COLD), Ok(Waiting));
+                game.run_saved_full_read();
+                assert_eq!(request(game, COLD), Ok(Changed));
+                assert_eq!(
+                    &*events.lock().unwrap(),
+                    &[
+                        ("load", CHANGED),
+                        ("unload", CHANGED),
+                        ("load", COLD),
+                        ("start", COLD),
+                        ("explode", COLD),
+                        ("unload", COLD),
+                        ("load", VETO),
+                        ("start", VETO),
+                        ("unload", VETO),
+                    ]
+                );
+
+                game.save.flush().unwrap();
+                for (col, expected) in [
+                    (COLD, "minecraft:lava"),
+                    (VETO, "minecraft:lava"),
+                    (CANCELED, "minecraft:player_head"),
+                    (CHANGED, "minecraft:player_head"),
+                    (WRONG_GENERATION, "minecraft:player_head"),
+                ] {
+                    let [x, y, z] = pos(col);
+                    let saved = game
+                        .save
+                        .read_saved_block_column(ChunkPos::new(col[0], col[1]))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        saved.block(BlockPos::new(x, y, z)).unwrap().unwrap().name,
+                        expected
+                    );
+                }
             });
         });
     }
