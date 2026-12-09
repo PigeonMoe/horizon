@@ -1203,20 +1203,19 @@ impl Game<'_> {
                     && entity_sourced
                     && mod_api::__private::listened(mod_api::HookId::EntityDamageTargetPre)
                 {
-                    let target: Option<(std::borrow::Cow<'_, str>, bool)> = match handle {
-                        EntityHandle::Mob(i) => Some((self.mobs[i].kind.id.clone().into(), true)),
-                        EntityHandle::Item(_) => Some(("minecraft:item".into(), false)),
-                        EntityHandle::Orb(_) => Some(("minecraft:experience_orb".into(), false)),
-                        EntityHandle::Cart(i) => Some((self.carts[i].kind.id().into(), false)),
-                        EntityHandle::Boat(i) => Some((self.boats[i].entity_type().into(), false)),
+                    let kind: Option<std::borrow::Cow<'_, str>> = match handle {
+                        EntityHandle::Item(_) => Some("minecraft:item".into()),
+                        EntityHandle::Orb(_) => Some("minecraft:experience_orb".into()),
+                        EntityHandle::Cart(i) => Some(self.carts[i].kind.id().into()),
+                        EntityHandle::Boat(i) => Some(self.boats[i].entity_type().into()),
                         _ => None,
                     };
-                    if let Some((kind, living)) = target {
+                    if let Some(kind) = kind {
                         let p = with_entity!(self, handle, e => e.position());
                         if !self.entity_target_damage_allowed(
                             &kind,
                             [p.x, p.y, p.z],
-                            living,
+                            false,
                             context.responsible.as_ref(),
                         ) {
                             continue;
@@ -1276,15 +1275,19 @@ impl Game<'_> {
                         // its base is 0 for every mob type, so iron golems and
                         // ravagers are pushed.
                         let victim = m.id;
-                        let hurt = hurt_mob(
-                            &mut crate::game::entity::damage_level_of!(self, scoped)
+                        let canceled = std::cell::Cell::new(false);
+                        let level = crate::game::entity::damage_level_of!(self, scoped);
+                        let mut level = if entity_sourced {
+                            level
                                 .reborrow()
-                                .after_target_admission(),
-                            m,
-                            hurtable,
-                            cause,
-                            (amount, source),
-                        );
+                                .with_explosion_target(context.responsible.as_ref(), &canceled)
+                        } else {
+                            level.reborrow().after_target_admission()
+                        };
+                        let hurt = hurt_mob(&mut level, m, hurtable, cause, (amount, source));
+                        if canceled.get() {
+                            continue;
+                        }
                         if hurt {
                             if source.attacker == Some(Who::Player) {
                                 let guest = self.combat.blast_guest;

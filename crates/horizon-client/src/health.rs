@@ -22,7 +22,7 @@ use horizon_world::{
     synced_floats::{FloatValue, Observer, SyncedFloats},
 };
 pub use mod_api::entity::health::{HurtSource, ShieldBlock, Victim};
-use std::{fs, io, path::Path};
+use std::{cell::Cell, fs, io, path::Path};
 pub(crate) type Attributes = LiveAttributes<Box<dyn horizon_world::attributes::live::Identities>>;
 pub(crate) type State = HurtState<DamageTypeId>;
 
@@ -127,12 +127,19 @@ pub struct DamageLevel<'a> {
     hooks: &'a DamageHooks,
     /// Who attacks in this hit and what they hold: the facts of the site that built the level.
     attack: &'a Attack,
+    explosion_target: Option<ExplosionTarget<'a>>,
     /// Whether this is a client's level, for a hook asked on both sides ([`Self::on_client`]).
     client_side: bool,
     /// Which entry of `LivingEntity.knockback` a push in progress came through, for
     /// `living_knockback` ([`Self::through_short_knockback`]).
     knock_entry: mod_api::KnockbackEntry,
     landing_impact: Option<LandingImpact<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct ExplosionTarget<'a> {
+    responsible: Option<&'a mod_api::DamagePlayer>,
+    canceled: &'a Cell<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -174,6 +181,7 @@ impl<'a> DamageLevel<'a> {
             attachment_syncs,
             hooks,
             attack: &NO_ATTACK,
+            explosion_target: None,
             client_side: false,
             knock_entry: mod_api::KnockbackEntry::Full,
             landing_impact: None,
@@ -201,6 +209,7 @@ impl<'a> DamageLevel<'a> {
             attachment_syncs: &mut lent.attachment_syncs,
             hooks,
             attack: &NO_ATTACK,
+            explosion_target: None,
             client_side: false,
             knock_entry: mod_api::KnockbackEntry::Full,
             landing_impact: None,
@@ -221,6 +230,7 @@ impl<'a> DamageLevel<'a> {
             attachment_syncs: self.attachment_syncs,
             hooks: self.hooks,
             attack: self.attack,
+            explosion_target: self.explosion_target,
             client_side: self.client_side,
             knock_entry: self.knock_entry,
             landing_impact: self.landing_impact,
@@ -244,6 +254,7 @@ impl<'a> DamageLevel<'a> {
             attachment_syncs: self.attachment_syncs,
             hooks: self.hooks,
             attack: self.attack,
+            explosion_target: self.explosion_target,
             client_side: self.client_side,
             knock_entry: self.knock_entry,
             landing_impact: self.landing_impact,
@@ -356,6 +367,26 @@ impl<'a> DamageLevel<'a> {
         }
     }
 
+    /// For an entity-sourced blast, use its responsible player only for target
+    /// protection. Tell the caller if that hook vetoes the admitted hit so it
+    /// can suppress blast knockback without treating a cooldown miss as a veto.
+    pub fn with_explosion_target(
+        mut self,
+        responsible: Option<&'a mod_api::DamagePlayer>,
+        canceled: &'a Cell<bool>,
+    ) -> Self {
+        self.explosion_target = Some(ExplosionTarget {
+            responsible,
+            canceled,
+        });
+        self
+    }
+
+    /// `Some(None)` is an entity-sourced blast without a responsible player.
+    pub fn explosion_target_player(&self) -> Option<Option<&'a mod_api::DamagePlayer>> {
+        self.explosion_target.map(|target| target.responsible)
+    }
+
     /// The same level, on a client when `client_side`: a hook asked on both sides tells its
     /// listener so.
     pub fn on_client(self, client_side: bool) -> Self {
@@ -445,9 +476,14 @@ impl<'a> DamageLevel<'a> {
     }
     /// Whether a protection listener canceled the admitted hit on this target.
     pub fn target_damage_canceled(&mut self, hurting: Hurting<'_>, position: [f64; 3]) -> bool {
-        self.hooks
+        let canceled = self
+            .hooks
             .target_pre
-            .is_some_and(|hook| hook(self.reborrow(), hurting, position))
+            .is_some_and(|hook| hook(self.reborrow(), hurting, position));
+        if canceled && let Some(target) = self.explosion_target {
+            target.canceled.set(true);
+        }
+        canceled
     }
     /// `LivingDamageEvent.Post` of the hit on `hurting` ([`DamageHooks::post`]; nothing without it).
     pub fn damage_post(&mut self, hurting: Hurting<'_>, container: &DamageContainer) {

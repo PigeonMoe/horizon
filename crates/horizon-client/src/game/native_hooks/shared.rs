@@ -1336,13 +1336,17 @@ fn target_damage_canceled(
     };
     let attack = level.attack();
     let (_, kind, source) = hurt_server_args(hurting, attack);
-    if source.direct == 0 && source.causing == 0 {
-        return false;
-    }
-    let responsible = (attack.attacker != 0
-        && (source.causing == attack.attacker || source.direct == attack.attacker))
-        .then_some(attack.policy_player.as_ref())
-        .flatten();
+    let responsible = if let Some(responsible) = level.explosion_target_player() {
+        responsible
+    } else {
+        if source.direct == 0 && source.causing == 0 {
+            return false;
+        }
+        (attack.attacker != 0
+            && (source.causing == attack.attacker || source.direct == attack.attacker))
+            .then_some(attack.policy_player.as_ref())
+            .flatten()
+    };
     let mut veto = false;
     HitLevel(level.reborrow()).native_entity_damage_target_pre(
         dimension,
