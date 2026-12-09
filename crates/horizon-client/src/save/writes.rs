@@ -90,6 +90,28 @@ impl SaveDir {
         }
         Ok(())
     }
+
+    /// Publish the retiring row only once the writer accepted it. Holding
+    /// pending and count over the send prevents the worker from resolving
+    /// the row or completing its batch before publication.
+    pub(super) fn queue_retiring_entities(&self, key: (i32, i32), record: Record) -> Result<()> {
+        let mut writer = self.writer.lock().map_err(|_| "writer poisoned")?;
+        let writer = writer.get_or_insert_with(|| self.start_writer());
+        let mut count = self
+            .outstanding
+            .count
+            .lock()
+            .map_err(|_| "writer poisoned")?;
+        let mut pending = self.pending.lock().map_err(|_| "pending writes poisoned")?;
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        writer
+            .send
+            .send((Folder::Entities, vec![(key, record.clone(), sequence)]))
+            .map_err(|_| "the region writer stopped")?;
+        *count += 1;
+        pending.insert((Folder::Entities, key.0, key.1), (sequence, record));
+        Ok(())
+    }
     fn start_writer(&self) -> Writer {
         let (send, receive) = mpsc::channel::<WriteBatch>();
         let root = self.root.clone();
@@ -223,5 +245,47 @@ impl Drop for SaveDir {
             drop(writer.send);
             let _ = writer.thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retiring_entities_failed_enqueue_preserves_authoritative_row() {
+        let root = tempfile::tempdir().unwrap();
+        let save = SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+        let key = (13, -7);
+        let original = Tag::compound([("id", string("minecraft:pig"))]);
+        let replacement = Tag::compound([("id", string("minecraft:cow"))]);
+        save.save_entities(vec![(key, vec![original.clone()])])
+            .unwrap();
+        let writer = save.writer.lock().unwrap().take().unwrap();
+        drop(writer.send);
+        writer.thread.join().unwrap();
+        let (send, receive) = mpsc::channel();
+        drop(receive);
+        *save.writer.lock().unwrap() = Some(Writer {
+            send,
+            thread: std::thread::spawn(|| ()),
+        });
+
+        assert!(save.save_retiring_entities(key, vec![replacement]).is_err());
+        assert!(
+            !save
+                .pending
+                .lock()
+                .unwrap()
+                .contains_key(&(Folder::Entities, key.0, key.1))
+        );
+        let observed = save
+            .try_read_record("entities", key.0, key.1, RecordRead::SavedBlock)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            observed.tag.get("Entities"),
+            Some(&Tag::List(vec![original]))
+        );
     }
 }

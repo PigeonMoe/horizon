@@ -3247,22 +3247,30 @@ impl SaveDir {
     pub fn save_entities_later(&self, chunks: Vec<((i32, i32), Vec<Tag>)>) -> Result<()> {
         self.write_entities(chunks, false)
     }
+    /// Queue a nonempty acquired entity row before its live owner leaves.
+    /// On enqueue failure the previous row remains authoritative.
+    pub fn save_retiring_entities(&self, key: (i32, i32), entities: Vec<Tag>) -> Result<()> {
+        let tag = Self::entity_record(key, entities).ok_or("empty scoped entity retirement")?;
+        self.queue_retiring_entities(key, Record::Tag(Arc::new(tag)))
+    }
+
     fn write_entities(&self, chunks: Vec<((i32, i32), Vec<Tag>)>, wait: bool) -> Result<()> {
         let records = chunks
             .into_iter()
-            .map(|((x, z), entities)| {
-                let tag = (!entities.is_empty()).then(|| NamedTag {
-                    name: "".into(),
-                    tag: Tag::compound([
-                        ("DataVersion", Tag::Int(DATA_VERSION)),
-                        ("Position", Tag::IntArray(vec![x, z])),
-                        ("Entities", Tag::List(entities)),
-                    ]),
-                });
-                ((x, z), tag)
-            })
+            .map(|(key, entities)| (key, Self::entity_record(key, entities)))
             .collect();
         self.write_records("entities", records, wait)
+    }
+
+    fn entity_record((x, z): (i32, i32), entities: Vec<Tag>) -> Option<NamedTag> {
+        (!entities.is_empty()).then(|| NamedTag {
+            name: "".into(),
+            tag: Tag::compound([
+                ("DataVersion", Tag::Int(DATA_VERSION)),
+                ("Position", Tag::IntArray(vec![x, z])),
+                ("Entities", Tag::List(entities)),
+            ]),
+        })
     }
 }
 

@@ -1524,7 +1524,7 @@ impl Game<'_> {
     }
     /// A vehicle already in the world that was restored from the player's file
     /// during this load (not any entity whose UUID is remembered).
-    fn restored_vehicle(&self, uuid: [i32; 4]) -> Option<u32> {
+    pub(super) fn restored_vehicle(&self, uuid: [i32; 4]) -> Option<u32> {
         if !self.persist.restored.contains(&uuid) {
             return None;
         }
@@ -1961,19 +1961,34 @@ impl Game<'_> {
             }
         }
         if remove {
-            // The trees of the vehicles leaving, found before any of them is removed.
-            let tree_ids: Vec<u32> = out
-                .values()
-                .flatten()
-                .filter_map(entity_nbt::uuid)
-                .filter_map(|u| self.vehicle_by_uuid(u))
-                .filter(|id| Some(*id) != self.riding)
-                .flat_map(|id| self.passenger_tree(id))
-                .collect();
-            self.unload_removed_entities(keys);
-            self.discard_passenger_entities(&tree_ids);
+            let tree_ids = self.retiring_passengers(out.values().flatten());
+            self.remove_retiring_entity_chunks(keys, &tree_ids);
         }
         out.into_iter().collect()
+    }
+
+    /// The vehicle trees referenced by the snapshot, before any root leaves.
+    pub(super) fn retiring_passengers<'a>(
+        &self,
+        tags: impl IntoIterator<Item = &'a Tag>,
+    ) -> Vec<u32> {
+        tags.into_iter()
+            .filter_map(entity_nbt::uuid)
+            .filter_map(|uuid| self.vehicle_by_uuid(uuid))
+            .filter(|id| Some(*id) != self.riding)
+            .flat_map(|id| self.passenger_tree(id))
+            .collect()
+    }
+
+    fn remove_retiring_entity_chunks(&mut self, keys: &HashSet<ChunkKey>, passengers: &[u32]) {
+        self.unload_removed_entities(keys);
+        self.discard_passenger_entities(passengers);
+    }
+
+    /// Finish one scoped retirement after its entity snapshot was accepted.
+    pub(super) fn remove_saved_full_source_entities(&mut self, key: ChunkKey, passengers: &[u32]) {
+        self.persist.unknown.remove(&key);
+        self.remove_retiring_entity_chunks(&HashSet::from([key]), passengers);
     }
     /// Write the entities of every resident chunk (an autosave or quit).
     /// Without `wait` (the autosave) they are written on the region writer

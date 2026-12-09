@@ -1,6 +1,7 @@
 //! One-shot saved Full access at the current server level's update barrier.
 use super::*;
 use horizon_client::chunk::Chunk;
+use horizon_client::entity_nbt;
 use horizon_client::save::{ExistingFullRefusal, SaveDir};
 use horizon_core::nbt::{JavaString, Tag};
 use horizon_core::position::ChunkPos;
@@ -27,12 +28,55 @@ enum Residency {
     MaterialRead,
     Replacement,
     GuardedReplacement,
+    GuardedSourceReplacement,
+}
+
+impl Residency {
+    fn guarded(self) -> bool {
+        matches!(
+            self,
+            Self::GuardedReplacement | Self::GuardedSourceReplacement
+        )
+    }
+}
+
+struct PreparedColumns {
+    save: Arc<SaveDir>,
+    revision: u64,
+    chunks: Vec<Chunk>,
 }
 
 struct InstalledColumn {
     key: (i32, i32),
     entities: Vec<Tag>,
     initial_ticks: Option<(Vec<SavedTick>, Vec<SavedTick>)>,
+    admitted: Option<AdmittedSource>,
+}
+
+struct AdmittedSource {
+    roots: Option<Vec<([i32; 4], mod_api::EntityRef)>>,
+    count: usize,
+}
+
+struct SavedSourceRetirement {
+    key: (i32, i32),
+    entities: Vec<Tag>,
+    passengers: Vec<u32>,
+}
+
+enum PreparedPulse {
+    Absent,
+    Ready {
+        entities: Vec<mod_api::EntityRef>,
+        effect: ActiveEffect,
+    },
+    Spent,
+}
+
+enum Pulse {
+    Skipped,
+    Completed,
+    Interrupted,
 }
 
 #[derive(PartialEq)]
@@ -403,27 +447,40 @@ impl Game<'_> {
                 if !self.matches_server_attachment(server_guard)? {
                     return Ok(Receipt::Replace(Changed));
                 }
-                let residency = if server_guard.is_some() {
+                if let Some(server_guard) = server_guard {
                     if self.world.is_loaded_at(pos[0], pos[1], pos[2])
                         && !self.matches_live_full_replacement(
                             work,
                             &carrier,
                             marker,
-                            server_guard,
+                            Some(server_guard),
                         )?
                     {
                         return Ok(Receipt::Replace(Changed));
                     }
-                    Residency::GuardedReplacement
-                } else {
-                    Residency::Replacement
-                };
+                    return self
+                        .replace_guarded_saved_full_block(
+                            work,
+                            &carrier,
+                            marker,
+                            *state,
+                            effect.as_ref(),
+                            server_guard,
+                        )
+                        .map(Receipt::Replace);
+                }
                 self.with_saved_full_columns(
                     *level,
                     *pos,
-                    residency,
+                    Residency::Replacement,
                     |game, chunk| {
-                        game.matches_saved_full_marker(chunk, *pos, &carrier, marker, residency)
+                        game.matches_saved_full_marker(
+                            chunk,
+                            *pos,
+                            &carrier,
+                            marker,
+                            Residency::Replacement,
+                        )
                     },
                     |game| {
                         game.replace_owned_full_block(
@@ -432,12 +489,119 @@ impl Game<'_> {
                             marker,
                             *state,
                             effect.as_ref(),
+                            PreparedPulse::Absent,
                         )
                     },
                 )
                 .map(|found| Receipt::Replace(found.unwrap_or(Changed)))
             }
         }
+    }
+
+    fn replace_guarded_saved_full_block(
+        &mut self,
+        work: &Access,
+        carrier: &str,
+        marker: &SavedBlockEntityMarker,
+        state: horizon_world::registry::BlockStateId,
+        effect: Option<&SavedBlockReplacementEffect>,
+        server_guard: &SavedServerAttachmentGuard,
+    ) -> Result<SavedBlockReplacement> {
+        use SavedBlockReplacement::{Applied, Changed, PreEffectOnly};
+        let residency = Residency::GuardedSourceReplacement;
+        let Some(prepared) =
+            self.prepare_saved_full_columns(work.pos, residency, |game, chunk| {
+                game.matches_saved_full_marker(chunk, work.pos, carrier, marker, residency)
+            })?
+        else {
+            return Ok(Changed);
+        };
+        let target = (work.pos[0] >> 4, work.pos[2] >> 4);
+        let dormant = prepared
+            .chunks
+            .iter()
+            .find(|chunk| (chunk.x, chunk.z) == target && !chunk.entities.is_empty());
+        let admit_source = dormant.is_some().then_some(target);
+        let pulse = if let Some(chunk) = dormant {
+            let uuids = dormant_source_root_uuids(&chunk.entities)
+                .ok_or(SavedBlockReadError::Unavailable)?;
+            let current = |game: &Self| {
+                game.prepared_source_is_current(work, &prepared, server_guard, &uuids)
+            };
+            if !current(self)? {
+                return Ok(Changed);
+            }
+            let pulse = self.prepare_replacement_pulse(work.level, work.pos, effect)?;
+            let pulse = match self.play_replacement_pulse(work.level, pulse, &current) {
+                Pulse::Skipped => PreparedPulse::Absent,
+                Pulse::Completed => PreparedPulse::Spent,
+                Pulse::Interrupted => return Ok(PreEffectOnly),
+            };
+            self.lan_update_streaming();
+            match current(self) {
+                Ok(true) => {}
+                _ if matches!(pulse, PreparedPulse::Spent) => return Ok(PreEffectOnly),
+                Ok(false) => return Ok(Changed),
+                Err(error) => return Err(error),
+            }
+            pulse
+        } else {
+            // Snapshot the original nearby query before ChunkLoad can add
+            // contenders. The live marker/account still gates dispatch.
+            self.prepare_replacement_pulse(work.level, work.pos, effect)?
+        };
+        let pulsed = matches!(pulse, PreparedPulse::Spent);
+        let result = self.run_prepared_saved_full_columns(
+            work.level,
+            residency,
+            prepared,
+            admit_source,
+            |game| game.replace_owned_full_block(work, carrier, marker, state, effect, pulse),
+        );
+        if pulsed && result != Ok(Applied) {
+            return Ok(PreEffectOnly);
+        }
+        result
+    }
+
+    fn prepared_source_is_current(
+        &self,
+        work: &Access,
+        prepared: &PreparedColumns,
+        server_guard: &SavedServerAttachmentGuard,
+        uuids: &HashSet<[i32; 4]>,
+    ) -> Result<bool> {
+        use SavedBlockReadError::{Busy, Stale, Unavailable};
+        if !Arc::ptr_eq(&prepared.save, &self.save) || !self.level_in_place(work.level) {
+            return Err(Stale);
+        }
+        if !mod_api::__private::mod_dispatch_enabled(work.owner) {
+            return Err(Unavailable);
+        }
+        if !self.transactions.is_empty()
+            || self.world.block_entities.defers_retirement()
+            || prepared.save.saved_block_revision() != prepared.revision
+            || prepared.chunks.iter().any(|chunk| {
+                let key = (chunk.x, chunk.z);
+                self.world.chunks.contains_key(&key) || self.streaming.owns_full_column(key)
+            })
+        {
+            return Err(Busy);
+        }
+        if uuids.iter().any(|uuid| {
+            let value = horizon_client::lan::playerdata::ints_uuid(*uuid);
+            self.entity_by_uuid(mod_api::EntityUuid(value)).is_some()
+                || self.target_with_uuid(*uuid).is_some()
+                || self.restored_vehicle(*uuid).is_some()
+                || self
+                    .player(value)
+                    .is_some_and(|player| self.entity_level(player.entity()) == Some(work.level))
+        }) {
+            return Err(Unavailable);
+        }
+        // The immutable prepared terrain already matched the owned marker.
+        // The revision and residency gates keep that witness authoritative.
+        self.matches_server_attachment(Some(server_guard))
     }
 
     fn matches_saved_full_marker(
@@ -474,7 +638,9 @@ impl Game<'_> {
             && horizontal_neighbours(x, z).into_iter().any(|(nx, nz)| {
                 (nx >> 4, nz >> 4) != (chunk.x, chunk.z) && !self.world.loaded(nx, nz)
             });
-        if !chunk.entities.is_empty() || would_read_unloaded_neighbour {
+        if (residency != Residency::GuardedSourceReplacement && !chunk.entities.is_empty())
+            || would_read_unloaded_neighbour
+        {
             // Dormant entity admission is separate from terrain residency.
             // Unguarded requests retain their single-column behavior.
             return Err(SavedBlockReadError::Unavailable);
@@ -565,9 +731,9 @@ impl Game<'_> {
         marker: &SavedBlockEntityMarker,
         state: horizon_world::registry::BlockStateId,
         effect: Option<&SavedBlockReplacementEffect>,
+        pulse: PreparedPulse,
     ) -> Result<SavedBlockReplacement> {
         use SavedBlockReplacement::{Applied, Changed, PreEffectOnly, Refused};
-        use SavedBlockReplacementEffect::AmbientLivingEffectThenZeroRadiusExplosion;
 
         let level = work.level;
         let pos = work.pos;
@@ -585,46 +751,10 @@ impl Game<'_> {
         if !current(self)? {
             return Ok(Changed);
         }
-        let attempted_pulse = if let Some(AmbientLivingEffectThenZeroRadiusExplosion {
-            effect,
-            duration,
-            amplifier,
-            half_extent,
-            ..
-        }) = effect
-        {
-            let extent = f64::from(*half_extent);
-            let entities = self
-                .level_entities_in(
-                    level,
-                    center.map(|x| x - extent),
-                    center.map(|x| x + extent),
-                )
-                .ok_or(SavedBlockReadError::Unavailable)?;
-            let pulse = ActiveEffect::new(
-                *effect,
-                i32::from(*duration),
-                i32::from(*amplifier),
-                true,
-                true,
-                true,
-            );
-            for entity in entities {
-                if self.entity_level(entity) == Some(level)
-                    && let Some(living) = self.living(entity)
-                {
-                    // The normal applicability listener can change the
-                    // installation before the effect reaches the entity.
-                    self.living_add_effect_if(living, &pulse, |game| current(game) == Ok(true));
-                    if current(self) != Ok(true) {
-                        return Ok(PreEffectOnly);
-                    }
-                }
-            }
-            true
-        } else {
-            false
-        };
+        let pulse = self.play_replacement_pulse(level, pulse, &current);
+        if matches!(pulse, Pulse::Interrupted) {
+            return Ok(PreEffectOnly);
+        }
         // Exact live compare-and-set. This is already outside the caller's
         // transaction and uses the same mutation path as LevelRef::set_block.
         let changed = self.level_set_block(
@@ -634,7 +764,7 @@ impl Game<'_> {
             BlockUpdateFlags::CLIENTS | BlockUpdateFlags::NEIGHBORS,
         );
         if changed != Ok(true) {
-            return Ok(if attempted_pulse {
+            return Ok(if matches!(pulse, Pulse::Completed) {
                 PreEffectOnly
             } else {
                 Refused
@@ -654,6 +784,72 @@ impl Game<'_> {
         Ok(Applied)
     }
 
+    fn prepare_replacement_pulse(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+        action: Option<&SavedBlockReplacementEffect>,
+    ) -> Result<PreparedPulse> {
+        use SavedBlockReplacementEffect::AmbientLivingEffectThenZeroRadiusExplosion;
+
+        let Some(AmbientLivingEffectThenZeroRadiusExplosion {
+            effect,
+            duration,
+            amplifier,
+            half_extent,
+            ..
+        }) = action
+        else {
+            return Ok(PreparedPulse::Absent);
+        };
+        let center = pos.map(f64::from);
+        let extent = f64::from(*half_extent);
+        let entities = self
+            .level_entities_in(
+                level,
+                center.map(|x| x - extent),
+                center.map(|x| x + extent),
+            )
+            .ok_or(SavedBlockReadError::Unavailable)?;
+        Ok(PreparedPulse::Ready {
+            entities,
+            effect: ActiveEffect::new(
+                *effect,
+                i32::from(*duration),
+                i32::from(*amplifier),
+                true,
+                true,
+                true,
+            ),
+        })
+    }
+
+    fn play_replacement_pulse(
+        &mut self,
+        level: LevelRef,
+        pulse: PreparedPulse,
+        current: &impl Fn(&Self) -> Result<bool>,
+    ) -> Pulse {
+        let (entities, effect) = match pulse {
+            PreparedPulse::Absent => return Pulse::Skipped,
+            PreparedPulse::Spent => return Pulse::Completed,
+            PreparedPulse::Ready { entities, effect } => (entities, effect),
+        };
+        for entity in entities {
+            if self.entity_level(entity) == Some(level)
+                && let Some(living) = self.living(entity)
+            {
+                // The normal applicability listener can change the
+                // installation before the effect reaches the entity.
+                self.living_add_effect_if(living, &effect, |game| current(game) == Ok(true));
+                if current(self) != Ok(true) {
+                    return Pulse::Interrupted;
+                }
+            }
+        }
+        Pulse::Completed
+    }
+
     fn with_saved_full_columns<T>(
         &mut self,
         level: LevelRef,
@@ -662,11 +858,24 @@ impl Game<'_> {
         accept_saved: impl Fn(&Self, &Chunk) -> Result<bool>,
         apply: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<Option<T>> {
+        let Some(prepared) = self.prepare_saved_full_columns(pos, residency, accept_saved)? else {
+            return Ok(None);
+        };
+        self.run_prepared_saved_full_columns(level, residency, prepared, None, apply)
+            .map(Some)
+    }
+
+    fn prepare_saved_full_columns(
+        &mut self,
+        pos: [i32; 3],
+        residency: Residency,
+        accept_saved: impl Fn(&Self, &Chunk) -> Result<bool>,
+    ) -> Result<Option<PreparedColumns>> {
         use SavedBlockReadError::{Busy, ReadFailed, Unavailable};
 
         let [x, y, z] = pos;
         let target = (x >> 4, z >> 4);
-        let guarded = residency == Residency::GuardedReplacement;
+        let guarded = residency.guarded();
         let mut cols = Vec::new();
         if !self.world.is_loaded_at(x, y, z) {
             cols.push(target);
@@ -679,14 +888,13 @@ impl Game<'_> {
                 }
             }
         }
-        if cols.is_empty() {
-            return apply(self).map(Some);
-        }
-        self.lan_update_streaming();
-        if self.world.block_entities.defers_retirement()
-            || cols.iter().any(|&key| self.streaming.owns_full_column(key))
-        {
-            return Err(Busy);
+        if !cols.is_empty() {
+            self.lan_update_streaming();
+            if self.world.block_entities.defers_retirement()
+                || cols.iter().any(|&key| self.streaming.owns_full_column(key))
+            {
+                return Err(Busy);
+            }
         }
 
         let save = Arc::clone(&self.save);
@@ -721,7 +929,10 @@ impl Game<'_> {
             if key == target && !accept_saved(self, &chunk)? {
                 return Ok(None);
             }
-            if guarded && !chunk.entities.is_empty() {
+            if guarded
+                && !chunk.entities.is_empty()
+                && !(residency == Residency::GuardedSourceReplacement && key == target)
+            {
                 return Err(Unavailable);
             }
             chunks.push(chunk);
@@ -729,13 +940,29 @@ impl Game<'_> {
         if guarded && save.saved_block_revision() != revision {
             return Err(Busy);
         }
+        Ok(Some(PreparedColumns {
+            save,
+            revision,
+            chunks,
+        }))
+    }
 
-        // As with an ordinary ChunkLoad callback, old saved mobile entities
-        // have not joined yet. Keep their exact entity-region record untouched
-        // unless ownership transfers to ordinary residency.
-        // An explicit save-all from either callback might see this temporary
-        // terrain without its dormant mobile entities. Use the same save refusal
-        // as the game's other incomplete entity visibility passes.
+    fn run_prepared_saved_full_columns<T>(
+        &mut self,
+        level: LevelRef,
+        residency: Residency,
+        prepared: PreparedColumns,
+        admit_source: Option<(i32, i32)>,
+        apply: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let PreparedColumns { save, chunks, .. } = prepared;
+        if chunks.is_empty() {
+            return apply(self);
+        }
+        let guarded = residency.guarded();
+        // Only the guarded source is allowed to admit its saved mobiles here.
+        // Refuse explicit save-all during this temporary residency, as during
+        // the game's other passes with incomplete entity visibility.
         let _save_pass = horizon_client::join_seq::visibility::PassLease::enter();
         let mut installed = Vec::with_capacity(chunks.len());
         for mut chunk in chunks {
@@ -744,6 +971,7 @@ impl Game<'_> {
                 key,
                 entities: std::mem::take(&mut chunk.entities),
                 initial_ticks: None,
+                admitted: None,
             });
             self.streaming
                 .install_saved_full_column(&mut self.world, chunk);
@@ -755,14 +983,42 @@ impl Game<'_> {
                 column.initial_ticks = Some(self.saved_full_column_ticks(column.key));
             }
         }
+        if let Some(column) = installed
+            .iter_mut()
+            .find(|column| Some(column.key) == admit_source)
+        {
+            let tags = std::mem::take(&mut column.entities);
+            let count = tags.len();
+            let mut roots = Vec::with_capacity(count);
+            for tag in tags {
+                let uuid =
+                    entity_nbt::uuid(&tag).expect("source UUIDs verified before acquisition");
+                if let Some(id) = self.admit_saved_full_source_entity(column.key, tag)
+                    && let Some(entity) = self.entity(id)
+                {
+                    roots.push((uuid, entity));
+                }
+            }
+            self.world.entities_pending.remove(&column.key);
+            column.admitted = Some(AdmittedSource {
+                roots: (roots.len() == count).then_some(roots),
+                count,
+            });
+        }
         for column in &installed {
             let (x, z) = column.key;
             if guarded && (!self.level_in_place(level) || !Arc::ptr_eq(&save, &self.save)) {
                 return Err(SavedBlockReadError::Stale);
             }
             self.native_chunk_load(self.dim.id(), [x, z], false);
+            if let Some(admitted) = &column.admitted
+                && self.level_in_place(level)
+                && Arc::ptr_eq(&save, &self.save)
+            {
+                self.native_entities_load(self.dim.id(), [x, z], admitted.count);
+            }
         }
-        let outcome = apply(self).map(Some);
+        let outcome = apply(self);
         if guarded && (!self.level_in_place(level) || !Arc::ptr_eq(&save, &self.save)) {
             return outcome;
         }
@@ -785,6 +1041,7 @@ impl Game<'_> {
         self.lan_update_streaming();
         let mut retiring = Vec::with_capacity(installed.len());
         let mut relight = HashSet::new();
+        let mut source = None;
         for column in installed {
             let key = column.key;
             let guarded = column.initial_ticks.is_some();
@@ -810,10 +1067,20 @@ impl Game<'_> {
                 // ticks even if ordinary residency adopts this column.
                 self.world.modified.insert(key);
             }
-            if self.streaming.owns_full_column(key)
-                || self.world.block_entities.defers_retirement()
-                || self.saved_full_column_has_entities(level, key)
-            {
+            let streaming_owns = self.streaming.owns_full_column(key)
+                || self.world.block_entities.defers_retirement();
+            if streaming_owns {
+                if !column.entities.is_empty() {
+                    self.world.queue_entity_nbt(key, column.entities);
+                }
+            } else if let Some(admitted) = &column.admitted {
+                if let Some(retirement) = self.prepare_saved_source_retirement(key, admitted) {
+                    source = Some(retirement);
+                    retiring.push(column);
+                }
+                // A moved or rejected row belongs to ordinary residency.
+                // Its old entity-region data is not ours to overwrite.
+            } else if self.saved_full_column_has_entities(level, key) {
                 if !column.entities.is_empty() {
                     self.world.queue_entity_nbt(key, column.entities);
                 }
@@ -858,6 +1125,26 @@ impl Game<'_> {
             }
         }
 
+        let mut saved_source = None;
+        if let Some(source) = source {
+            let count = source.entities.len();
+            if let Err(error) = self
+                .save
+                .save_retiring_entities(source.key, source.entities)
+            {
+                // The normal owner can retry with the still-live entities.
+                // Never remove or requeue already-admitted rows on failure.
+                for key in dirty {
+                    self.world.modified.insert(key);
+                }
+                log::warn!(
+                    "Horizon: cannot save acquired source entities {:?}: {error}",
+                    source.key
+                );
+                return Err(ReadFailed);
+            }
+            saved_source = Some((source.key, count, source.passengers));
+        }
         let count = retiring.len();
         let unloaded: Vec<_> = retiring
             .into_iter()
@@ -866,7 +1153,17 @@ impl Game<'_> {
                     .retire_saved_full_column(&mut self.world, column.key)
             })
             .collect();
+        let saved_source = saved_source
+            .filter(|(key, _, _)| unloaded.iter().any(|chunk| (chunk.x, chunk.z) == *key));
+        if let Some((key, _, passengers)) = &saved_source {
+            // State was accepted before retiring. Detach the mobiles before
+            // the unload listeners can move or change the saved rows.
+            self.remove_saved_full_source_entities(*key, passengers);
+        }
         self.native_chunks_unloaded(&unloaded);
+        if let Some(((x, z), count, _)) = saved_source {
+            self.native_entities_unload(self.dim.id(), [x, z], count);
+        }
         for chunk in &unloaded {
             self.world.modified.unloaded(&(chunk.x, chunk.z));
         }
@@ -876,6 +1173,42 @@ impl Game<'_> {
             return Err(Unavailable);
         }
         Ok(())
+    }
+
+    fn prepare_saved_source_retirement(
+        &mut self,
+        key: (i32, i32),
+        admitted: &AdmittedSource,
+    ) -> Option<SavedSourceRetirement> {
+        let roots = admitted.roots.as_ref()?;
+        if self
+            .world
+            .loaded_entities
+            .iter()
+            .any(|(at, rows)| *at == key && !rows.is_empty())
+        {
+            return None;
+        }
+        if roots.iter().any(|(uuid, entity)| {
+            let id = mod_api::EntityUuid(horizon_client::lan::playerdata::ints_uuid(*uuid));
+            self.entity_by_uuid(id) != Some(*entity)
+        }) {
+            return None;
+        }
+        let entities = self
+            .entity_chunks(&HashSet::from([key]), false)
+            .into_iter()
+            .find_map(|(at, entities)| (at == key).then_some(entities))?;
+        let current: HashSet<_> = entities.iter().filter_map(entity_nbt::uuid).collect();
+        if roots.iter().any(|(uuid, _)| !current.contains(uuid)) {
+            return None;
+        }
+        let passengers = self.retiring_passengers(&entities);
+        Some(SavedSourceRetirement {
+            key,
+            entities,
+            passengers,
+        })
     }
 
     fn saved_full_column_ticks(&self, key: (i32, i32)) -> (Vec<SavedTick>, Vec<SavedTick>) {
@@ -915,6 +1248,22 @@ impl Game<'_> {
 
 fn horizontal_neighbours(x: i32, z: i32) -> [(i32, i32); 4] {
     [(x - 1, z), (x + 1, z), (x, z - 1), (x, z + 1)]
+}
+
+fn dormant_source_root_uuids(rows: &[Tag]) -> Option<HashSet<[i32; 4]>> {
+    let mut identities = HashSet::new();
+    for row in rows {
+        // Scoped retirement currently proves identities for roots only.
+        // The normal loader can reject or drop individual passenger rows.
+        if row
+            .get("Passengers")
+            .is_some_and(|tag| !matches!(tag, Tag::List(passengers) if passengers.is_empty()))
+            || !identities.insert(entity_nbt::uuid(row)?)
+        {
+            return None;
+        }
+    }
+    Some(identities)
 }
 
 fn replacement_server_guard(
@@ -2444,6 +2793,496 @@ mod tests {
                                 && tick.kind.0 == FluidKind::Lava.tick_id())
                     );
                 }
+            });
+        });
+    }
+
+    const ENTITY_SOURCE: [i32; 2] = [981, -511];
+    const ENTITY_LOAD_STALE: [i32; 2] = [984, -514];
+    const ENTITY_PULSE_STALE: [i32; 2] = [987, -517];
+    const ENTITY_UNRELATED: [i32; 2] = [990, -520];
+    const ENTITY_DUPLICATE: [i32; 2] = [993, -523];
+    const ENTITY_PASSENGER: [i32; 2] = [996, -526];
+    const ENTITY_ONLINE: [i32; 2] = [999, -529];
+    const ENTITY_EMPTY: [i32; 2] = [1002, -532];
+    const ONLINE_UUID: u128 = 13;
+
+    fn source_entity_words(col: [i32; 2]) -> [i32; 4] {
+        [col[0], col[1], 63, 21]
+    }
+
+    fn source_entity_uuid(col: [i32; 2]) -> mod_api::EntityUuid {
+        mod_api::EntityUuid(horizon_client::lan::playerdata::ints_uuid(
+            source_entity_words(col),
+        ))
+    }
+
+    fn source_entity_tag(col: [i32; 2]) -> Tag {
+        Tag::compound([
+            ("id", Tag::String("minecraft:pig".into())),
+            ("UUID", Tag::IntArray(source_entity_words(col).to_vec())),
+            (
+                "Pos",
+                Tag::List(
+                    pos(col)
+                        .map(|coordinate| Tag::Double((f64::from(coordinate) + 0.5).to_bits()))
+                        .to_vec(),
+                ),
+            ),
+            ("Age", Tag::Int(-160)),
+            (
+                horizon_mod_runtime::attachments::ATTACHMENTS_KEY,
+                Tag::compound([(
+                    "saved_full_action",
+                    Tag::compound([(
+                        "entity_witness",
+                        Tag::compound([("value", Tag::compound([("stamp", Tag::Int(17))]))]),
+                    )]),
+                )]),
+            ),
+        ])
+    }
+
+    fn source_record(col: [i32; 2]) -> Tag {
+        let Tag::Compound(mut record) = source_entity_tag(col) else {
+            unreachable!();
+        };
+        if col == ENTITY_PASSENGER {
+            let Tag::Compound(mut passenger) = source_entity_tag(col) else {
+                unreachable!();
+            };
+            passenger.insert("UUID".into(), Tag::IntArray(vec![col[0], col[1], 63, 22]));
+            record.insert(
+                "Passengers".into(),
+                Tag::List(vec![Tag::Compound(passenger)]),
+            );
+        } else if col == ENTITY_ONLINE {
+            record.insert(
+                "UUID".into(),
+                Tag::IntArray(horizon_client::lan::playerdata::uuid_ints(ONLINE_UUID).to_vec()),
+            );
+        }
+        Tag::Compound(record)
+    }
+
+    struct SourceEntityListener {
+        events: Events,
+        spawned: Arc<Mutex<Option<mod_api::EntityRef>>>,
+    }
+
+    #[mod_api::__subscriptions]
+    impl Hooks for SourceEntityListener {
+        fn mob_effect_applicable(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut MobEffectApplicableEvent,
+        ) -> Option<EffectApplicable> {
+            if Some(event.effect) == host.effect_key("minecraft:wither") {
+                let [x, _, z] = event.entity.entity().position(host).unwrap();
+                let col = [((x + 4.0).floor() as i32) >> 4, (z.floor() as i32) >> 4];
+                let level = host.level("minecraft:overworld").unwrap();
+                assert_eq!(level.is_loaded(host, pos(col)), col == ENTITY_EMPTY);
+                assert!(host.entity_by_uuid(source_entity_uuid(col)).is_none());
+                self.events.lock().unwrap().push(("pulse", col));
+                if col == ENTITY_PULSE_STALE {
+                    put_action_account(host, col, 12, 2);
+                }
+            }
+            None
+        }
+
+        fn chunk_load(&self, host: &mut dyn ServerHost, event: &mut ChunkLoadEvent<'_>) {
+            let col = event.chunk;
+            assert_eq!(
+                host.entity_by_uuid(source_entity_uuid(col)).is_some(),
+                col != ENTITY_EMPTY
+            );
+            let level = host.level(event.dimension).unwrap();
+            assert_eq!(
+                level.block(host, pos(col)).unwrap().id(host),
+                "minecraft:player_head"
+            );
+            if col == ENTITY_EMPTY {
+                let [x, y, z] = pos(col).map(f64::from);
+                let new = level
+                    .spawn_mob(
+                        host,
+                        "minecraft:cow",
+                        [x - 3.0, y, z],
+                        mod_api::SpawnReason::Command,
+                    )
+                    .unwrap();
+                assert!(self.spawned.lock().unwrap().replace(new).is_none());
+            }
+            self.events.lock().unwrap().push(("chunk-load", col));
+        }
+
+        fn entities_load(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut mod_api::EntitiesLoadEvent<'_>,
+        ) {
+            let col = event.chunk;
+            assert_eq!(event.count, 1);
+            let entity = host.entity_by_uuid(source_entity_uuid(col)).unwrap();
+            let level = host.level(event.dimension).unwrap();
+            assert_eq!(
+                level.block(host, pos(col)).unwrap().id(host),
+                "minecraft:player_head"
+            );
+            let witness = mod_api::Identifier::parse("saved_full_action:entity_witness").unwrap();
+            let value = mod_api::Compound::from([("stamp".into(), Tag::Int(59))]);
+            put_action_attachment(host, mod_api::Holder::Entity(entity.id()), &witness, value);
+            self.events.lock().unwrap().push(("entities-load", col));
+            if col == ENTITY_LOAD_STALE {
+                put_action_account(host, col, 12, 2);
+            }
+        }
+
+        fn block_physics_pre(
+            &self,
+            _: &dyn mod_api::LevelHost,
+            event: &mut mod_api::BlockPhysicsPreEvent,
+        ) -> Flow {
+            let at = [event.pos.x, event.pos.y, event.pos.z];
+            let col = [at[0] >> 4, at[2] >> 4];
+            if event.shapes
+                && at == pos(col)
+                && [ENTITY_SOURCE, ENTITY_LOAD_STALE, ENTITY_EMPTY].contains(&col)
+            {
+                self.events.lock().unwrap().push(("physics", col));
+            }
+            Flow::Continue
+        }
+
+        fn explosion_start(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut ExplosionStartEvent<'_>,
+        ) -> Flow {
+            let [x, y, z] = event.explosion.center.map(|axis| axis.floor() as i32);
+            let col = [x >> 4, z >> 4];
+            let level = host.level(event.explosion.dimension).unwrap();
+            assert_eq!(
+                level.block(host, [x, y, z]).unwrap().id(host),
+                "minecraft:lava"
+            );
+            assert_eq!(
+                host.entity_by_uuid(source_entity_uuid(col)).is_some(),
+                col != ENTITY_EMPTY
+            );
+            self.events.lock().unwrap().push(("explode", col));
+            Flow::Continue
+        }
+
+        fn chunk_unload(&self, host: &mut dyn ServerHost, event: &mut ChunkUnloadEvent<'_>) {
+            assert!(
+                host.entity_by_uuid(source_entity_uuid(event.chunk))
+                    .is_none()
+            );
+            self.events
+                .lock()
+                .unwrap()
+                .push(("chunk-unload", event.chunk));
+        }
+
+        fn entities_unload(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut mod_api::EntitiesUnloadEvent<'_>,
+        ) {
+            assert_eq!(event.count, 1);
+            assert!(
+                host.entity_by_uuid(source_entity_uuid(event.chunk))
+                    .is_none()
+            );
+            self.events
+                .lock()
+                .unwrap()
+                .push(("entities-unload", event.chunk));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs prepared HORIZON_TEST_RESOURCES"]
+    fn dormant_source_pulse_precedes_scoped_admission_and_saves_new_entity_state() {
+        use SavedBlockReplacement::{Applied, PreEffectOnly, Waiting};
+        use horizon_core::position::BlockPos;
+        use mod_api::prelude::{BlockStatesHost, KeysHost};
+
+        let events = Events::default();
+        let spawned = Arc::new(Mutex::new(None));
+        let mods = vec![ModEntry::new(
+            "saved_full_action",
+            Box::new(SourceEntityListener {
+                events: events.clone(),
+                spawned: spawned.clone(),
+            }),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            let root = tempfile::tempdir().unwrap();
+            visibility_unwind_tests::with_save_game(root.path(), |game| {
+                let _phase =
+                    mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+                let _owner = mod_platform::content::crash::enter_native_mod(
+                    mod_api::content::crash::ModCall {
+                        id: "saved_full_action",
+                        hook: "test",
+                        part: None,
+                    },
+                );
+                game.streaming.center = (0, 0);
+                game.streaming.radius = 1;
+                game.level_pass.running = Some(true);
+                let level = game.level("minecraft:overworld").unwrap();
+                let wither = KeysHost::effect_key(&*game, "minecraft:wither").unwrap();
+                let lava = BlockStatesHost::block_state_id(&*game, "minecraft:lava").unwrap();
+                let marker = owner_marker(11);
+                // The synthetic connections already own IDs 12 and 13.
+                game.next_entity = game.next_entity.max(100);
+                let mut witnesses = std::collections::BTreeMap::new();
+                for col in [
+                    ENTITY_SOURCE,
+                    ENTITY_LOAD_STALE,
+                    ENTITY_PULSE_STALE,
+                    ENTITY_DUPLICATE,
+                    ENTITY_PASSENGER,
+                    ENTITY_ONLINE,
+                    ENTITY_EMPTY,
+                ] {
+                    write_owned_source(game, pos(col), 11);
+                    let key = (col[0], col[1]);
+                    if col != ENTITY_EMPTY {
+                        game.save
+                            .save_entities(vec![(key, vec![source_record(col)])])
+                            .unwrap();
+                    }
+                    put_action_account(game, col, 11, 1);
+                    let adjacent = (key.0 - 1, key.1);
+                    let chunk = Chunk::with_layout(adjacent.0, adjacent.1, game.world.layout());
+                    game.world.chunks.insert(adjacent, Arc::new(chunk));
+                    let [x, y, z] = pos(col).map(f64::from);
+                    let id = game
+                        .spawn_mob_raw("minecraft:cow", [x - 4.0, y, z], true)
+                        .unwrap();
+                    witnesses.insert(col, game.living(game.entity(id).unwrap()).unwrap());
+                    assert!(game.entity_by_uuid(source_entity_uuid(col)).is_none());
+                }
+                let unrelated = (ENTITY_UNRELATED[0], ENTITY_UNRELATED[1]);
+                game.world
+                    .queue_entity_nbt(unrelated, vec![source_entity_tag(ENTITY_UNRELATED)]);
+                let request =
+                    |game: &mut Game<'_>, col: [i32; 2]| -> Result<SavedBlockReplacement> {
+                        level.replace_owned_saved_full_block_with_effect(
+                        game, pos(col), &marker, lava,
+                        SavedBlockReplacementEffect::AmbientLivingEffectThenZeroRadiusExplosion {
+                            server_guard: guard_account(col), effect: wither,
+                            duration: 60, amplifier: 1, half_extent: 5,
+                        },
+                    )
+                    };
+                let cases = [
+                    (
+                        ENTITY_SOURCE,
+                        Applied,
+                        vec![
+                            "pulse",
+                            "chunk-load",
+                            "entities-load",
+                            "physics",
+                            "explode",
+                            "chunk-unload",
+                            "entities-unload",
+                        ],
+                        true,
+                    ),
+                    (
+                        ENTITY_LOAD_STALE,
+                        PreEffectOnly,
+                        vec![
+                            "pulse",
+                            "chunk-load",
+                            "entities-load",
+                            "chunk-unload",
+                            "entities-unload",
+                        ],
+                        true,
+                    ),
+                    (ENTITY_PULSE_STALE, PreEffectOnly, vec!["pulse"], false),
+                    (
+                        ENTITY_EMPTY,
+                        Applied,
+                        vec!["chunk-load", "pulse", "physics", "explode", "chunk-unload"],
+                        true,
+                    ),
+                ];
+                for (col, result, trace, has_wither) in cases {
+                    assert_eq!(request(game, col), Ok(Waiting));
+                    game.run_saved_full_read();
+                    assert_eq!(request(game, col), Ok(result));
+                    assert_eq!(request(game, col), Ok(result));
+                    game.run_saved_full_read();
+                    assert_eq!(
+                        std::mem::take(&mut *events.lock().unwrap()),
+                        trace
+                            .into_iter()
+                            .map(|event| (event, col))
+                            .collect::<Vec<_>>()
+                    );
+                    assert_eq!(
+                        game.living_effect(witnesses[&col], wither),
+                        has_wither.then(|| ActiveEffect::new(wither, 60, 1, true, true, true))
+                    );
+                    assert!(game.entity_by_uuid(source_entity_uuid(col)).is_none());
+                    assert!(!level.is_loaded(game, pos(col)));
+                    assert_eq!(game.world.loaded_entities.len(), 1);
+                    assert_eq!(game.world.loaded_entities[0].0, unrelated);
+                    assert_eq!(game.world.loaded_entities[0].1.len(), 1);
+                }
+                let spawned = spawned.lock().unwrap().unwrap();
+                assert_eq!(game.entity_level(spawned), Some(level));
+                assert_eq!(
+                    game.living_effect(game.living(spawned).unwrap(), wither),
+                    None
+                );
+                let Tag::Compound(mut incumbent) = source_entity_tag(ENTITY_DUPLICATE) else {
+                    unreachable!();
+                };
+                let [x, y, z] = pos(ENTITY_DUPLICATE).map(f64::from);
+                incumbent.insert("id".into(), Tag::String("minecraft:cow".into()));
+                incumbent.insert(
+                    "Pos".into(),
+                    Tag::List(
+                        [x - 4.0, y, z]
+                            .map(|axis| Tag::Double(axis.to_bits()))
+                            .to_vec(),
+                    ),
+                );
+                let adjacent = (ENTITY_DUPLICATE[0] - 1, ENTITY_DUPLICATE[1]);
+                {
+                    let _visibility = horizon_client::join_seq::visibility::PassLease::enter();
+                    assert_eq!(
+                        game.admit_loaded_column_entities(
+                            adjacent,
+                            [Tag::Compound(incumbent).into()]
+                        ),
+                        1
+                    );
+                }
+                let uuid = source_entity_uuid(ENTITY_DUPLICATE);
+                let survivor = game.entity_by_uuid(uuid).unwrap();
+                assert_eq!(request(game, ENTITY_DUPLICATE), Ok(Waiting));
+                game.run_saved_full_read();
+                assert_eq!(
+                    request(game, ENTITY_DUPLICATE),
+                    Err(SavedBlockReadError::Unavailable)
+                );
+                assert!(events.lock().unwrap().is_empty());
+                assert_eq!(game.entity_by_uuid(uuid), Some(survivor));
+                assert_eq!(survivor.position(game), Some([x - 4.0, y, z]));
+                assert_eq!(
+                    game.living_effect(game.living(survivor).unwrap(), wither),
+                    None
+                );
+                assert_eq!(
+                    game.living_effect(witnesses[&ENTITY_DUPLICATE], wither),
+                    None
+                );
+                assert!(!level.is_loaded(game, pos(ENTITY_DUPLICATE)));
+
+                let online = game.player(ONLINE_UUID).unwrap().entity();
+                let online_position = online.position(game).unwrap();
+                assert_eq!(game.entity_level(online), Some(level));
+                for col in [ENTITY_PASSENGER, ENTITY_ONLINE] {
+                    assert_eq!(request(game, col), Ok(Waiting));
+                    game.run_saved_full_read();
+                    assert_eq!(request(game, col), Err(SavedBlockReadError::Unavailable));
+                    assert!(events.lock().unwrap().is_empty());
+                    assert_eq!(game.living_effect(witnesses[&col], wither), None);
+                    assert!(!level.is_loaded(game, pos(col)));
+                }
+                assert_eq!(game.player(ONLINE_UUID).unwrap().entity(), online);
+                assert_eq!(online.position(game), Some(online_position));
+                assert!(game.streaming.commanded().is_empty());
+                game.save.flush().unwrap();
+                let fresh = Arc::new(SaveDir::new(root.path().to_path_buf(), game.save.shape));
+                for (col, material, stamp) in [
+                    (ENTITY_SOURCE, "minecraft:lava", 59),
+                    (ENTITY_LOAD_STALE, "minecraft:player_head", 59),
+                    (ENTITY_PULSE_STALE, "minecraft:player_head", 17),
+                    (ENTITY_DUPLICATE, "minecraft:player_head", 17),
+                    (ENTITY_PASSENGER, "minecraft:player_head", 17),
+                    (ENTITY_ONLINE, "minecraft:player_head", 17),
+                    (ENTITY_EMPTY, "minecraft:lava", 0),
+                ] {
+                    let chunk = ChunkPos::new(col[0], col[1]);
+                    let [x, y, z] = pos(col);
+                    let blocks = fresh.read_saved_block_column(chunk).unwrap().unwrap();
+                    assert_eq!(
+                        blocks.block(BlockPos::new(x, y, z)).unwrap().unwrap().name,
+                        material
+                    );
+                    let mut saved = fresh
+                        .load_existing_full(chunk, game.pack.assets.registry, world_biomes!(game))
+                        .unwrap()
+                        .unwrap()
+                        .claim(&fresh, |_| false)
+                        .unwrap()
+                        .unwrap();
+                    if col == ENTITY_EMPTY {
+                        assert!(saved.entities.is_empty());
+                        continue;
+                    }
+                    let original = source_record(col);
+                    assert_eq!(saved.entities.len(), 1);
+                    if [
+                        ENTITY_PULSE_STALE,
+                        ENTITY_DUPLICATE,
+                        ENTITY_PASSENGER,
+                        ENTITY_ONLINE,
+                    ]
+                    .contains(&col)
+                    {
+                        assert_eq!(saved.entities.as_slice(), std::slice::from_ref(&original));
+                    }
+                    let tag = &saved.entities[0];
+                    assert_eq!(entity_nbt::uuid(tag), entity_nbt::uuid(&original));
+                    assert_eq!(tag.get("Age"), Some(&Tag::Int(-160)));
+                    let value = tag
+                        .get(horizon_mod_runtime::attachments::ATTACHMENTS_KEY)
+                        .unwrap()
+                        .get("saved_full_action")
+                        .unwrap()
+                        .get("entity_witness")
+                        .unwrap()
+                        .get("value")
+                        .unwrap();
+                    assert_eq!(value.get("stamp"), Some(&Tag::Int(stamp)));
+                    if col == ENTITY_SOURCE {
+                        let tags = std::mem::take(&mut saved.entities);
+                        game.streaming
+                            .install_saved_full_column(&mut game.world, saved);
+                        let _visibility = horizon_client::join_seq::visibility::PassLease::enter();
+                        assert_eq!(
+                            game.admit_loaded_column_entities(
+                                (col[0], col[1]),
+                                tags.into_iter().map(Into::into)
+                            ),
+                            1
+                        );
+                        let entity = game.entity_by_uuid(source_entity_uuid(col)).unwrap();
+                        assert_eq!(
+                            game.living_effect(game.living(entity).unwrap(), wither),
+                            None
+                        );
+                    }
+                }
+                let other = &game.world.loaded_entities[0];
+                assert_eq!(
+                    other.1[0].clone().into_parts().0,
+                    source_entity_tag(ENTITY_UNRELATED)
+                );
             });
         });
     }
