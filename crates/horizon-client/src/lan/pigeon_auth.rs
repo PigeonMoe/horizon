@@ -441,10 +441,20 @@ impl Pending<'_> {
             } else {
                 "verify"
             };
-            match self
-                .config
-                .request(action, name, uuid, self.address.ip(), Some(&password))?
-            {
+            let decision =
+                self.config
+                    .request(action, name, uuid, self.address.ip(), Some(&password));
+            if Instant::now() >= deadline {
+                return Err(TIMEOUT);
+            }
+            let decision = match decision {
+                Ok(decision) => decision,
+                Err(message) => {
+                    error = Some(message);
+                    continue;
+                }
+            };
+            match decision {
                 Decision::Ready if matches!(self.form, Form::Login) => {
                     c.send(&cfg::Clientbound::ClearDialog(Empty).encode())
                         .map_err(|_| TIMEOUT)?;
@@ -672,7 +682,7 @@ mod tests {
             scope.spawn(move || {
                 backend.set_nonblocking(true).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(10);
-                for i in 0..4 {
+                for i in 0..6 {
                     let (mut stream, request) = service_request(&backend, deadline);
                     let result = match i {
                         0 => {
@@ -681,7 +691,17 @@ mod tests {
                         }
                         1 => {
                             assert_eq!(request["action"], "register");
+                            stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                            continue;
+                        }
+                        2 => {
+                            assert_eq!(request["action"], "register");
                             serde_json::json!({"status":"login", "uuid":request["uuid"]})
+                        }
+                        3 => {
+                            assert_eq!(request["action"], "verify");
+                            stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                            continue;
                         }
                         _ => {
                             assert_eq!(request["action"], "verify");
@@ -767,10 +787,32 @@ mod tests {
                 let (id, raw) = client.recv().unwrap();
                 cfg::Clientbound::decode(id, &raw).unwrap()
             };
-            for (password, expected_title) in [
-                ("my-test-password", "pigeonauth.register"),
-                ("bad-test-password", "pigeonauth.login"),
-                ("my-test-password", "pigeonauth.login"),
+            for (password, expected_title, expected_message) in [
+                (
+                    "my-test-password",
+                    "pigeonauth.register",
+                    "pigeonauth.password_format",
+                ),
+                (
+                    "my-test-password",
+                    "pigeonauth.register",
+                    "pigeonauth.unavailable",
+                ),
+                (
+                    "my-test-password",
+                    "pigeonauth.login",
+                    "pigeonauth.registered",
+                ),
+                (
+                    "bad-test-password",
+                    "pigeonauth.login",
+                    "pigeonauth.unavailable",
+                ),
+                (
+                    "my-test-password",
+                    "pigeonauth.login",
+                    "pigeonauth.wrong_password",
+                ),
             ] {
                 let cfg::Clientbound::ShowDialog(p) = read(&mut client) else {
                     panic!("expected a dialog before any world data")
@@ -785,6 +827,15 @@ mod tests {
                 assert_eq!(
                     p.dialog.get("title").unwrap().get("translate"),
                     Some(&string(expected_title))
+                );
+                assert_eq!(
+                    p.dialog
+                        .get("body")
+                        .unwrap()
+                        .get("contents")
+                        .unwrap()
+                        .get("translate"),
+                    Some(&string(expected_message))
                 );
                 assert_eq!(lan.shared.online(), 0);
                 assert!(lan.poll().is_empty());
