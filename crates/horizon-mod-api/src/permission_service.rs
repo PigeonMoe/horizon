@@ -417,3 +417,122 @@ fn invoke<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 #[cfg(test)]
 #[path = "permission_service/tests.rs"]
 mod tests;
+
+/// Adapt lifecycle gather callbacks and resource-based mod handlers to the permission core.
+pub fn open_gathered(
+    configured: Option<&str>,
+    gather_factories: &dyn Fn() -> Vec<crate::Answered<crate::PermissionPolicyRegistration>>,
+    gather_nodes: &dyn Fn() -> Vec<crate::Answered<crate::PermissionNodeRegistration>>,
+) -> Result<Box<dyn crate::__private::ServerPermissions>, String> {
+    let mut service = PermissionService::default();
+    let selection = service
+        .open(
+            configured,
+            |registry| {
+                for contribution in gather_factories() {
+                    let owner = contribution.mod_id;
+                    let registration = contribution.answer;
+                    registry
+                        .register(owner, &registration.id, move |nodes| {
+                            let descriptions = nodes
+                                .definitions()
+                                .map(|node| crate::PermissionNodeDescription {
+                                    owner: node.owner().to_owned(),
+                                    key: node.key().clone(),
+                                    contexts: node.context_keys().cloned().collect(),
+                                })
+                                .collect::<Vec<_>>();
+                            let _scope = permission_callback(owner, "permission_policy_create");
+                            Ok(Box::new(PolicyResource {
+                                owner,
+                                handler: registration.factory.create(&descriptions)?,
+                            }))
+                        })
+                        .map_err(|error| format!("{error:?}"))?;
+                }
+                Ok(())
+            },
+            |registry| {
+                for contribution in gather_nodes() {
+                    let owner = contribution.mod_id;
+                    let registration = contribution.answer;
+                    registry
+                        .register_wire(
+                            owner,
+                            registration.key,
+                            registration.contexts,
+                            move |query| {
+                                let _scope =
+                                    permission_callback(owner, "permission_default_resolve");
+                                registration.default.resolve(
+                                    query.host,
+                                    query.player,
+                                    query.uuid,
+                                    query.contexts,
+                                )
+                            },
+                        )
+                        .map_err(|error| format!("{error:?}"))?;
+                }
+                Ok(())
+            },
+        )
+        .map_err(|error| format!("permission registration failed: {error:?}"))?;
+    if let Some(missing) = selection.missing {
+        log::warn!(
+            "Unknown permission policy {missing:?}; using {:?}",
+            selection.handler
+        );
+    }
+    Ok(Box::new(service))
+}
+
+impl crate::__private::ServerPermissions for PermissionService {
+    fn query(
+        &self,
+        host: &dyn ServerHost,
+        node: &PermissionKey,
+        target: PermissionTarget,
+        contexts: &PermissionContexts,
+    ) -> Result<PermissionValue, PermissionQueryError> {
+        self.query_wire(host, node, target, contexts)
+    }
+}
+
+struct PolicyResource {
+    owner: &'static str,
+    handler: std::sync::Arc<dyn crate::PermissionPolicy>,
+}
+
+impl PermissionHandler for PolicyResource {
+    fn resolve(&self, node: &PermissionDefinition, query: &PermissionQuery<'_>) -> Answer {
+        let _scope = permission_callback(self.owner, "permission_policy_resolve");
+        self.handler.resolve(
+            query.host,
+            node.key(),
+            query.player,
+            query.uuid,
+            query.contexts,
+            &ScopedDefault { node, query },
+        )
+    }
+}
+
+struct ScopedDefault<'a> {
+    node: &'a PermissionDefinition,
+    query: &'a PermissionQuery<'a>,
+}
+
+impl crate::PermissionDefault for ScopedDefault<'_> {
+    fn resolve(&self) -> Answer {
+        self.node.resolve_default(self.query)
+    }
+}
+
+fn permission_callback(id: &'static str, hook: &'static str) -> crate::content::crash::ModGuard {
+    crate::content::crash::enter_native_mod(crate::content::crash::ModCall {
+        id,
+        hook,
+        part: None,
+    })
+}

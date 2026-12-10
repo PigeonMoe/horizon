@@ -1,5 +1,9 @@
 //! Shared values for the server's named permission service.
-use crate::{PlayerRef, Text};
+use crate::{
+    PlayerRef, Text,
+    wire::{Reader, Wire, WireError, Writer},
+};
+use std::sync::Arc;
 use std::{borrow::Cow, collections::BTreeMap, marker::PhantomData};
 
 /// The value type is part of a permission node's identity.
@@ -137,6 +141,21 @@ impl<T: PermissionValueType> PermissionNode<T> {
             kind: T::KIND,
         }
     }
+    /// Ask the current logical server for this node's declared value.
+    pub fn query(
+        &self,
+        host: &dyn crate::ServerHost,
+        target: PermissionTarget,
+        contexts: &PermissionContexts,
+    ) -> Result<T, PermissionQueryError> {
+        let node = self.key();
+        let value = host.permission_value(&node, target, contexts)?;
+        T::take_permission_value(value).map_err(|kind| PermissionQueryError {
+            node,
+            handler: None,
+            failure: PermissionQueryFailure::InvalidValue(kind),
+        })
+    }
 }
 
 /// A key for a dynamic context supplied with a permission query.
@@ -240,4 +259,128 @@ pub enum PermissionQueryFailure {
     Handler(String),
     /// This query re-entered the service or was the enclosing query.
     Recursive,
+}
+
+/// A node's metadata, passed to the selected policy factory after collection.
+#[derive(Clone, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+pub struct PermissionNodeDescription {
+    /// The package that declared the node.
+    pub owner: String,
+    /// The exact typed identity.
+    pub key: PermissionKey,
+    /// Context keys whose values will be visible to this node's handler and default.
+    pub contexts: Vec<PermissionKey>,
+}
+
+/// The mod-written default for one node.
+pub trait PermissionResolver: Send + Sync + 'static {
+    /// Answer for this UUID and, when available, its current online player handle.
+    fn resolve(
+        &self,
+        host: &dyn crate::ServerHost,
+        player: Option<PlayerRef>,
+        uuid: u128,
+        contexts: &PermissionContexts,
+    ) -> Result<PermissionValue, String>;
+}
+
+/// The selected policy's scoped access to the registered node's default.
+pub trait PermissionDefault {
+    /// Explicitly ask the registered default to answer this same query.
+    fn resolve(&self) -> Result<PermissionValue, String>;
+}
+
+/// The selected policy for one logical server.
+pub trait PermissionPolicy: Send + Sync + 'static {
+    /// Answer the exact registered node using this query's subject and declared contexts.
+    fn resolve(
+        &self,
+        host: &dyn crate::ServerHost,
+        node: &PermissionKey,
+        player: Option<PlayerRef>,
+        uuid: u128,
+        contexts: &PermissionContexts,
+        default: &dyn PermissionDefault,
+    ) -> Result<PermissionValue, String>;
+}
+
+/// A policy constructor called only when selected by the server.
+pub trait PermissionPolicyFactory: Send + Sync + 'static {
+    /// Build a policy from the complete, validated node set.
+    fn create(
+        &self,
+        nodes: &[PermissionNodeDescription],
+    ) -> Result<Arc<dyn PermissionPolicy>, String>;
+}
+
+crate::wire::wire_handlers::handler!(dyn PermissionResolver, "PermissionResolver");
+crate::wire::wire_handlers::handler!(dyn PermissionPolicy, "PermissionPolicy");
+crate::wire::wire_handlers::handler!(dyn PermissionPolicyFactory, "PermissionPolicyFactory");
+
+/// A node declaration contributed during the logical server's gather hook.
+#[derive(Clone, horizon_mod_api_macros::Wire)]
+pub struct PermissionNodeRegistration {
+    /// The typed identity; use [`PermissionNode::key`] for a typed node.
+    pub key: PermissionKey,
+    /// Context keys declared by the resolver, which need not all be present in a query.
+    pub contexts: Vec<PermissionKey>,
+    /// The default invoked when the built-in policy is selected, or explicitly by a policy.
+    pub default: Arc<dyn PermissionResolver>,
+}
+
+impl PermissionNodeRegistration {
+    /// Declare a node using a Rust default that returns exactly its value type.
+    pub fn new<T: PermissionValueType>(
+        node: &PermissionNode<T>,
+        contexts: impl IntoIterator<Item = PermissionKey>,
+        resolve: impl Fn(
+            &dyn crate::ServerHost,
+            Option<PlayerRef>,
+            u128,
+            &PermissionContexts,
+        ) -> Result<T, String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            key: node.key(),
+            contexts: contexts.into_iter().collect(),
+            default: Arc::new(TypedResolver(resolve)),
+        }
+    }
+}
+
+struct TypedResolver<F>(F);
+
+impl<T: PermissionValueType, F> PermissionResolver for TypedResolver<F>
+where
+    F: Fn(
+            &dyn crate::ServerHost,
+            Option<PlayerRef>,
+            u128,
+            &PermissionContexts,
+        ) -> Result<T, String>
+        + Send
+        + Sync
+        + 'static,
+{
+    fn resolve(
+        &self,
+        host: &dyn crate::ServerHost,
+        player: Option<PlayerRef>,
+        uuid: u128,
+        contexts: &PermissionContexts,
+    ) -> Result<PermissionValue, String> {
+        (self.0)(host, player, uuid, contexts).map(T::into_permission_value)
+    }
+}
+
+/// A policy factory contributed during the logical server's first gather hook.
+#[derive(Clone, horizon_mod_api_macros::Wire)]
+pub struct PermissionPolicyRegistration {
+    /// The configured policy ID. The ID `default` belongs to the built-in policy.
+    pub id: String,
+    /// The constructor called if this policy is selected.
+    pub factory: Arc<dyn PermissionPolicyFactory>,
 }

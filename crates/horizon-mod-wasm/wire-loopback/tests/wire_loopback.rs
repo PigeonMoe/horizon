@@ -43,6 +43,13 @@ enum CallClass {
     Worker,
     Callback,
 }
+impl CallClass {
+    /// The generated command proxy chooses an epoch budget on the real host.
+    /// The synchronous loopback calls the guest directly and has no epoch.
+    fn for_command() -> Self {
+        Self::Hook
+    }
+}
 trait NoAnswer {
     fn no_answer() -> Self;
 }

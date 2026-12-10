@@ -1,8 +1,14 @@
 #![cfg(test)]
 use crate::game::native_entity_refs::tests::with_game;
 use horizon_client::gamerules::Value;
-use mod_api::{Hooks, ModEntry, ServerHost};
+use mod_api::{
+    Hooks, ModEntry, PermissionContexts, PermissionGatherHandlersEvent, PermissionGatherNodesEvent,
+    PermissionNode, PermissionNodeRegistration, PermissionQueryFailure, PermissionTarget,
+    ServerHost,
+};
 use std::sync::{Arc, Mutex};
+
+const READY: PermissionNode<bool> = PermissionNode::new("test.world_ready");
 
 struct Observe(Arc<Mutex<Vec<&'static str>>>);
 fn assert_rules(host: &dyn ServerHost) {
@@ -36,10 +42,49 @@ impl Hooks for Observe {
         _: &mut mod_api::ServerAboutToStartEvent,
     ) {
         assert_rules(host);
+        assert_eq!(
+            READY
+                .query(
+                    host,
+                    PermissionTarget::Uuid(9),
+                    &PermissionContexts::default()
+                )
+                .unwrap_err()
+                .failure,
+            PermissionQueryFailure::Unavailable,
+        );
         self.0.lock().unwrap().push("about");
+    }
+    fn permission_gather_handlers(
+        &self,
+        _: &dyn ServerHost,
+        _: &mut PermissionGatherHandlersEvent<'_>,
+    ) {
+        self.0.lock().unwrap().push("factories");
+    }
+    fn permission_gather_nodes(
+        &self,
+        host: &dyn ServerHost,
+        event: &mut PermissionGatherNodesEvent<'_>,
+    ) {
+        assert!(host.level("minecraft:overworld").is_some());
+        event.nodes.push(PermissionNodeRegistration::new(
+            &READY,
+            [],
+            |_, online, uuid, _| Ok(online.is_none() && uuid == 9),
+        ));
+        self.0.lock().unwrap().push("nodes");
     }
     fn server_starting(&self, host: &mut dyn ServerHost, _: &mut mod_api::ServerStartingEvent) {
         assert_rules(host);
+        assert_eq!(
+            READY.query(
+                host,
+                PermissionTarget::Uuid(9),
+                &PermissionContexts::default()
+            ),
+            Ok(true),
+        );
         self.0.lock().unwrap().push("starting");
     }
     fn game_rule_changed(&self, _: &mut dyn ServerHost, _: &mut mod_api::GameRuleChangedEvent<'_>) {
@@ -99,8 +144,10 @@ fn early_server_game_rules_saved_and_creation_values() {
                             game.prepare_early_game_rules(loader).unwrap()
                         };
                         game.native_server_about_to_start(dedicated);
-                        game.native_server_starting(dedicated);
+                        game.native_lifecycle_open_started();
                         game.finish_open_world(prepared).unwrap();
+                        game.server_levels_loaded(dedicated, &scratch.path().join("server.toml"))
+                            .unwrap();
                         assert_rules(game);
                         let level = game.level(game.dim.id()).unwrap();
                         assert_eq!(
@@ -118,7 +165,10 @@ fn early_server_game_rules_saved_and_creation_values() {
                     });
                 },
             );
-            assert_eq!(*observed.lock().unwrap(), ["about", "starting"]);
+            assert_eq!(
+                *observed.lock().unwrap(),
+                ["about", "factories", "nodes", "starting"]
+            );
         }
     }
 }

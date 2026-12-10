@@ -2,9 +2,9 @@
 // catalog-order: 0005
 
 pub trait Hooks {
-    /// Fired once immediately after `server_about_to_start`, before the server
-    /// accepts play, on both integrated and dedicated servers. A failed startup
-    /// still reaches `server_stopped`.
+    /// Fired once after levels and the permission service have opened, before the
+    /// server accepts play, on both integrated and dedicated servers. A failed
+    /// startup still reaches `server_stopped`.
     #[hook(
         side = "server",
         contract = "listen",

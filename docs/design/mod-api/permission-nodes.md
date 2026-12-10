@@ -1,6 +1,6 @@
 # Permission nodes and handlers: proposed design
 
-**Status: the approved design for arismoko/horizon#1034 (merged in arismoko/horizon#2876); the build is arismoko/horizon#1034 and is not done.** The two gather hooks and the query API described here do not exist yet; the build follows this document. It does not change sound hooks or existing permissions.
+**Approved design for arismoko/horizon#1034 (merged in arismoko/horizon#2876).** The typed service is gathered before `server_starting`. Command path requirements and command tree resend are tracked separately.
 
 ## Boundary and existing contracts
 
@@ -24,6 +24,8 @@ On every logical server start, after levels load and before server-starting:
 2. Choose a factory by server configuration. No configured id selects the default. An unknown configured id selects the default with a diagnostic, rather than failing startup.
 3. Gather typed nodes. Duplicate typed nodes or invalid mod input fail registration without panicking.
 4. Create the selected handler from the complete validated node set and publish the service atomically.
+
+For a dedicated server, `[permissions].handler` is optional in `server.toml`. Integrated servers read the same section from `server.toml` in the selected world folder. The value is the exact ID a policy factory registered. Leaving it out chooses the built-in policy.
 
 Queries are unavailable before initialization. No late registration is allowed. Closing a server discards its service; reopening gathers afresh. Joins and resource reloads do not recollect. Dispatch uses the shared native/wasm per-mod dependency order, not a bundle packaging model. Native and wasm share this contract and the same failure boundaries.
 

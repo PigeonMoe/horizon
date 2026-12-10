@@ -2,10 +2,28 @@ use crate::game::{
     execution_role::ExecutionRole, native_entity_refs::tests::with_game,
     native_guest_turn_tests::with_guests,
 };
-use mod_api::{Hooks, ModEntry, ServerHost};
+use mod_api::{
+    Hooks, ModEntry, PermissionContexts, PermissionKey, PermissionNode, PermissionQueryError,
+    PermissionQueryFailure, PermissionTarget, PermissionValue, ServerHost,
+};
 use mod_platform::testing::with_mods;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+const PROBE_PERMISSION: PermissionNode<bool> = PermissionNode::new("test.lifecycle");
+
+struct PermissionFixture;
+impl mod_api::__private::ServerPermissions for PermissionFixture {
+    fn query(
+        &self,
+        _: &dyn ServerHost,
+        _: &PermissionKey,
+        _: PermissionTarget,
+        _: &PermissionContexts,
+    ) -> Result<PermissionValue, PermissionQueryError> {
+        Ok(PermissionValue::Bool(true))
+    }
+}
 
 struct PanicAt {
     stopping: AtomicBool,
@@ -75,7 +93,18 @@ fn every_started_server_stops_and_saves_even_when_startup_or_ticks_fail() {
                 panic!("logout listener");
             }
         }
-        fn server_stopped(&self, _: &mut dyn ServerHost, _: &mut mod_api::ServerStoppedEvent) {
+        fn server_stopped(&self, host: &mut dyn ServerHost, _: &mut mod_api::ServerStoppedEvent) {
+            assert_eq!(
+                PROBE_PERMISSION
+                    .query(
+                        host,
+                        PermissionTarget::Uuid(1),
+                        &PermissionContexts::default()
+                    )
+                    .unwrap_err()
+                    .failure,
+                PermissionQueryFailure::Unavailable,
+            );
             if let Some(probe) = self.2.lock().unwrap().as_ref() {
                 assert!((probe.serving_stopped)(), "serving retired before Stopped");
                 assert!(probe.lan.upgrade().is_none(), "LAN dropped before Stopped");
@@ -224,6 +253,15 @@ fn every_started_server_stops_and_saves_even_when_startup_or_ticks_fail() {
                                 return Err("failed init".into());
                             }
                             game.native_lifecycle_world_ready();
+                            game.permission_service = Some(Box::new(PermissionFixture));
+                            assert_eq!(
+                                PROBE_PERMISSION.query(
+                                    game,
+                                    PermissionTarget::Uuid(1),
+                                    &PermissionContexts::default()
+                                ),
+                                Ok(true),
+                            );
                             match case {
                                 "tick-error" => Err("failed tick".into()),
                                 "panic" => panic!("failed tick"),
