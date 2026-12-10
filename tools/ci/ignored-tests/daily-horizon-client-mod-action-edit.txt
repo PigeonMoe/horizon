@@ -1,0 +1,2 @@
+horizon-client game::native_lifecycle::mod_action_edit_tests::edit_mod_action_chains_listeners_and_rejects_cancelled_or_invalid_results lib daily resources
+horizon-client game::native_lifecycle::mod_action_edit_tests::edit_mod_action_preserves_valid_input_without_listeners lib daily resources

@@ -298,6 +298,14 @@
   {
     "package": "horizon-client",
     "target": "lib",
+    "test": "game::native_lifecycle::mod_action_edit_tests::edit_mod_action_round_trips_between_compiled_wasm_and_native",
+    "path": "crates/horizon-client/src/game/modding/native_lifecycle/mod_action_edit_tests.rs",
+    "reason": "needs HORIZON_TEST_RESOURCES, HORIZON_WASM_FIXTURE and HORIZON_WASM_STD built from this tree",
+    "rationale": "The compiled guest and its matching shared standard library are supplied by the separate Wasm fixture runner."
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
     "test": "game::native_live_holder_tests::thousand_live_block_entity_ticks",
     "path": "crates/horizon-client/src/game/modding/native_live_holder_tests.rs",
     "reason": "measurement; needs HORIZON_TEST_RESOURCES and HORIZON_LIVE_BENCH=none|trivial|write",

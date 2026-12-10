@@ -339,11 +339,14 @@ impl Game<'_> {
         self.native_lifecycle.attempt.is_some_and(|attempt| {
             attempt.session == OpenState::Ready && attempt.authority != Authority::RemoteClient
         }) && topic.len() <= MOD_EVENT_MAX_TOPIC_BYTES
-            && payload_json.len() <= MOD_EVENT_MAX_PAYLOAD_BYTES
+            && Self::valid_mod_payload(payload_json)
             && mod_api::content::crash::current_native_mod().is_some_and(|owner| {
                 Identifier::parse_namespaced(topic).is_some_and(|id| id.namespace() == owner)
             })
-            && serde_json::from_str::<&RawValue>(payload_json).is_ok()
+    }
+
+    fn valid_mod_payload(json: &str) -> bool {
+        json.len() <= MOD_EVENT_MAX_PAYLOAD_BYTES && serde_json::from_str::<&RawValue>(json).is_ok()
     }
 
     pub(in crate::game) fn mod_action_cancelled(
@@ -361,6 +364,26 @@ impl Game<'_> {
             cancel: &mut cancel,
         });
         cancel
+    }
+
+    pub(in crate::game) fn edit_mod_action(
+        &mut self,
+        topic: &str,
+        context_json: &str,
+        proposed_json: &str,
+    ) -> Option<String> {
+        if !self.valid_mod_event(topic, context_json) || !Self::valid_mod_payload(proposed_json) {
+            return None;
+        }
+        let mut result = proposed_json.to_owned();
+        let mut cancel = false;
+        self.native_mod_action_edit(mod_api::__private::ModActionEditCall {
+            topic,
+            context_json,
+            result_json: &mut result,
+            cancel: &mut cancel,
+        });
+        (!cancel && Self::valid_mod_payload(&result)).then_some(result)
     }
 
     pub(in crate::game) fn publish_mod_event(&mut self, topic: &str, payload_json: &str) -> bool {
@@ -393,6 +416,10 @@ impl Game<'_> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "native_lifecycle/mod_action_edit_tests.rs"]
+mod mod_action_edit_tests;
 
 #[cfg(test)]
 mod tests {

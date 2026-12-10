@@ -86,6 +86,18 @@ pub trait ModStateServerHost {
     #[access(WorldOnly)]
     fn mod_action_cancelled(&mut self, topic: &str, payload_json: &str) -> bool;
     /// Side: server.
+    /// Offers a proposed JSON result to synchronous `mod_action_edit` listeners with a
+    /// read-only host. The context is immutable. Each listener sees the preceding result.
+    /// Returns the final JSON or None if cancelled, invalid, or outside the publisher's
+    /// ready-world scope. Each JSON document may contain up to 64 KiB.
+    #[access(WorldOnly)]
+    fn edit_mod_action(
+        &mut self,
+        topic: &str,
+        context_json: &str,
+        proposed_json: &str,
+    ) -> Option<String>;
+    /// Side: server.
     /// Queues a notification for `Hooks::mod_event` on this ready server. The topic is a
     /// resource identifier in the calling mod's namespace, at most 128 UTF-8 bytes. The
     /// payload must be valid JSON and at most 64 KiB. Returns false if the call is outside the
