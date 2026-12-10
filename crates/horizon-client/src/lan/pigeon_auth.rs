@@ -8,15 +8,16 @@ use serde::Deserialize;
 use std::{
     collections::VecDeque,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
 pub const MOD_ID: &str = "pigeonauth";
-pub const VERSION: &str = "0.1.1";
 const URL_ENV: &str = "HORIZON_PIGEONAUTH_URL";
 const HOST_ENV: &str = "HORIZON_PIGEONAUTH_OFFLINE_HOST";
 const KEY_ENV: &str = "HORIZON_PIGEONAUTH_KEY";
+const STATUS_INTERVAL: Duration = Duration::from_secs(15);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(1);
 /// Custom dialog actions for offline admission and premium password setup.
 pub const SUBMIT: &str = "pigeonauth:submit";
 pub const SET: &str = "pigeonauth:set";
@@ -68,14 +69,15 @@ pub(super) enum Decision {
 
 pub struct Config {
     host: String,
-    endpoint: String,
+    origin: String,
     key: String,
     agent: ureq::Agent,
+    version: Mutex<Option<String>>,
 }
 
 impl Config {
     /// Dedicated-only. Installations without this environment retain vanilla authentication.
-    pub fn from_env(online: bool) -> Result<Option<Self>, String> {
+    pub fn from_env(online: bool) -> Result<Option<Arc<Self>>, String> {
         if [URL_ENV, HOST_ENV, KEY_ENV]
             .iter()
             .all(|env| std::env::var_os(env).is_none())
@@ -117,15 +119,72 @@ impl Config {
                     .into(),
             );
         }
-        Ok(Some(Self {
+        let config = Arc::new(Self {
             host,
-            endpoint: format!("http://{address}/v1/auth"),
+            origin: format!("http://{address}"),
             key,
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(7))
                 .redirects(0)
                 .build(),
-        }))
+            version: Mutex::new(None),
+        });
+        Self::watch_sidecar_version(&config);
+        Ok(Some(config))
+    }
+
+    /// Reads the last status probe without making the game or Panel wait on HTTP.
+    pub fn sidecar_version(&self) -> Option<String> {
+        self.version.lock().ok()?.clone()
+    }
+
+    fn watch_sidecar_version(config: &Arc<Self>) {
+        let weak = Arc::downgrade(config);
+        let _ = std::thread::Builder::new()
+            .name("pigeonauth-status".into())
+            .spawn(move || {
+                let agent = ureq::builder()
+                    .timeout_connect(STATUS_TIMEOUT)
+                    .timeout(STATUS_TIMEOUT)
+                    .try_proxy_from_env(false)
+                    .redirects(0)
+                    .build();
+                while let Some(config) = weak.upgrade() {
+                    config.refresh_sidecar_version(&agent);
+                    drop(config);
+                    std::thread::sleep(STATUS_INTERVAL);
+                }
+            });
+    }
+
+    fn refresh_sidecar_version(&self, agent: &ureq::Agent) {
+        #[derive(Deserialize)]
+        struct Status {
+            version: String,
+        }
+
+        let version = agent
+            .get(&format!("{}/v1/status", self.origin))
+            .set("Authorization", &format!("Bearer {}", self.key))
+            .call()
+            .ok()
+            .and_then(|response| {
+                serde_json::from_reader::<_, Status>(std::io::Read::take(
+                    response.into_reader(),
+                    256,
+                ))
+                .ok()
+            })
+            .map(|status| status.version)
+            .filter(|version| {
+                (1..=64).contains(&version.len())
+                    && version.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+')
+                    })
+            });
+        if let Ok(mut observed) = self.version.lock() {
+            *observed = version;
+        }
     }
 
     pub(super) fn offline_host(&self, host: &str) -> bool {
@@ -156,7 +215,7 @@ impl Config {
             password,
         })
         .map_err(|_| UNAVAILABLE)?;
-        let mut request = self.agent.post(&self.endpoint);
+        let mut request = self.agent.post(&format!("{}/v1/auth", self.origin));
         if action == "observe" {
             request = request.timeout(Duration::from_secs(1));
         }
@@ -505,11 +564,8 @@ mod tests {
         net::{TcpListener, TcpStream},
     };
 
-    fn service_request(
-        listener: &TcpListener,
-        deadline: Instant,
-    ) -> (TcpStream, serde_json::Value) {
-        let mut stream = loop {
+    fn accept_request(listener: &TcpListener, deadline: Instant) -> TcpStream {
+        let stream = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -523,6 +579,14 @@ mod tests {
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
+        stream
+    }
+
+    fn service_request(
+        listener: &TcpListener,
+        deadline: Instant,
+    ) -> (TcpStream, serde_json::Value) {
+        let mut stream = accept_request(listener, deadline);
         let mut reader = BufReader::new(&mut stream);
         let mut length = None;
         loop {
@@ -553,6 +617,54 @@ mod tests {
     }
 
     #[test]
+    fn sidecar_version_uses_keyed_status_with_an_empty_fallback_for_older_sidecars() {
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        backend.set_nonblocking(true).unwrap();
+        let config = Config {
+            host: "offline.example.com".into(),
+            origin: format!("http://{}", backend.local_addr().unwrap()),
+            key: "test-status-key".into(),
+            agent: ureq::builder()
+                .try_proxy_from_env(false)
+                .timeout(Duration::from_secs(3))
+                .build(),
+            version: Mutex::new(None),
+        };
+        let (request_seen, first_request) = mpsc::channel();
+        let (send_version, allow_reply) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                for first in [true, false] {
+                    let mut stream = accept_request(&backend, deadline);
+                    let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+                    assert_eq!(lines.next().as_deref(), Some("GET /v1/status HTTP/1.1"));
+                    let headers: Vec<_> = lines.take_while(|line| !line.is_empty()).collect();
+                    assert!(headers.iter().any(|line| line.split_once(": ").is_some_and(|(name, value)| {
+                        name.eq_ignore_ascii_case("Authorization") && value == "Bearer test-status-key"
+                    })));
+                    if first {
+                        request_seen.send(()).unwrap();
+                        allow_reply.recv_timeout(Duration::from_secs(3)).unwrap();
+                        service_reply(&mut stream, serde_json::json!({"version":"0.1.4"}));
+                    } else {
+                        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    }
+                }
+            });
+            let refresh = scope.spawn(|| config.refresh_sidecar_version(&config.agent));
+            first_request.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(config.sidecar_version(), None);
+            send_version.send(()).unwrap();
+            refresh.join().unwrap();
+            assert_eq!(config.sidecar_version().as_deref(), Some("0.1.4"));
+
+            config.refresh_sidecar_version(&config.agent);
+            assert_eq!(config.sidecar_version(), None);
+        });
+    }
+
+    #[test]
     fn verified_players_receive_a_dismissible_password_dialog_in_play() {
         let play::Clientbound::ShowDialog(play::ShowDialog {
             dialog: play::DialogHolder::Direct(dialog),
@@ -579,9 +691,10 @@ mod tests {
             backend.set_nonblocking(true).unwrap();
             let config = Arc::new(Config {
                 host: "offline.example.com".into(),
-                endpoint: format!("http://{}/v1/auth", backend.local_addr().unwrap()),
+                origin: format!("http://{}", backend.local_addr().unwrap()),
                 key: "test-key".into(),
                 agent: ureq::AgentBuilder::new().build(),
+                version: Mutex::new(None),
             });
             let (retry_seen, retry_received) = mpsc::channel();
             let (reply, released) = mpsc::channel();
@@ -662,11 +775,12 @@ mod tests {
         let backend = TcpListener::bind("127.0.0.1:0").unwrap();
         let auth = Config {
             host: "offline.example.com".into(),
-            endpoint: format!("http://{}/v1/auth", backend.local_addr().unwrap()),
+            origin: format!("http://{}", backend.local_addr().unwrap()),
             key: "test-key".into(),
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(3))
                 .build(),
+            version: Mutex::new(None),
         };
         std::thread::scope(|scope| {
             scope.spawn(move || {
