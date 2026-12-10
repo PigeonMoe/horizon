@@ -96,6 +96,28 @@ impl Hooks for Mod {
             .unwrap();
     }
 
+    fn mod_action_edit(
+        &self,
+        _: &dyn mod_api::Host,
+        event: &mut mod_api::ModActionEditEvent<'_>,
+    ) -> mod_api::Flow {
+        if !matches!(
+            event.topic,
+            "publisher:wasm_edit" | "wasm_fixture:wasm_edit"
+        ) {
+            return mod_api::Flow::Continue;
+        }
+        assert_eq!(event.result_json.as_str(), r#""native""#);
+        match event.context_json {
+            r#""edit""# => {
+                *event.result_json = r#""native then Wasm ⚡""#.into();
+                mod_api::Flow::Continue
+            }
+            r#""cancel""# => mod_api::Flow::Cancel,
+            other => panic!("Unexpected action context {other}"),
+        }
+    }
+
     fn right_click_block(
         &self,
         host: mod_api::HostSide<'_>,
@@ -141,6 +163,7 @@ impl Hooks for Mod {
             mod_api::Command::new("wasmcauldron"),
             mod_api::Command::new("wasmbulkfiles"),
             mod_api::Command::new("wasmbulkfilesnoworld"),
+            mod_api::Command::new("wasmeditaction"),
         ]);
     }
 
@@ -156,6 +179,18 @@ impl Hooks for Mod {
             }
             Some("wasmbulkfilesnoworld") => {
                 bulk_files::no_world(host);
+                return mod_api::Flow::Cancel;
+            }
+            Some("wasmeditaction") => {
+                assert_eq!(
+                    host.edit_mod_action("wasm_fixture:wasm_edit", r#""edit""#, r#""start""#)
+                        .as_deref(),
+                    Some(r#""native then Wasm ⚡""#),
+                );
+                assert_eq!(
+                    host.edit_mod_action("native_edit:wasm_edit", "null", "null"),
+                    None,
+                );
                 return mod_api::Flow::Cancel;
             }
             _ => {}

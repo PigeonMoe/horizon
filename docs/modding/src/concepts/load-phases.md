@@ -148,6 +148,17 @@ no listeners returns `false`. An invalid topic, invalid JSON or unavailable worl
 For a notification after the current hook has returned, use `publish_mod_event`.
 Each `mod_event` listener receives queued notifications in order on a server tick.
 
+When listeners can change an outcome, call `host.edit_mod_action(topic, context_json, proposed_json)`.
+For example, a crafting mod can describe the inputs in the context and put the proposed output
+in a separate JSON document. Each subscribed `mod_action_edit` listener runs synchronously with
+a read-only host and can inspect the context, update `*event.result_json` for subsequent listeners, or
+return `Flow::Cancel`. Listeners run in hook priority order with the usual rules for receiving
+cancelled events. With no listener, the proposed JSON is returned byte for byte. Cancellation,
+an invalid topic, invalid input or final JSON, or an unavailable world returns `None`. The topic
+ownership rule is the same as above, and each JSON document has a 64 KiB limit. The call runs
+before the publisher commits and leaves the notification queue untouched. The publisher validates
+the final result against its own schema before applying it.
+
 ## Settings snapshot limits
 
 Settings snapshots accept regular UTF-8 files only. File and package-directory symlinks,
