@@ -516,16 +516,27 @@ impl Game<'_> {
         else {
             return Ok(Changed);
         };
-        let target = (work.pos[0] >> 4, work.pos[2] >> 4);
-        let dormant = prepared
-            .chunks
-            .iter()
-            .find(|chunk| (chunk.x, chunk.z) == target && !chunk.entities.is_empty());
-        let admit_source = dormant.is_some().then_some(target);
-        let pulse = if let Some(chunk) = dormant {
-            let uuids = dormant_source_root_uuids(&chunk.entities)
-                .ok_or(SavedBlockReadError::Unavailable)?;
+        let uuids = dormant_root_uuids(prepared.chunks.iter().flat_map(|chunk| &chunk.entities))
+            .ok_or(SavedBlockReadError::Unavailable)?;
+        let pulse = if !uuids.is_empty() {
+            // Resolve the pulse against residents before admitting any dormant
+            // mobiles, including those in adjacent columns needed by physics.
+            let target = (work.pos[0] >> 4, work.pos[2] >> 4);
+            let source_on_disk = prepared
+                .chunks
+                .iter()
+                .any(|chunk| (chunk.x, chunk.z) == target);
             let current = |game: &Self| {
+                if !source_on_disk
+                    && !game.matches_live_full_replacement(
+                        work,
+                        carrier,
+                        marker,
+                        Some(server_guard),
+                    )?
+                {
+                    return Ok(false);
+                }
                 game.prepared_source_is_current(work, &prepared, server_guard, &uuids)
             };
             if !current(self)? {
@@ -551,13 +562,10 @@ impl Game<'_> {
             self.prepare_replacement_pulse(work.level, work.pos, effect)?
         };
         let pulsed = matches!(pulse, PreparedPulse::Spent);
-        let result = self.run_prepared_saved_full_columns(
-            work.level,
-            residency,
-            prepared,
-            admit_source,
-            |game| game.replace_owned_full_block(work, carrier, marker, state, effect, pulse),
-        );
+        let result =
+            self.run_prepared_saved_full_columns(work.level, residency, prepared, |game| {
+                game.replace_owned_full_block(work, carrier, marker, state, effect, pulse)
+            });
         if pulsed && result != Ok(Applied) {
             return Ok(PreEffectOnly);
         }
@@ -861,7 +869,7 @@ impl Game<'_> {
         let Some(prepared) = self.prepare_saved_full_columns(pos, residency, accept_saved)? else {
             return Ok(None);
         };
-        self.run_prepared_saved_full_columns(level, residency, prepared, None, apply)
+        self.run_prepared_saved_full_columns(level, residency, prepared, apply)
             .map(Some)
     }
 
@@ -931,7 +939,7 @@ impl Game<'_> {
             }
             if guarded
                 && !chunk.entities.is_empty()
-                && !(residency == Residency::GuardedSourceReplacement && key == target)
+                && residency != Residency::GuardedSourceReplacement
             {
                 return Err(Unavailable);
             }
@@ -952,7 +960,6 @@ impl Game<'_> {
         level: LevelRef,
         residency: Residency,
         prepared: PreparedColumns,
-        admit_source: Option<(i32, i32)>,
         apply: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         let PreparedColumns { save, chunks, .. } = prepared;
@@ -960,7 +967,6 @@ impl Game<'_> {
             return apply(self);
         }
         let guarded = residency.guarded();
-        // Only the guarded source is allowed to admit its saved mobiles here.
         // Refuse explicit save-all during this temporary residency, as during
         // the game's other passes with incomplete entity visibility.
         let _save_pass = horizon_client::join_seq::visibility::PassLease::enter();
@@ -983,10 +989,9 @@ impl Game<'_> {
                 column.initial_ticks = Some(self.saved_full_column_ticks(column.key));
             }
         }
-        if let Some(column) = installed
-            .iter_mut()
-            .find(|column| Some(column.key) == admit_source)
-        {
+        for column in installed.iter_mut().filter(|column| {
+            residency == Residency::GuardedSourceReplacement && !column.entities.is_empty()
+        }) {
             let tags = std::mem::take(&mut column.entities);
             let count = tags.len();
             let mut roots = Vec::with_capacity(count);
@@ -1041,7 +1046,26 @@ impl Game<'_> {
         self.lan_update_streaming();
         let mut retiring = Vec::with_capacity(installed.len());
         let mut relight = HashSet::new();
-        let mut source = None;
+        // A hook can move a root across the boundary between two acquired
+        // columns. Leave the whole set with normal streaming if the identities
+        // in any of its columns can no longer be retired at their original keys.
+        let entity_retirements: Option<Vec<_>> = installed
+            .iter()
+            .filter_map(|column| {
+                column
+                    .admitted
+                    .as_ref()
+                    .map(|admitted| (column.key, admitted))
+            })
+            .map(|(key, admitted)| {
+                if self.streaming.owns_full_column(key)
+                    || self.world.block_entities.defers_retirement()
+                {
+                    return None;
+                }
+                self.prepare_saved_source_retirement(key, admitted)
+            })
+            .collect();
         for column in installed {
             let key = column.key;
             let guarded = column.initial_ticks.is_some();
@@ -1073,13 +1097,10 @@ impl Game<'_> {
                 if !column.entities.is_empty() {
                     self.world.queue_entity_nbt(key, column.entities);
                 }
-            } else if let Some(admitted) = &column.admitted {
-                if let Some(retirement) = self.prepare_saved_source_retirement(key, admitted) {
-                    source = Some(retirement);
+            } else if column.admitted.is_some() {
+                if entity_retirements.is_some() {
                     retiring.push(column);
                 }
-                // A moved or rejected row belongs to ordinary residency.
-                // Its old entity-region data is not ours to overwrite.
             } else if self.saved_full_column_has_entities(level, key) {
                 if !column.entities.is_empty() {
                     self.world.queue_entity_nbt(key, column.entities);
@@ -1125,8 +1146,8 @@ impl Game<'_> {
             }
         }
 
-        let mut saved_source = None;
-        if let Some(source) = source {
+        let mut saved_entities = Vec::new();
+        for source in entity_retirements.unwrap_or_default() {
             let count = source.entities.len();
             if let Err(error) = self
                 .save
@@ -1143,7 +1164,7 @@ impl Game<'_> {
                 );
                 return Err(ReadFailed);
             }
-            saved_source = Some((source.key, count, source.passengers));
+            saved_entities.push((source.key, count, source.passengers));
         }
         let count = retiring.len();
         let unloaded: Vec<_> = retiring
@@ -1153,15 +1174,15 @@ impl Game<'_> {
                     .retire_saved_full_column(&mut self.world, column.key)
             })
             .collect();
-        let saved_source = saved_source
-            .filter(|(key, _, _)| unloaded.iter().any(|chunk| (chunk.x, chunk.z) == *key));
-        if let Some((key, _, passengers)) = &saved_source {
+        saved_entities
+            .retain(|(key, _, _)| unloaded.iter().any(|chunk| (chunk.x, chunk.z) == *key));
+        for (key, _, passengers) in &saved_entities {
             // State was accepted before retiring. Detach the mobiles before
             // the unload listeners can move or change the saved rows.
             self.remove_saved_full_source_entities(*key, passengers);
         }
         self.native_chunks_unloaded(&unloaded);
-        if let Some(((x, z), count, _)) = saved_source {
+        for ((x, z), count, _) in saved_entities {
             self.native_entities_unload(self.dim.id(), [x, z], count);
         }
         for chunk in &unloaded {
@@ -1250,7 +1271,7 @@ fn horizontal_neighbours(x: i32, z: i32) -> [(i32, i32); 4] {
     [(x - 1, z), (x + 1, z), (x, z - 1), (x, z + 1)]
 }
 
-fn dormant_source_root_uuids(rows: &[Tag]) -> Option<HashSet<[i32; 4]>> {
+fn dormant_root_uuids<'a>(rows: impl Iterator<Item = &'a Tag>) -> Option<HashSet<[i32; 4]>> {
     let mut identities = HashSet::new();
     for row in rows {
         // Scoped retirement currently proves identities for roots only.
@@ -2506,6 +2527,40 @@ mod tests {
             }
         }
 
+        fn entities_load(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut mod_api::EntitiesLoadEvent<'_>,
+        ) {
+            assert_eq!(event.count, 1);
+            let entity = host
+                .entity_by_uuid(source_entity_uuid(event.chunk))
+                .unwrap();
+            let witness = mod_api::Identifier::parse("saved_full_action:entity_witness").unwrap();
+            let value = mod_api::Compound::from([("stamp".into(), Tag::Int(63))]);
+            put_action_attachment(host, mod_api::Holder::Entity(entity.id()), &witness, value);
+            self.events
+                .lock()
+                .unwrap()
+                .push(("entities-load", event.chunk));
+        }
+
+        fn entities_unload(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut mod_api::EntitiesUnloadEvent<'_>,
+        ) {
+            assert_eq!(event.count, 1);
+            assert!(
+                host.entity_by_uuid(source_entity_uuid(event.chunk))
+                    .is_none()
+            );
+            self.events
+                .lock()
+                .unwrap()
+                .push(("entities-unload", event.chunk));
+        }
+
         fn chunk_unload(&self, _: &mut dyn ServerHost, event: &mut ChunkUnloadEvent<'_>) {
             self.events.lock().unwrap().push(("unload", event.chunk));
         }
@@ -2546,6 +2601,7 @@ mod tests {
         const MISSING: [i32; 2] = [970, -500];
         const STALE: [i32; 2] = [974, -504];
         const TICK_ONLY: [i32; 2] = [978, -508];
+        const DUPLICATE: [i32; 2] = [1010, -540];
         let east = |[x, z]: [i32; 2]| -> [i32; 2] { [x + 1, z] };
         let events = Events::default();
         let mods = vec![ModEntry::new(
@@ -2589,6 +2645,7 @@ mod tests {
                 };
                 for col in [
                     WET_TWIN, DRY_TWIN, COLD_WET, LIVE_WET, COLD_DRY, MISSING, STALE, TICK_ONLY,
+                    DUPLICATE,
                 ] {
                     let edge = edge_position(col);
                     write_owned_source(game, edge, 11);
@@ -2626,6 +2683,21 @@ mod tests {
                             .unwrap();
                     }
                 }
+                for col in [COLD_DRY, east(COLD_DRY), east(LIVE_WET)] {
+                    game.save
+                        .save_entities(vec![((col[0], col[1]), vec![source_entity_tag(col)])])
+                        .unwrap();
+                }
+                let duplicate_row = source_entity_tag(DUPLICATE);
+                game.save
+                    .save_entities(vec![
+                        ((DUPLICATE[0], DUPLICATE[1]), vec![duplicate_row.clone()]),
+                        (
+                            (east(DUPLICATE)[0], east(DUPLICATE)[1]),
+                            vec![duplicate_row.clone()],
+                        ),
+                    ])
+                    .unwrap();
                 for col in [WET_TWIN, east(WET_TWIN), DRY_TWIN, east(DRY_TWIN), LIVE_WET] {
                     let chunk = load(game, col);
                     game.streaming
@@ -2667,20 +2739,29 @@ mod tests {
                     (
                         LIVE_WET,
                         Ok(Applied),
-                        vec![("load", east(LIVE_WET)), ("obsidian", LIVE_WET)],
+                        vec![
+                            ("load", east(LIVE_WET)),
+                            ("entities-load", east(LIVE_WET)),
+                            ("obsidian", LIVE_WET),
+                        ],
                     ),
                     (
                         COLD_DRY,
                         Ok(Applied),
                         vec![
                             ("load", COLD_DRY),
+                            ("entities-load", COLD_DRY),
                             ("load", east(COLD_DRY)),
+                            ("entities-load", east(COLD_DRY)),
                             ("lava", COLD_DRY),
                             ("unload", COLD_DRY),
                             ("unload", east(COLD_DRY)),
+                            ("entities-unload", COLD_DRY),
+                            ("entities-unload", east(COLD_DRY)),
                         ],
                     ),
                     (MISSING, Err(SavedBlockReadError::Unavailable), vec![]),
+                    (DUPLICATE, Err(SavedBlockReadError::Unavailable), vec![]),
                     (
                         STALE,
                         Ok(Changed),
@@ -2772,7 +2853,35 @@ mod tests {
                 }
                 let dry_twin =
                     game.with_entities(game.world.chunks.get(&(DRY_TWIN[0], DRY_TWIN[1])));
+                for col in [DUPLICATE, east(DUPLICATE)] {
+                    assert!(!level.is_loaded(game, pos(col)));
+                    assert_eq!(
+                        load(game, col).entities.as_slice(),
+                        std::slice::from_ref(&duplicate_row)
+                    );
+                }
                 let cold_dry = load(game, COLD_DRY);
+                assert!(
+                    game.entity_by_uuid(source_entity_uuid(east(LIVE_WET)))
+                        .is_some()
+                );
+                for col in [COLD_DRY, east(COLD_DRY)] {
+                    assert!(game.entity_by_uuid(source_entity_uuid(col)).is_none());
+                    assert!(!level.is_loaded(game, pos(col)));
+                    let saved = load(game, col);
+                    let [entity] = saved.entities.as_slice() else {
+                        panic!("one persisted pig expected for {col:?}");
+                    };
+                    assert_eq!(entity_nbt::uuid(entity), Some(source_entity_words(col)));
+                    assert_eq!(entity.get("Age"), Some(&Tag::Int(-160)));
+                    let stamp = entity
+                        .get(horizon_mod_runtime::attachments::ATTACHMENTS_KEY)
+                        .and_then(|v| v.get("saved_full_action"))
+                        .and_then(|v| v.get("entity_witness"))
+                        .and_then(|v| v.get("value"))
+                        .and_then(|v| v.get("stamp"));
+                    assert_eq!(stamp, Some(&Tag::Int(63)));
+                }
                 assert!(!cold_dry.light_loaded);
                 assert!(!load(game, east(COLD_DRY)).light_loaded);
                 assert!(load(game, tick_col).saved.unwrap().fluid_ticks.iter().any(
