@@ -1071,8 +1071,7 @@ impl Game<'_> {
         *USER_CACHE.lock().unwrap() = Some(cache);
         // Services.create: the services' public keys, fetched in the
         // background (they check players' chat keys).
-        let pigeon_auth =
-            horizon_client::lan::pigeon_auth::Config::from_env(props.online_mode)?.map(Arc::new);
+        let pigeon_auth = horizon_client::lan::pigeon_auth::Config::from_env(props.online_mode)?;
         let secure_chat = Arc::new(horizon_client::lan::SecureChat::new(
             props.enforce_secure_profile && props.online_mode && pigeon_auth.is_none(),
             || {

@@ -64,7 +64,7 @@ impl Game<'_> {
                 _ if request.line.trim() == "server-mods" => server_mods(
                     self.lan
                         .as_ref()
-                        .is_some_and(|host| host.hub.lan.shared.config.pigeon_auth.is_some()),
+                        .and_then(|host| host.hub.lan.shared.config.pigeon_auth.as_deref()),
                 ),
                 // A proxy reading whether it may send players here (transfer.rs).
                 _ if request.line.trim() == "transfer-status" => self.transfer_status(),
@@ -197,14 +197,18 @@ impl Game<'_> {
 }
 
 /// Reads the same package inventory as registration and the runtime Host.
-fn server_mods(pigeon_auth: bool) -> Value {
-    use horizon_client::lan::pigeon_auth::{MOD_ID, VERSION};
+fn server_mods(pigeon_auth: Option<&horizon_client::lan::pigeon_auth::Config>) -> Value {
+    use horizon_client::lan::pigeon_auth::MOD_ID;
     let mut mods: Vec<_> = mod_api::__private::loaded_mods()
         .iter()
         .map(|package| json!({ "id": package.id(), "version": package.version() }))
         .collect();
-    if pigeon_auth && !mods.iter().any(|row| row["id"] == MOD_ID) {
-        mods.push(json!({ "id": MOD_ID, "version": VERSION }));
+    if let Some(config) = pigeon_auth
+        && !mods.iter().any(|row| row["id"] == MOD_ID)
+    {
+        // Keep a string on the control wire for supervisors with the older schema.
+        let version = config.sidecar_version().unwrap_or_default();
+        mods.push(json!({ "id": MOD_ID, "version": version }));
     }
     json!({ "mods": mods })
 }
@@ -236,7 +240,7 @@ mod tests {
     fn server_mods_uses_canonical_inventory_order() {
         mod_platform::__private::with_test_packages(&["second", "first"], || {
             assert_eq!(
-                server_mods(false),
+                server_mods(None),
                 json!({"mods": [
                     {"id": "second", "version": "1"},
                     {"id": "first", "version": "1"},
@@ -244,7 +248,7 @@ mod tests {
             );
         });
         mod_platform::__private::with_test_packages(&[], || {
-            assert_eq!(server_mods(false), json!({"mods": []}));
+            assert_eq!(server_mods(None), json!({"mods": []}));
         });
     }
 

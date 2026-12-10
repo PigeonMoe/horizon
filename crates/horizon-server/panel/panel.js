@@ -662,7 +662,7 @@ async function refreshPlugins() {
           h("b", {}, card ? card.title : id),
           card && h("small", {}, card.description ? `${id} · ${card.description}` : id),
         ),
-        h("span", { class: "row-side" }, version),
+        version && h("span", { class: "row-side" }, version),
         card && h("span", { class: "row-actions" },
           card.config && button(t("Edit settings"), () => openPluginSettings(id, card), { kind: "primary" }),
           card.actions.map((action) => button(action.label, () => pluginAction(id, card.title, action), { kind: "ghost" })),
