@@ -618,3 +618,24 @@ pub mod ingredient_parser;
 pub mod points;
 
 include!(concat!(env!("OUT_DIR"), "/mod_api_exports_private.rs"));
+
+/// Engine-to-platform permission service boundary for one logical server.
+///
+/// The game owns the instance. Only the platform constructs it and owns the mod callbacks.
+pub trait ServerPermissions: Send {
+    /// Resolve a named permission against this server.
+    fn query(
+        &self,
+        host: &dyn ServerHost,
+        node: &PermissionKey,
+        target: PermissionTarget,
+        contexts: &PermissionContexts,
+    ) -> Result<PermissionValue, PermissionQueryError>;
+}
+
+/// Construct a logical server's service using the two ordered game dispatchers.
+pub type OpenServerPermissions = fn(
+    Option<&str>,
+    &dyn Fn() -> Vec<Answered<PermissionPolicyRegistration>>,
+    &dyn Fn() -> Vec<Answered<PermissionNodeRegistration>>,
+) -> Result<Box<dyn ServerPermissions>, String>;

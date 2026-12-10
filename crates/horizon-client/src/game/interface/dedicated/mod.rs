@@ -1161,13 +1161,13 @@ impl Game<'_> {
         )?)?;
         *startup_began = true;
         self.native_server_about_to_start(true);
-        self.native_server_starting(true);
         self.native_lifecycle_open_started();
         // The registries the server sends are read while the world prepares.
         let sync = super::lan::sync::preload_sync_data(&self.res.core.item_data);
         // `finish_open_world` loads the data packs, which admits the reloadable registries (WorldLoader)
         // before the server listens or reports Ready.
         self.finish_open_world(prepared)?;
+        self.server_levels_loaded(true, std::path::Path::new("server.toml"))?;
         if new_world {
             self.level.hardcore = props.hardcore;
         }

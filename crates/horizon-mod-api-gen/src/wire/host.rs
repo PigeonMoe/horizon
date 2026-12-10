@@ -312,6 +312,21 @@ fn fallback(
     reason: Option<&str>,
     isolate: bool,
 ) -> String {
+    // Losing a gather callback can turn a configured policy into an apparently
+    // unknown policy. The platform catches this unwind and refuses the open.
+    if m.owner == "Hooks"
+        && matches!(
+            m.name.as_str(),
+            "permission_gather_handlers" | "permission_gather_nodes"
+        )
+    {
+        return match reason {
+            Some(reason) => {
+                format!("panic!(\"permission gather refused or trapped: {{}}\", {reason})")
+            }
+            None => "panic!(\"permission gather refused or trapped\")".into(),
+        };
+    }
     if m.owner == "IPayloadHandler" && m.name == "handle" {
         return match reason {
             Some(reason) => format!("Err(mod_api::PayloadHandleError::Failed(format!(\"wasm call refused or trapped: {{}}\", {reason})))"),

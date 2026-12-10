@@ -90,6 +90,10 @@ impl Game<'_> {
                 }
             }
         }
+        let permissions = self.permission_service.take();
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(permissions))) {
+            remember_shutdown(&mut failure, shutdown_panic(payload.as_ref()));
+        }
         if let Err(payload) =
             catch_unwind(AssertUnwindSafe(|| self.native_server_stopped(dedicated)))
         {

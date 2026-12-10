@@ -1,6 +1,6 @@
 //! Set-once platform services used by the engine during load and profiler commands.
 use mod_vocab::{
-    __private::{RegistrationData, RuleSchema},
+    __private::{OpenServerPermissions, RegistrationData, RuleSchema},
     DimensionSettings, ModEntry, PackageInfo,
 };
 use std::sync::OnceLock;
@@ -11,6 +11,7 @@ pub struct Platform {
     pub install_registration_data: fn(RegistrationData),
     pub install_parts:
         fn(&[ModEntry], &RuleSchema<'_>, fn(&DimensionSettings) -> bool) -> Result<(), Vec<String>>,
+    pub open_permissions: OpenServerPermissions,
     pub profiler_is_enabled: fn() -> bool,
     pub profiler_start: fn() -> bool,
     pub profiler_stop: fn(),
@@ -57,6 +58,7 @@ mod tests {
             install_packages: |_, _| {},
             install_registration_data: |_| {},
             install_parts: |_, _, _| Ok(()),
+            open_permissions: |_, _, _| Err("test platform has no permission service".into()),
             profiler_is_enabled: || false,
             profiler_start: || true,
             profiler_stop: || {},

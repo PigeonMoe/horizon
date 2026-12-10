@@ -20,6 +20,17 @@ pub trait PlayersHost {
 /// The server host's methods of the `players` area, implemented by the game and reached through [`ServerHost`].
 #[horizon_mod_api_macros::host_area]
 pub trait PlayersServerHost {
+    /// Query the logical server's exact typed node. Before permission collection
+    /// completes, and after shutdown, the service returns an unavailable error.
+    /// Prefer [`PermissionNode::query`] when the value type is known to the caller.
+    #[access(Metadata)]
+    fn permission_value(
+        &self,
+        node: &PermissionKey,
+        target: PermissionTarget,
+        contexts: &PermissionContexts,
+    ) -> Result<PermissionValue, PermissionQueryError>;
+
     /// The current source hand-over id. A durable source fence remains even
     /// when the owner is offline. A held arrival has no source hand-over.
     /// Check this before writing owner-keyed data on someone else's behalf,

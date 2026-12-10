@@ -19,6 +19,7 @@ pub fn main_with(
         install_packages: mod_api::__private::install_packages,
         install_registration_data: mod_api::__private::install_registration_data,
         install_parts: mod_api::__private::install_parts,
+        open_permissions: mod_api::__private::permission_service::open_gathered,
         profiler_is_enabled: mod_api::__private::profiler::is_enabled,
         profiler_start: mod_api::__private::profiler::start,
         profiler_stop: mod_api::__private::profiler::stop,

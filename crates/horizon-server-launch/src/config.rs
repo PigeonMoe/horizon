@@ -64,6 +64,10 @@ restart_on_crash = true      # start the game again when it crashes
 low_memory = false           # true: no transparent huge pages, ~60 MB less idle for ~1 % more tick time
 parallel_tick = false        # true: the server tick shares its work among helper threads (docs/hosting.md)
 
+# Select a named permission policy registered by a server mod.
+# [permissions]
+# handler = "example.policy"
+
 [backups]
 every = "6h"                 # automatic backups while the server runs: 30m, 6h, 1d...; "0" turns them off
 keep = 12                    # automatic backups kept (backups made by hand are never deleted)
@@ -190,11 +194,25 @@ pub const TYPED: [(&str, &str, &str); 21] = [
     ("world", "hardcore", "hardcore"),
 ];
 
+/// The optional named policy for this logical dedicated server.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Permissions {
+    pub handler: Option<String>,
+}
+impl Permissions {
+    fn is_default(&self) -> bool {
+        self.handler.is_none()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub server: Server,
+    #[serde(default, skip_serializing_if = "Permissions::is_default")]
+    pub permissions: Permissions,
     #[serde(default)]
     pub world: World,
     #[serde(default)]
@@ -833,6 +851,9 @@ impl Config {
                 w.name
             ));
         }
+        if self.permissions.handler.as_deref() == Some("") {
+            return Err("permissions.handler must be a nonempty string".into());
+        }
         self.backups.interval()?;
         self.panel.address()?;
         self.panel.public_origin()?;
@@ -1033,6 +1054,7 @@ pub fn render(config: &Config) -> String {
     }
     let mut text = doc.to_string();
     for section in [
+        "permissions",
         "anticheat",
         "chat_filter",
         "missing_mods",
@@ -1336,6 +1358,15 @@ keep = {keep}
         ] {
             assert!(Config::parse(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn configured_permission_handler_survives_server_config_render() {
+        let config = Config::parse("[permissions]\nhandler = \"garden.policy\"\n").unwrap();
+        assert_eq!(config.permissions.handler.as_deref(), Some("garden.policy"));
+        assert_eq!(Config::parse(&render(&config)).unwrap(), config);
+        assert!(Config::parse("[permissions]\nhandler = \"\"\n").is_err());
+        assert_eq!(Config::parse(TEMPLATE).unwrap().permissions.handler, None);
     }
 
     #[test]

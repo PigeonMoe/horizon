@@ -1302,6 +1302,7 @@ struct Game<'a> {
     /// reads see ready tables, and is not this marker: a final save before the
     /// prepared `Level` is installed would replace the world with placeholder state.
     world_adopted: bool,
+    permission_service: Option<Box<dyn mod_api::__private::ServerPermissions>>,
     audio: Audio,
     /// The side, registries and mod settings of this game's resource generation, which
     /// its menus lend to the hooks they fire inside a loop; rebuilt by `refresh_loop_context`.
@@ -10936,6 +10937,7 @@ impl<'a> Game<'a> {
             player_autosaves: Default::default(),
             session_lock: None,
             world_adopted: false,
+            permission_service: None,
             audio,
             loop_context: Arc::new(res.core.item_data.context().loop_context(loop_side, [])),
             setting_overrides: Default::default(),
