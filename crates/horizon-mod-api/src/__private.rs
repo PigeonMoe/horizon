@@ -42,3 +42,8 @@ pub use crate::equip_reads::{
     cached_equip_hand_item, cached_equip_health, cached_equip_kind, cached_equip_living,
     cached_equip_max_health, cached_equip_position, enter_equip_reads,
 };
+
+/// Platform implementation of the logical server's named permission service.
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "permission_service.rs"]
+pub mod permission_service;
