@@ -375,6 +375,88 @@ fn player_lit_tnt_as_the_source_credits_the_player_with_the_kill() {
 
 #[test]
 #[ignore = "daily"]
+fn a_mob_blast_checks_claim_protection_only_after_the_hurt_cooldown() {
+    use crate::game::{entity::damage_level_of, native_guest_turn_tests::with_guests};
+    use horizon_client::mobs::{Damage, DamageKind};
+
+    struct ProtectPig(Arc<Mutex<Vec<u128>>>);
+
+    #[mod_api::__subscriptions]
+    impl Hooks for ProtectPig {
+        fn entity_damage_target_pre(
+            &self,
+            _: &mut dyn LevelRandomHost,
+            event: &mut mod_api::EntityDamageTargetPreEvent<'_>,
+        ) -> Flow {
+            if event.target_kind != "minecraft:pig" {
+                return Flow::Continue;
+            }
+            assert!(event.alive_kind);
+            let player = event.player.expect("the TNT is owned by a guest");
+            self.0.lock().unwrap().push(player.uuid);
+            Flow::Cancel
+        }
+    }
+
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let mods = vec![ModEntry::new(
+        "protect-pig",
+        Box::new(ProtectPig(heard.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_guests(|game| {
+            floor(game);
+            game.next_entity = 100;
+            mob(game, 41, "minecraft:pig", Vec3::new(6.0, 80.0, 4.5), 10.0);
+            let pig = &mut game.mobs[0];
+            assert!(pig.damage(damage_level_of!(game), 4.0, Damage::of(DamageKind::Generic)));
+            assert_eq!(
+                (pig.health, pig.last_hurt, pig.invulnerable),
+                (6.0, 4.0, 20)
+            );
+            pig.velocity = Vec3::ZERO;
+
+            game.add_primed_tnt(
+                BlockPos::new(4, 80, 4),
+                0.0,
+                80,
+                Some(Who::Player),
+                Some(12),
+            );
+            let source = game.entity(game.tnts.last().unwrap().id).unwrap();
+            let blast = |radius| Blast {
+                source: Some(source),
+                interaction: ExplosionInteraction::None,
+                ..Blast::at([4.5, 80.0, 4.5], radius)
+            };
+
+            // This blast reaches the pig, but adds no damage to the prior hit.
+            explode(game, Via::Native, blast(1.0), Ok(()));
+            let pig = &game.mobs[0];
+            assert!(heard.lock().unwrap().is_empty());
+            assert_eq!(
+                (pig.health, pig.last_hurt, pig.invulnerable),
+                (6.0, 4.0, 20)
+            );
+            let pushed = pig.velocity;
+            assert!(pushed.x > 0.0);
+
+            // The stronger hit reaches protection. Its veto stops both damage and blast push.
+            explode(game, Via::Native, blast(4.0), Ok(()));
+            let pig = &game.mobs[0];
+            assert_eq!(*heard.lock().unwrap(), [12]);
+            assert_eq!(
+                (pig.health, pig.last_hurt, pig.invulnerable),
+                (6.0, 4.0, 20)
+            );
+            assert_eq!(pig.velocity, pushed);
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn unowned_tnt_as_the_source_credits_no_one() {
     kills(
         "unowned_tnt_as_the_source_credits_no_one",
