@@ -38,6 +38,13 @@ pub trait PlayersServerHost {
     #[access(WorldOnly)]
     fn player_frozen_handover(&self, owner: u128) -> Option<u128>;
 
+    /// Whether this real connection was expected by the transfer coordinator and
+    /// this backend requires the calling mod's exact section and schema. Available
+    /// during `player_login`, before placement. This does not authorize interaction:
+    /// the player must still be placed and the new generation committed.
+    #[access(WorldOnly)]
+    fn player_expects_transfer_profile(&self, owner: u128, id: &Identifier, schema: u32) -> bool;
+
     /// The committed generation of the calling mod's profile section, for a live
     /// or offline owner in this world. `Ok(None)` means there is no committed
     /// section. An unreadable, held, frozen or released owner reports an error.

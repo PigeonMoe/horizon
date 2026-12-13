@@ -198,6 +198,8 @@ pub struct FakeHost {
     pub players: FakePlayers,
     /// Source hand-overs that currently freeze a player's state.
     pub frozen_player_handovers: BTreeMap<u128, u128>,
+    /// Section versions the coordinator expects on this player's connection.
+    pub expected_transfer_profiles: BTreeMap<(u128, crate::Identifier), u32>,
     /// Committed owner profiles keyed by owner and namespaced section ID.
     pub transfer_profiles: BTreeMap<(u128, crate::Identifier), (u128, Vec<u8>)>,
     /// Refusals the active profile store reports before exposing an owner's state.
@@ -340,6 +342,15 @@ impl crate::prelude::PlayersHost for FakeHost {
 impl crate::prelude::PlayersServerHost for FakeHost {
     fn player_frozen_handover(&self, owner: u128) -> Option<u128> {
         self.frozen_player_handovers.get(&owner).copied()
+    }
+
+    fn player_expects_transfer_profile(
+        &self,
+        owner: u128,
+        id: &crate::Identifier,
+        schema: u32,
+    ) -> bool {
+        self.expected_transfer_profiles.get(&(owner, id.clone())) == Some(&schema)
     }
 
     fn player_transfer_profile_generation(

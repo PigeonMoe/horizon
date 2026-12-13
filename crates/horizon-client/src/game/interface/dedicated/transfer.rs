@@ -1255,6 +1255,61 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn expected_transfer_profile_checks_current_connection_owner_and_schema() {
+        use horizon_core::identifier::Identifier;
+        use mod_api::{
+            ServerHost,
+            content::crash::{ModCall, enter_native_mod},
+        };
+
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let owner = 12;
+            let id = Identifier::parse_namespaced("slimefun:profile").unwrap();
+            let foreign = Identifier::parse_namespaced("other:profile").unwrap();
+            let query = |host: &dyn ServerHost| host.player_expects_transfer_profile(owner, &id, 1);
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            let index = hub.guests.connection_index(owner as u32).unwrap();
+            hub.guests.update(index, |guest| {
+                guest.expected = true;
+                guest.held = false;
+                guest.placed = false;
+            });
+            {
+                let _scope = enter_native_mod(ModCall {
+                    id: "slimefun",
+                    hook: "player_login",
+                    part: None,
+                });
+                assert!(!query(game));
+            }
+            let settings = arrivals::Settings {
+                required_profiles: [(id.clone(), 1), (foreign.clone(), 1)].into(),
+                ..Default::default()
+            };
+            game.lan.as_mut().unwrap().hub.transfers = Some(arrivals::Transfers::new(settings));
+            assert!(!query(game));
+            let _scope = enter_native_mod(ModCall {
+                id: "slimefun",
+                hook: "player_login",
+                part: None,
+            });
+            assert!(query(game));
+            let host: &dyn ServerHost = game;
+            assert!(!host.player_expects_transfer_profile(owner, &id, 2));
+            assert!(!host.player_expects_transfer_profile(owner, &foreign, 1));
+            assert!(!host.player_expects_transfer_profile(999, &id, 1));
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(index, |guest| guest.expected = false);
+            assert!(!query(game));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn staged_profiles_activate_only_with_the_durable_player_file() {
         use horizon_client::lan::{import, playerdata};
         use horizon_client::save::read_dat;

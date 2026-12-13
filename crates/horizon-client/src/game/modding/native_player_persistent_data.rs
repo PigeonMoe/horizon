@@ -98,6 +98,28 @@ impl Game<'_> {
             .transpose()
     }
 
+    pub(super) fn player_expects_transfer_profile(
+        &self,
+        owner: u128,
+        id: &Identifier,
+        schema: u32,
+    ) -> bool {
+        // At player_login the guest is already registered, but neither the held
+        // flag nor the incoming profile exists. Never trust a previous save here.
+        self.is_logical_server()
+            && self.native_lifecycle.epoch().is_some()
+            && mod_api::content::crash::current_native_mod() == Some(id.namespace())
+            && self.lan.as_ref().is_some_and(|host| {
+                host.hub.transfers.as_ref().is_some_and(|transfer| {
+                    transfer.settings.required_profiles.get(id) == Some(&schema)
+                }) && host
+                    .hub
+                    .guests
+                    .iter()
+                    .any(|guest| guest.uuid == owner && !guest.is_fake() && guest.expected)
+            })
+    }
+
     pub(super) fn player_transfer_profile_generation(
         &self,
         owner: u128,
