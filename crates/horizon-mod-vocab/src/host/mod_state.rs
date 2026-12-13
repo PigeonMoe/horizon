@@ -98,6 +98,14 @@ pub trait ModStateServerHost {
         proposed_json: &str,
     ) -> Option<String>;
     /// Side: server.
+    /// Delivers 1 to 32 notifications to read-only `Hooks::mod_event` listeners before
+    /// returning. Topics and payloads correspond by index and must have equal lengths.
+    /// Validates the entire batch with the same topic, JSON and server checks as
+    /// `publish_mod_event`. On validation failure returns false without delivering any.
+    /// Delivery follows slice order, independently of the deferred notification queue.
+    #[access(WorldOnly)]
+    fn notify_mod_events(&mut self, topics: &[&str], payloads_json: &[&str]) -> bool;
+    /// Side: server.
     /// Queues a notification for `Hooks::mod_event` on this ready server. The topic is a
     /// resource identifier in the calling mod's namespace, at most 128 UTF-8 bytes. The
     /// payload must be valid JSON and at most 64 KiB. Returns false if the call is outside the

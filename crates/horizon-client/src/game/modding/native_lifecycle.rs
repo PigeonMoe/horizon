@@ -386,6 +386,26 @@ impl Game<'_> {
         (!cancel && Self::valid_mod_payload(&result)).then_some(result)
     }
 
+    pub(in crate::game) fn notify_mod_events(
+        &mut self,
+        topics: &[&str],
+        payloads_json: &[&str],
+    ) -> bool {
+        if !(1..=MOD_EVENT_TICK_BUDGET).contains(&topics.len())
+            || topics.len() != payloads_json.len()
+            || !topics
+                .iter()
+                .zip(payloads_json)
+                .all(|(topic, json)| self.valid_mod_event(topic, json))
+        {
+            return false;
+        }
+        for (topic, json) in topics.iter().zip(payloads_json) {
+            self.native_mod_event(topic, json);
+        }
+        true
+    }
+
     pub(in crate::game) fn publish_mod_event(&mut self, topic: &str, payload_json: &str) -> bool {
         if self.native_lifecycle.mod_events.len() >= MOD_EVENT_QUEUE_CAPACITY
             || !self.valid_mod_event(topic, payload_json)
@@ -652,6 +672,100 @@ mod tests {
                 assert_eq!(*decisions.lock().unwrap(), [false, true, true, true]);
                 assert_eq!(*seen.lock().unwrap(), ["true", "false"]);
                 assert!(game.native_lifecycle.mod_events.is_empty());
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn notify_mod_events_validates_the_whole_batch_before_synchronous_delivery() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use mod_api::{Hooks, Host, ModEntry, ServerHost, ServerModEvent, ServerTickEvent};
+        use std::sync::{Arc, Mutex};
+
+        const LEAVE: &str = "publisher:leave";
+        const ENTER: &str = "publisher:enter";
+        const QUEUED: &str = "publisher:deferred";
+
+        #[derive(Clone, Default)]
+        struct Trace {
+            received: Arc<Mutex<Vec<String>>>,
+        }
+
+        struct Publisher(Trace);
+        #[mod_api::__subscriptions]
+        impl Hooks for Publisher {
+            fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
+                if !matches!(event.phase, ServerTickPhase::ServerTickEnd { .. }) {
+                    return;
+                }
+                assert!(!host.notify_mod_events(&[], &[]));
+                assert!(!host.notify_mod_events(&[LEAVE], &[]));
+                assert!(!host.notify_mod_events(&[LEAVE], &["1", "2"]));
+                assert!(!host.notify_mod_events(&[LEAVE, "listener:enter"], &["1", "2"]));
+                assert!(!host.notify_mod_events(&[LEAVE, ENTER], &["1", "null trailing"]));
+                let too_large = " ".repeat(MOD_EVENT_MAX_PAYLOAD_BYTES) + "0";
+                assert!(!host.notify_mod_events(&[LEAVE, ENTER], &["1", &too_large]));
+                assert!(!host.notify_mod_events(&[ENTER; 33], &["null"; 33]));
+                assert!(self.0.received.lock().unwrap().is_empty());
+
+                let mut queued = 0;
+                for pending in [
+                    MOD_EVENT_TICK_BUDGET - 1,
+                    MOD_EVENT_QUEUE_CAPACITY - 1,
+                    MOD_EVENT_QUEUE_CAPACITY,
+                ] {
+                    for i in queued..pending {
+                        assert!(host.publish_mod_event(QUEUED, &i.to_string()));
+                    }
+                    queued = pending;
+                    assert!(host.notify_mod_events(&[LEAVE, ENTER], &["1", "2"]));
+                    assert_eq!(
+                        std::mem::take(&mut *self.0.received.lock().unwrap()),
+                        ["publisher:leave 1", "publisher:enter 2"]
+                    );
+                }
+                assert!(!host.publish_mod_event(QUEUED, "null"));
+                assert!(host.notify_mod_events(&[LEAVE; 32], &["true"; 32]));
+                assert_eq!(self.0.received.lock().unwrap().len(), 32);
+                self.0.received.lock().unwrap().clear();
+            }
+        }
+
+        #[mod_api::__subscriptions]
+        impl Hooks for Trace {
+            fn mod_event(&self, _: &dyn Host, event: &ServerModEvent<'_>) {
+                self.received
+                    .lock()
+                    .unwrap()
+                    .push(format!("{} {}", event.topic, event.payload_json));
+            }
+        }
+
+        let trace = Trace::default();
+        let mods = vec![
+            ModEntry::new("publisher", Box::new(Publisher(trace.clone()))),
+            ModEntry::new("listener", Box::new(trace.clone())),
+        ]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                let _phase =
+                    mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+                game.native_lifecycle.world_open_ready().unwrap();
+                assert!(!game.notify_mod_events(&[ENTER], &["1"]));
+                game.native_lifecycle_server_tick_start(true);
+                game.native_lifecycle_server_tick_end(false);
+                assert_eq!(
+                    *trace.received.lock().unwrap(),
+                    (0..MOD_EVENT_TICK_BUDGET)
+                        .map(|i| format!("{QUEUED} {i}"))
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    game.native_lifecycle.mod_events.len(),
+                    MOD_EVENT_QUEUE_CAPACITY - MOD_EVENT_TICK_BUDGET
+                );
             });
         });
     }

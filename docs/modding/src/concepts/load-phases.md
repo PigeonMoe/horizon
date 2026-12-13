@@ -145,6 +145,15 @@ causes the publisher's call to return `true` before it continues. A valid reques
 no listeners returns `false`. An invalid topic, invalid JSON or unavailable world returns
 `true`. The limits are 128 UTF-8 bytes for the topic and 64 KiB for the JSON payload.
 
+For ordered notifications that belong to the same change, use
+`host.notify_mod_events(&["claims:leave", "claims:enter"], &[leaving, entering])`.
+The server checks every topic and JSON document before calling any read-only
+`mod_event` listeners. Both slices must have the same length, from 1 to 32. The
+namespace and size limits above apply to each pair. Invalid batches return
+`false` without delivering any events. Valid batches run synchronously in slice
+order, even when the deferred queue is full. Release locks used by listeners
+before calling this method.
+
 For a notification after the current hook has returned, use `publish_mod_event`.
 Each `mod_event` listener receives queued notifications in order on a server tick.
 
