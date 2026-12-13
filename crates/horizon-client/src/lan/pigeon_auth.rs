@@ -30,7 +30,11 @@ pub(super) const RESERVED: Message = Message(
 const RETRY: Message = Message("retry", "账号状态已变更，请重新连接。");
 const BUSY: Message = Message("busy", "尝试次数过多，请稍后再试。");
 const TIMEOUT: Message = Message("timeout", "认证超时，请重新连接。");
-const FORMAT: Message = Message("password_format", "请输入 10–64 个字符的服务器专用密码。");
+const FORMAT: Message = Message(
+    "password_format",
+    "请输入 10–64 个字符的服务器专用密码，不能含控制字符。",
+);
+const SET_COOLDOWN: Message = Message("set_cooldown", "每 8 秒可提交一次离线密码，请稍后重试。");
 const WRONG: Message = Message("wrong_password", "密码错误，请再试一次。");
 const REGISTERED: Message = Message("registered", "注册成功。请重新输入密码完成登录。");
 const SET_OK: Message = Message(
@@ -427,12 +431,34 @@ fn send_chat(sender: &super::PlayerSender, content: Tag) {
     );
 }
 
-pub(super) fn password(click: &cfg::CustomClickAction) -> Option<String> {
+fn password(click: &cfg::CustomClickAction) -> Option<String> {
     let Tag::String(value) = click.payload.as_ref()?.get("password")? else {
         return None;
     };
     let password = value.to_string_lossy();
     (password.len() <= 256).then_some(password)
+}
+
+/// The play dialog closes on submit. Reopen it with an empty field on rejection.
+pub(super) fn begin_set(
+    sender: &super::PlayerSender,
+    click: &cfg::CustomClickAction,
+    last_attempt: &mut Option<Instant>,
+    now: Instant,
+) -> Option<String> {
+    // Match the sidecar's valid_password before charging an attempt for hashing.
+    let Some(password) = password(click).filter(|value| {
+        (10..=64).contains(&value.chars().count()) && !value.chars().any(char::is_control)
+    }) else {
+        show_setup(sender, Some(FORMAT));
+        return None;
+    };
+    if last_attempt.is_some_and(|last| now.duration_since(last) < Duration::from_secs(8)) {
+        show_setup(sender, Some(SET_COOLDOWN));
+        return None;
+    }
+    *last_attempt = Some(now);
+    Some(password)
 }
 
 type BufferedPackets = VecDeque<(i32, Vec<u8>)>;
@@ -690,6 +716,61 @@ mod tests {
         assert!(dialog.can_close_with_escape);
         assert_eq!(dialog.inputs.len(), 1);
         assert_eq!(dialog.after_action, crate::dialog::AfterAction::Close);
+    }
+
+    #[test]
+    fn premium_setup_accepts_immediate_format_corrections_and_reports_the_cooldown() {
+        let (tx, rx) = mpsc::channel();
+        let sender = crate::lan::PlayerSender::new(tx, Arc::default());
+        let mut last_attempt = None;
+        let mut submit = |input: &str, now| {
+            let click = cfg::CustomClickAction {
+                id: SET.into(),
+                payload: Some(Tag::compound([("password", string(input))])),
+            };
+            begin_set(&sender, &click, &mut last_attempt, now)
+        };
+        let check_dialog = |input: &str, message: &str| {
+            let crate::lan::Out::Packet(bytes) = rx.try_recv().expect("missing setup feedback")
+            else {
+                panic!("expected a play packet");
+            };
+            assert!(!bytes.windows(input.len()).any(|s| s == input.as_bytes()));
+            let mut reader = horizon_protocol::buf::Reader::new(&bytes);
+            let id = reader.varint().unwrap();
+            let play::Clientbound::ShowDialog(play::ShowDialog {
+                dialog: play::DialogHolder::Direct(dialog),
+            }) = play::Clientbound::decode(id, reader.rest()).unwrap()
+            else {
+                panic!("expected a fresh password dialog");
+            };
+            assert_eq!(
+                dialog.get("title").unwrap().get("translate"),
+                Some(&string("pigeonauth.set"))
+            );
+            assert_eq!(
+                dialog
+                    .get("body")
+                    .unwrap()
+                    .get("contents")
+                    .unwrap()
+                    .get("translate"),
+                Some(&string(message))
+            );
+        };
+
+        let now = Instant::now();
+        for invalid in ["字".repeat(9), "x".repeat(65), "test\nformat".into()] {
+            assert!(submit(&invalid, now).is_none());
+            check_dialog(&invalid, "pigeonauth.password_format");
+        }
+        let corrected = "字".repeat(10);
+        assert!(submit(&corrected, now).as_deref() == Some(corrected.as_str()));
+        let next = "y".repeat(64);
+        assert!(submit(&next, now + Duration::from_secs(7)).is_none());
+        check_dialog(&next, "pigeonauth.set_cooldown");
+        assert!(submit(&next, now + Duration::from_secs(8)).as_deref() == Some(next.as_str()));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

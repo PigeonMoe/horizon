@@ -2287,20 +2287,20 @@ struct PlayConn {
 }
 impl PlayConn {
     fn set_offline_password(&mut self, click: &cfg::CustomClickAction, now: Instant) {
-        if !self.premium_setup.can_set_password()
-            || self
-                .pigeon_auth_last_attempt
-                .is_some_and(|last| now.duration_since(last) < Duration::from_secs(8))
-        {
+        if !self.premium_setup.can_set_password() {
             return;
         }
-        let (Some(config), Some(password)) = (
-            self.shared.config.pigeon_auth.clone(),
-            pigeon_auth::password(click),
+        let Some(config) = self.shared.config.pigeon_auth.clone() else {
+            return;
+        };
+        let Some(password) = pigeon_auth::begin_set(
+            &self.payload_sender,
+            click,
+            &mut self.pigeon_auth_last_attempt,
+            now,
         ) else {
             return;
         };
-        self.pigeon_auth_last_attempt = Some(now);
         let (name, uuid, ip, sender) = (
             self.name.clone(),
             self.uuid,
