@@ -51,7 +51,7 @@ fn an_eastbound_cart_sets_its_rider_down_on_its_south_side() {
 #[ignore = "daily"]
 fn a_denied_rail_crossing_stops_the_cart_and_preserves_its_seat() {
     use crate::game::native_entity_refs::tests::{bind_local_player, with_game};
-    use mod_api::{Flow, Hooks, Host, ModEntry, Mods, RiddenVehicleMovePreEvent};
+    use mod_api::{Flow, Hooks, ModEntry, Mods, RiddenVehicleMovePreEvent, ServerHost};
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
@@ -64,7 +64,7 @@ fn a_denied_rail_crossing_stops_the_cart_and_preserves_its_seat() {
     impl Hooks for Guard {
         fn ridden_vehicle_move_pre(
             &self,
-            _: &dyn Host,
+            _: &dyn ServerHost,
             event: &mut RiddenVehicleMovePreEvent<'_>,
         ) -> Flow {
             if event.from[0] >= 8.0 || event.to[0] < 8.0 {

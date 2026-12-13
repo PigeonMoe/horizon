@@ -2754,7 +2754,7 @@ mod stand_ridden_move_tests {
     use crate::game::native_guest_turn_tests::with_guests;
     use horizon_client::{chunk::Chunk, entities::ArmorStand};
     use horizon_core::{geometry::Vec3, position::ChunkPos};
-    use mod_api::{Flow, Hooks, Host, ModEntry, RiddenVehicleMovePreEvent};
+    use mod_api::{Flow, Hooks, ModEntry, RiddenVehicleMovePreEvent, ServerHost};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -2772,7 +2772,7 @@ mod stand_ridden_move_tests {
         impl Hooks for Claim {
             fn ridden_vehicle_move_pre(
                 &self,
-                _: &dyn Host,
+                _: &dyn ServerHost,
                 event: &mut RiddenVehicleMovePreEvent<'_>,
             ) -> Flow {
                 assert_eq!(event.player, RIDER);

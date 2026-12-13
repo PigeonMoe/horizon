@@ -7,11 +7,13 @@ pub trait Hooks {
     /// A veto stops the boat and offers a checked return to the previous
     /// pose. The failed hull return ejects its direct passengers and checks
     /// whether the vetoed rider can return there.
+    /// The read-only server host can resolve permission nodes for the current passenger.
     #[hook(
         side = "server",
-        host = "read",
+        host = "server_read",
         contract = "cancel",
         out = "cancel",
+        version = 2,
         paper = "VehicleMoveEvent",
         neoforge = "none (NeoForge has no vehicle motion veto)",
         cancellable = true

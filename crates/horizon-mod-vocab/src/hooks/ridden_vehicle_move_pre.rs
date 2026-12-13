@@ -16,12 +16,13 @@ pub trait Hooks {
     /// same-level teleport for a server-driven boat or minecart. If that attempt is
     /// vetoed, its direct passengers are ejected and the denied player is
     /// offered a checked return to the source. Other movers ignore the request.
+    /// The read-only server host can resolve permission nodes for the current passenger.
     #[hook(
         side = "server",
-        host = "read",
+        host = "server_read",
         contract = "cancel",
         out = "cancel",
-        version = 4,
+        version = 5,
         neoforge = "none (NeoForge has no vehicle motion veto)",
         paper = "VehicleMoveEvent",
         cancellable = true

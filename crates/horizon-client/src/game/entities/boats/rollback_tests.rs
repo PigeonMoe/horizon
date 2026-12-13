@@ -53,7 +53,7 @@ struct Boundary {
 impl Hooks for Boundary {
     fn ridden_vehicle_move_pre(
         &self,
-        _: &dyn Host,
+        _: &dyn ServerHost,
         event: &mut RiddenVehicleMovePreEvent<'_>,
     ) -> Flow {
         assert_eq!(event.vehicle, BOAT);
@@ -1092,7 +1092,7 @@ struct GuestBoundary {
 impl Hooks for GuestBoundary {
     fn ridden_vehicle_move_pre(
         &self,
-        _: &dyn Host,
+        _: &dyn ServerHost,
         event: &mut RiddenVehicleMovePreEvent<'_>,
     ) -> Flow {
         assert_eq!(event.guest_driver, Some(FIRST));
@@ -1108,7 +1108,7 @@ impl Hooks for GuestBoundary {
 
     fn guest_boat_tick_move_pre(
         &self,
-        _: &dyn Host,
+        _: &dyn ServerHost,
         event: &mut mod_api::GuestBoatTickMovePreEvent<'_>,
     ) -> Flow {
         assert_eq!(event.vehicle, BOAT);
@@ -1163,7 +1163,7 @@ struct PaperDriverBoundary(Arc<Mutex<Vec<DriverPolicyEvent>>>);
 impl Hooks for PaperDriverBoundary {
     fn ridden_vehicle_move_pre(
         &self,
-        _: &dyn Host,
+        _: &dyn ServerHost,
         event: &mut RiddenVehicleMovePreEvent<'_>,
     ) -> Flow {
         assert_eq!(event.guest_driver, Some(FIRST));
@@ -1187,7 +1187,7 @@ impl Hooks for PaperDriverBoundary {
 
     fn guest_boat_tick_move_pre(
         &self,
-        _: &dyn Host,
+        _: &dyn ServerHost,
         event: &mut mod_api::GuestBoatTickMovePreEvent<'_>,
     ) -> Flow {
         assert_eq!(event.vehicle, BOAT);

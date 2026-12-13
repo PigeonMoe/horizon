@@ -42,7 +42,7 @@ struct Boundary {
 impl Hooks for Boundary {
     fn ridden_vehicle_move_pre(
         &self,
-        _: &dyn Host,
+        _: &dyn ServerHost,
         event: &mut RiddenVehicleMovePreEvent<'_>,
     ) -> Flow {
         assert_eq!(event.vehicle, CART);
@@ -292,7 +292,7 @@ fn check_guest_dismount(powered_rail: bool) {
     impl Hooks for Protection {
         fn ridden_vehicle_move_pre(
             &self,
-            _: &dyn Host,
+            _: &dyn ServerHost,
             event: &mut RiddenVehicleMovePreEvent<'_>,
         ) -> Flow {
             assert_eq!(event.vehicle, CART);

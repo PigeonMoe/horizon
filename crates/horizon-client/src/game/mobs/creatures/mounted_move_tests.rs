@@ -4,7 +4,7 @@ use crate::game::{
 };
 use horizon_client::{chunk::Chunk, entities::ArmorStand};
 use horizon_core::position::ChunkPos;
-use mod_api::{Flow, Hooks, Host, ModEntry, RiddenVehicleMovePreEvent};
+use mod_api::{Flow, Hooks, ModEntry, RiddenVehicleMovePreEvent, ServerHost};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MOUNT: u32 = 151;
@@ -18,7 +18,7 @@ struct Boundary(Arc<AtomicUsize>);
 impl Hooks for Boundary {
     fn ridden_vehicle_move_pre(
         &self,
-        _: &dyn Host,
+        _: &dyn ServerHost,
         event: &mut RiddenVehicleMovePreEvent<'_>,
     ) -> Flow {
         assert_eq!(event.player, RIDER);
