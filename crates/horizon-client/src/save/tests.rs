@@ -6939,3 +6939,77 @@ fn saved_chunk_positions_reads_anvil_region_headers_across_positive_and_negative
     let want: BTreeSet<(i32, i32)> = expected.into_iter().map(|p| (p.x, p.z)).collect();
     assert_eq!(got, want);
 }
+
+#[test]
+fn server_attachments_survive_both_level_formats_and_failed_decoding() {
+    use super::*;
+    use horizon_mod_runtime::attachments::{
+        AttachmentCodec, AttachmentError, AttachmentType, Holder,
+    };
+    let inventory = AttachmentType {
+        namespace: "test",
+        name: "bag",
+        default: Compound::new,
+        codec: Some(AttachmentCodec {
+            encode: |data| Ok(data.clone()),
+            decode: |data| Ok(data.clone()),
+        }),
+        copy_on_death: false,
+        sync: false,
+    };
+    let data = Compound::from([("amount".into(), Tag::Int(17))]);
+    for native in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut level = Level::default();
+        if native {
+            level.write_new_native(root).unwrap();
+        }
+        let region = level.clone();
+        inventory
+            .set(
+                &mut *region.server_attachments.contents().unwrap(),
+                Holder::Server,
+                data.clone(),
+            )
+            .unwrap();
+        level.write_without_player(root).unwrap();
+        let mut restored = Level::read(root).unwrap();
+        assert_eq!(
+            inventory.get_existing(
+                &mut *restored.server_attachments.contents().unwrap(),
+                Holder::Server
+            ),
+            Ok(Some(data.clone()))
+        );
+        inventory
+            .remove(
+                &mut *restored.server_attachments.contents().unwrap(),
+                Holder::Server,
+            )
+            .unwrap();
+        restored.write_without_player(root).unwrap();
+        let empty = Level::read(root).unwrap();
+        assert_eq!(
+            inventory.get_existing(
+                &mut *empty.server_attachments.contents().unwrap(),
+                Holder::Server
+            ),
+            Ok(None)
+        );
+        let path = root.join(if native { NATIVE_LEVEL } else { "level.dat" });
+        let mut raw = read_dat(&path).unwrap();
+        put(&mut raw, SERVER_ATTACHMENTS_KEY, Tag::Long(42));
+        write_dat(&path, raw).unwrap();
+        let mut broken = Level::read(root).unwrap();
+        assert!(matches!(
+            broken.server_attachments.contents(),
+            Err(AttachmentError::InvalidNamespace)
+        ));
+        broken.write_without_player(root).unwrap();
+        assert_eq!(
+            read_dat(&path).unwrap().get(SERVER_ATTACHMENTS_KEY),
+            Some(&Tag::Long(42))
+        );
+    }
+}

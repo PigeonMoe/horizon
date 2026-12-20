@@ -110,6 +110,26 @@ impl Game<'_> {
         self.is_logical_server()
     }
 
+    pub(in crate::game) fn server_attachment_entries(
+        &self,
+        id: &mod_api::Identifier,
+        prefix: &str,
+        max_entries: u32,
+    ) -> Result<mod_api::Compound, mod_api::AttachmentError> {
+        if !self.native_authoritative()
+            || self.world_root.as_os_str().is_empty()
+            || mod_api::content::crash::current_native_mod() != Some(id.namespace())
+        {
+            return Err(mod_api::AttachmentError::MissingHolder);
+        }
+        self.transactions
+            .server_view(&self.level.server_attachments)
+            .read(|map| {
+                let value = map.persisted_value(id.namespace(), id.path())?;
+                mod_api::Attachments::persisted_entries(value, prefix, max_entries)
+            })?
+    }
+
     /// Access a holder's attachment map, to lend to a mod: a server's, whose
     /// synced changes are sent at the pass's end, or a client's copy of what
     /// its server synced.
@@ -118,6 +138,9 @@ impl Game<'_> {
         holder: mod_api::Holder,
         access: AttachmentAccess,
     ) -> Result<&mut mod_api::Attachments, mod_api::AttachmentError> {
+        if holder == mod_api::Holder::Server {
+            return Err(mod_api::AttachmentError::MissingHolder);
+        }
         if matches!(holder, mod_api::Holder::OriginalPlayer(_)) {
             return self.attachment_slot(holder, access);
         }
@@ -702,6 +725,17 @@ impl mod_api::LevelHost for super::GameLevel<'_> {
 }
 
 impl mod_api::AttachmentHost for Game<'_> {
+    fn server_attachments(
+        &mut self,
+        _: AttachmentAccess,
+    ) -> Result<horizon_mod_runtime::attachments::server::AttachmentMap<'_>, mod_api::AttachmentError>
+    {
+        if !self.native_authoritative() || self.world_root.as_os_str().is_empty() {
+            return Err(mod_api::AttachmentError::MissingHolder);
+        }
+        self.transactions.server_map(&self.level.server_attachments)
+    }
+
     fn attachments(
         &mut self,
         holder: mod_api::Holder,
@@ -717,7 +751,7 @@ impl mod_api::AttachmentHost for super::GameLevel<'_> {
         holder: mod_api::Holder,
         _: AttachmentAccess,
     ) -> Result<&mut mod_api::Attachments, mod_api::AttachmentError> {
-        if !self.native_authoritative {
+        if !self.native_authoritative || holder == mod_api::Holder::Server {
             return Err(mod_api::AttachmentError::MissingHolder);
         }
         self.world.attachment_syncs.insert(holder);

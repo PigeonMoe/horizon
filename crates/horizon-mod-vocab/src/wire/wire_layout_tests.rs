@@ -1085,6 +1085,7 @@ fn original_player_identity_and_attachment_selector_cross_the_boundary() {
     let original = crate::__private::game::original_player_ref(0x1234_5678);
     fields(original, (0x1234_5678u64,));
     fields(Holder::OriginalPlayer(0x1234_5678), (5u32, 0x1234_5678u64));
+    fields(Holder::Server, (6u32,));
 }
 
 /// A hand-written codec composes the layouts of what it encodes (#18253): reordering two fields

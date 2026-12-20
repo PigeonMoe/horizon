@@ -6609,6 +6609,7 @@ pub fn write_world_seed(dir: &Path, seed: i64) -> Result<()> {
 pub fn write_world_gen_settings(dir: &Path, seed: i64, options: WorldGen) -> Result<()> {
     write_world_gen_settings_with(dir, seed, options, None, None, None)
 }
+const SERVER_ATTACHMENTS_KEY: &str = "horizon:server_attachments";
 include!("save/preset_generation.rs");
 #[derive(Clone, Debug, Default)]
 pub struct Level {
@@ -6693,6 +6694,8 @@ pub struct Level {
     pub enabled_features: std::sync::Arc<[String]>,
     /// The code mods (`fml.LoadingModList` beside `Data`), then the content mods (`horizon.ContentModList`), the world was saved with; `None` without either list.
     pub saved_mods: Option<Vec<level_mods::ModRecord>>,
+    /// The same save-wide store is shared by all dimension and region snapshots.
+    pub server_attachments: horizon_mod_runtime::attachments::server::ServerAttachments,
     /// Game rule values by name without namespace (`keep_inventory`, ...).
     pub game_rules: BTreeMap<String, i32>,
     /// Definitions used by this world session.
@@ -6912,6 +6915,10 @@ impl Level {
         if let Some(Tag::List(flags)) = data.get("enabled_features") {
             level.enabled_features = flags.iter().filter_map(|f| text(Some(f))).collect();
         }
+        level.server_attachments =
+            horizon_mod_runtime::attachments::server::ServerAttachments::read(
+                root.get(SERVER_ATTACHMENTS_KEY),
+            );
         level.saved_mods = level_mods::saved(&root);
         level.data_packs = data_pack_config(data);
         let registry = level.rule_registry.clone();
@@ -7847,6 +7854,9 @@ impl Level {
         }
         if write_player {
             self.write_player(dir)?;
+        }
+        if let Some(attachments) = self.server_attachments.saved() {
+            put(&mut root, SERVER_ATTACHMENTS_KEY, attachments);
         }
         put(&mut root, "Data", data);
         Ok(LevelDat {

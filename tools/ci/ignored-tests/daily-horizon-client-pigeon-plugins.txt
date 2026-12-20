@@ -5,3 +5,4 @@ horizon-client game::native_lifecycle::tests::a_mod_action_returns_its_listeners
 horizon-client game::native_lifecycle::tests::mod_events_are_delivered_after_the_publisher_in_fifo_order lib daily resources
 horizon-client game::native_lifecycle::tests::notify_mod_events_validates_the_whole_batch_before_synchronous_delivery lib daily resources
 horizon-client game::native_tick_time::tests::a_server_reports_its_local_civil_minute_in_the_world_phase lib daily resources
+horizon-client game::transactions::mod_capability_tests::server_attachments_follow_the_save_and_rollback_across_dimensions lib daily resources

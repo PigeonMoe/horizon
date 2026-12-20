@@ -8,6 +8,8 @@ mod lifetime;
 pub mod observer;
 mod query;
 mod resident;
+#[doc(hidden)]
+pub mod server;
 
 pub use query::{
     AttachmentBatch, AttachmentIter, AttachmentQuery, AttachmentRowError, AttachmentRowRef,
@@ -134,7 +136,7 @@ pub fn attachment_compound(tag: Option<&Tag>) -> Result<Option<&Compound>, Attac
     }
 }
 
-/// A server holder in the host's current dimension.
+/// A server holder. Most selectors refer to the host's current dimension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 // no wire: runtime-owned selector; mod_api supplies its explicit tagged Wire codec.
@@ -146,6 +148,9 @@ pub enum Holder {
     Level,
     /// A detached player's map, available only during its clone hook.
     OriginalPlayer(u64),
+    /// The active save's server-wide map, available from every dimension on
+    /// ServerHost. It participates in item transactions and never syncs to clients.
+    Server,
 }
 
 /// Whether borrowing a map may create publication authority for a new value.
@@ -167,6 +172,15 @@ pub trait AttachmentHost {
         holder: Holder,
         access: AttachmentAccess,
     ) -> Result<&mut Attachments, AttachmentError>;
+    /// The save-wide store may be shared between independent region games.
+    #[doc(hidden)]
+    fn server_attachments(
+        &mut self,
+        access: AttachmentAccess,
+    ) -> Result<server::AttachmentMap<'_>, AttachmentError> {
+        self.attachments(Holder::Server, access)
+            .map(server::AttachmentMap::local)
+    }
     /// A read-only borrow of `holder`'s map, for holders lent only for inspection (such as a
     /// hit's victim or causing entity). Default `None`.
     fn read_only_attachments(&self, holder: Holder) -> Option<&Attachments> {
@@ -282,7 +296,7 @@ impl<H: AttachmentHost + ?Sized> AttachmentStore for H {
             return Ok(Attachments::holds(map, namespace, name));
         }
         Ok(Attachments::holds(
-            self.attachments(holder, AttachmentAccess::Existing)?,
+            &*server::map(self, holder, AttachmentAccess::Existing)?,
             namespace,
             name,
         ))
@@ -297,7 +311,7 @@ impl<H: AttachmentHost + ?Sized> AttachmentStore for H {
             return Attachments::decoded(map, namespace, name);
         }
         Attachments::decoded(
-            self.attachments(holder, AttachmentAccess::Existing)?,
+            &*server::map(self, holder, AttachmentAccess::Existing)?,
             namespace,
             name,
         )
@@ -312,7 +326,7 @@ impl<H: AttachmentHost + ?Sized> AttachmentStore for H {
             return Attachments::saved(map, namespace, name);
         }
         Attachments::saved(
-            self.attachments(holder, AttachmentAccess::Existing)?,
+            &*server::map(self, holder, AttachmentAccess::Existing)?,
             namespace,
             name,
         )
@@ -336,8 +350,28 @@ impl<H: AttachmentHost + ?Sized> AttachmentStore for H {
         if matches!(holder, Holder::OriginalPlayer(_)) {
             return Err(AttachmentError::MissingHolder);
         }
+        if holder == Holder::Server {
+            if policy.sync {
+                return Err(AttachmentError::InvalidSyncPolicy);
+            }
+            if policy.copy_on_death {
+                return Err(AttachmentError::InvalidCopyPolicy);
+            }
+        }
+        let mut map = server::map(self, holder, AttachmentAccess::Store)?;
+        if holder == Holder::Server {
+            map.check_namespace(namespace)?;
+            // A different region may have published or removed the value while the
+            // caller decoded it. A cache fill must never overwrite that newer value.
+            if write == AttachmentWrite::Decoded && map.saved(namespace, name)? != encoded {
+                return Ok(());
+            }
+            if write == AttachmentWrite::Default && map.holds(namespace, name) {
+                return Err(AttachmentError::HolderBusy);
+            }
+        }
         Attachments::store(
-            self.attachments(holder, AttachmentAccess::Store)?,
+            &mut map,
             namespace,
             name,
             Decoded {
@@ -362,8 +396,11 @@ impl<H: AttachmentHost + ?Sized> AttachmentStore for H {
         if matches!(holder, Holder::OriginalPlayer(_)) {
             return Err(AttachmentError::MissingHolder);
         }
+        if holder == Holder::Server && sync {
+            return Err(AttachmentError::InvalidSyncPolicy);
+        }
         Attachments::discard(
-            self.attachments(holder, AttachmentAccess::Existing)?,
+            &mut *server::map(self, holder, AttachmentAccess::Existing)?,
             namespace,
             name,
             sync,
@@ -378,6 +415,9 @@ impl<H: AttachmentHost + ?Sized> AttachmentStore for H {
     ) -> Result<(), AttachmentError> {
         if self.read_only_attachments(holder).is_some() {
             return Err(AttachmentError::ReadOnlyHolder);
+        }
+        if holder == Holder::Server {
+            return Err(AttachmentError::InvalidSyncPolicy);
         }
         Attachments::queue_sync(
             self.attachments(holder, AttachmentAccess::Existing)?,
@@ -1014,6 +1054,65 @@ impl Attachments {
             .entries
             .get(&(namespace, name) as &dyn AttachmentKeyView))
     }
+
+    /// The canonical persisted contents without a typed read or write.
+    #[doc(hidden)]
+    pub fn persisted_value(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<&Compound>, AttachmentError> {
+        match self.entry(namespace, name)?.map(|entry| &entry.state) {
+            Some(Entry::Decoded(value)) => Ok(value.encoded.as_ref()),
+            Some(Entry::Raw { saved, .. }) => {
+                raw_value(saved).map(Some).ok_or(AttachmentError::Decode)
+            }
+            None => self.raw.as_deref().map_or(Ok(None), |raw| {
+                Self::persisted_value_from_nbt(raw, namespace, name)
+            }),
+        }
+    }
+
+    /// Read the same contents from an attachment map that has not been loaded.
+    #[doc(hidden)]
+    pub fn persisted_value_from_nbt<'a>(
+        raw: &'a Compound,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<&'a Compound>, AttachmentError> {
+        let Some(namespace) = attachment_compound(raw.get(&namespace.into()))? else {
+            return Ok(None);
+        };
+        match namespace.get(&name.into()) {
+            Some(Tag::Compound(saved)) => raw_value(saved).map(Some).ok_or(AttachmentError::Decode),
+            Some(_) => Err(AttachmentError::Decode),
+            None => Ok(None),
+        }
+    }
+
+    /// Snapshot a bounded range without copying or scanning unrelated keys.
+    #[doc(hidden)]
+    pub fn persisted_entries(
+        value: Option<&Compound>,
+        prefix: &str,
+        max_entries: u32,
+    ) -> Result<Compound, AttachmentError> {
+        let mut entries = Compound::new();
+        if let Some(value) = value {
+            let prefix = JavaString::from(prefix);
+            for (key, tag) in value.range(prefix.clone()..) {
+                if !key.0.starts_with(&prefix.0) {
+                    break;
+                }
+                if entries.len() == max_entries as usize {
+                    return Err(AttachmentError::Decode);
+                }
+                entries.insert(key.clone(), tag.clone());
+            }
+        }
+        Ok(entries)
+    }
+
     /// Whether a value is stored, saved or set, without decoding or inserting it.
     fn holds(&self, namespace: &str, name: &str) -> bool {
         self.entries
@@ -1151,6 +1250,36 @@ impl Attachments {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_prefix_reads_agree_before_and_after_the_attachment_map_is_loaded() {
+        let data = Compound::from([
+            ("2#1".into(), Tag::Int(1)),
+            ("2#2".into(), Tag::Int(2)),
+            ("20#1".into(), Tag::Int(3)),
+        ]);
+        let raw = Compound::from([(
+            "example".into(),
+            Tag::compound([("bags", Tag::compound([("value", Tag::Compound(data))]))]),
+        )]);
+        let expected = Compound::from([("2#1".into(), Tag::Int(1)), ("2#2".into(), Tag::Int(2))]);
+        let attachments = Attachments::from_nbt(raw.clone());
+        for value in [
+            Attachments::persisted_value_from_nbt(&raw, "example", "bags"),
+            attachments.persisted_value("example", "bags"),
+        ] {
+            let value = value.unwrap();
+            assert_eq!(
+                Attachments::persisted_entries(value, "2#", 2),
+                Ok(expected.clone())
+            );
+            assert_eq!(
+                Attachments::persisted_entries(value, "2#", 1),
+                Err(AttachmentError::Decode)
+            );
+        }
+        assert_eq!(attachments.to_nbt(), raw);
+    }
 
     fn encode(n: &i32) -> Result<Compound, AttachmentError> {
         Ok([(JavaString::from("value"), Tag::Int(*n))].into())

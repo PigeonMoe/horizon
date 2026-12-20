@@ -78,6 +78,51 @@ impl std::ops::DerefMut for OpenTransactions {
     }
 }
 
+impl OpenTransactions {
+    pub(super) fn server_map<'a>(
+        &'a mut self,
+        store: &'a horizon_mod_runtime::attachments::server::ServerAttachments,
+    ) -> Result<horizon_mod_runtime::attachments::server::AttachmentMap<'a>, mod_api::AttachmentError>
+    {
+        let Some((current, parents)) = self.levels.split_last_mut() else {
+            return store.contents();
+        };
+        if current.server_edit.is_none() {
+            current.server_edit = Some(
+                match parents
+                    .iter()
+                    .rev()
+                    .find_map(|parent| parent.server_edit.as_ref())
+                {
+                    Some(parent) => parent.clone(),
+                    None => store.begin()?,
+                },
+            );
+        }
+        let edit = current.server_edit.as_mut().unwrap();
+        if !edit.matches(store) {
+            return Err(mod_api::AttachmentError::MissingHolder);
+        }
+        Ok(edit.contents())
+    }
+
+    pub(super) fn server_view<'a>(
+        &'a self,
+        store: &'a horizon_mod_runtime::attachments::server::ServerAttachments,
+    ) -> horizon_mod_runtime::attachments::server::ServerView<'a> {
+        use horizon_mod_runtime::attachments::server::ServerView;
+        match self
+            .levels
+            .iter()
+            .rev()
+            .find_map(|frame| frame.server_edit.as_ref())
+        {
+            Some(edit) if edit.matches(store) => ServerView::Draft(edit.view()),
+            _ => ServerView::Committed(store),
+        }
+    }
+}
+
 /// Puts the closing phases back when a close ends, however it ends.
 struct ClosingPhase<'a, 'g> {
     game: &'a mut Game<'g>,
@@ -104,6 +149,8 @@ pub(super) struct Level {
     /// What ends it (`TransactionSeal`), drawn apart from `token`: only whoever opened it holds
     /// it, never a handler lent the `Transaction`.
     close_token: u64,
+    /// The save-wide journal follows nesting across dimensions, unlike chunk maps.
+    server_edit: Option<horizon_mod_runtime::attachments::server::ServerEdit>,
     dimension: Option<super::Dim>,
     /// Each block entity as it was before this transaction first wrote it.
     block_entities: HashMap<Pos, Kept>,
@@ -571,6 +618,15 @@ impl Game<'_> {
     }
     /// What closing `level` does, with the closing phase already set.
     fn close_level(&mut self, mut level: Level, commit: bool) {
+        if let Some(edit) = level.server_edit.take()
+            && commit
+        {
+            if let Some(parent) = self.transactions.last_mut() {
+                parent.server_edit = Some(edit);
+            } else {
+                edit.commit();
+            }
+        }
         let departed = std::mem::take(&mut level.departed);
         level.settle_staged(commit);
         if let Some(scope) = &mut self.block_entity_tick_items {
@@ -3328,6 +3384,65 @@ mod mod_capability_tests {
     use mod_api::{BlockSide, HostTransaction, ResourceHandler, move_resources};
     use mod_platform::__private::part_tests::{CHEMICALS, ChemTank, Chemical};
     use std::sync::Arc;
+
+    #[test]
+    #[ignore = "daily"]
+    fn server_attachments_follow_the_save_and_rollback_across_dimensions() {
+        use mod_api::{AttachmentCodec, AttachmentType, Holder};
+
+        const SHARED: AttachmentType<Compound> = AttachmentType {
+            namespace: "shared-test",
+            name: "inventory",
+            default: Compound::new,
+            codec: Some(AttachmentCodec {
+                encode: |value| Ok(value.clone()),
+                decode: |value| Ok(value.clone()),
+            }),
+            copy_on_death: false,
+            sync: false,
+        };
+        let value = |amount| Compound::from([("count".into(), Tag::Int(amount))]);
+        with_game(|game| {
+            let root = game.save.root.clone();
+            game.world_root = root.clone();
+            SHARED.set(game, Holder::Server, value(1)).unwrap();
+            SHARED.set(game, Holder::Level, value(5)).unwrap();
+            game.enter_level(crate::game::Dim::Nether).unwrap();
+            assert_eq!(SHARED.get_existing(game, Holder::Level), Ok(None));
+            assert_eq!(
+                SHARED.get_existing(game, Holder::Server),
+                Ok(Some(value(1)))
+            );
+            assert!(!game.world.attachment_syncs.contains(&Holder::Server));
+
+            let reverted = game.transaction(|host, _| {
+                SHARED.set(host, Holder::Server, value(2)).unwrap();
+                host.transaction(|host, _| SHARED.set(host, Holder::Server, value(3)))
+                    .unwrap();
+                Err::<(), _>(())
+            });
+            assert!(reverted.is_err());
+            assert_eq!(
+                SHARED.get_existing(game, Holder::Server),
+                Ok(Some(value(1)))
+            );
+            game.transaction(|host, _| SHARED.set(host, Holder::Server, value(4)))
+                .unwrap();
+
+            game.enter_level(crate::game::Dim::Overworld).unwrap();
+            assert_eq!(SHARED.get_existing(game, Holder::Level), Ok(Some(value(5))));
+            assert_eq!(
+                SHARED.get_existing(game, Holder::Server),
+                Ok(Some(value(4)))
+            );
+            game.level.write_without_player(&root).unwrap();
+            game.level = horizon_client::save::Level::read(&root).unwrap();
+            assert_eq!(
+                SHARED.get_existing(game, Holder::Server),
+                Ok(Some(value(4)))
+            );
+        });
+    }
 
     /// Two mods sharing a capability one of them defines, as Mekanism's chemicals are shared
     /// through its API: the first's tank and the second's vat each answer `CHEMICALS`, and a
