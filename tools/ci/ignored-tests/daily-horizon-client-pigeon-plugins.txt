@@ -1,0 +1,7 @@
+horizon-client game::native_block_states::tests::material_facts_match_solid_and_fallable_blocks lib daily resources
+horizon-client game::native_lifecycle::mod_action_edit_tests::edit_mod_action_chains_listeners_and_rejects_cancelled_or_invalid_results lib daily resources
+horizon-client game::native_lifecycle::mod_action_edit_tests::edit_mod_action_preserves_valid_input_without_listeners lib daily resources
+horizon-client game::native_lifecycle::tests::a_mod_action_returns_its_listeners_decision_to_the_publisher_immediately lib daily resources
+horizon-client game::native_lifecycle::tests::mod_events_are_delivered_after_the_publisher_in_fifo_order lib daily resources
+horizon-client game::native_lifecycle::tests::notify_mod_events_validates_the_whole_batch_before_synchronous_delivery lib daily resources
+horizon-client game::native_tick_time::tests::a_server_reports_its_local_civil_minute_in_the_world_phase lib daily resources

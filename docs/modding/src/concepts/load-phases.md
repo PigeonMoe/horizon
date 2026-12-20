@@ -136,6 +136,39 @@ and dependencies express intermod ordering. Load complete is the edge after init
 FML's file and path APIs (`ModList` file reads, config full paths, the game directory, update URLs) are
 replaced on purpose; [FML loader APIs and their Horizon routes](../reference/fml-loader-apis.md) lists each one.
 
+## Communication between running server mods
+
+A publisher can ask other mods to approve a gameplay action by calling
+`host.mod_action_cancelled(topic, payload_json)` while the server world is ready.
+The topic belongs to the publisher's namespace. Each subscribed `mod_action_pre` listener
+receives the topic and JSON payload through a read-only host. Returning `Flow::Cancel`
+causes the publisher's call to return `true` before it continues. A valid request with
+no listeners returns `false`. An invalid topic, invalid JSON or unavailable world returns
+`true`. The limits are 128 UTF-8 bytes for the topic and 64 KiB for the JSON payload.
+
+For ordered notifications that belong to the same change, use
+`host.notify_mod_events(&["claims:leave", "claims:enter"], &[leaving, entering])`.
+The server checks every topic and JSON document before calling any read-only
+`mod_event` listeners. Both slices must have the same length, from 1 to 32. The
+namespace and size limits above apply to each pair. Invalid batches return
+`false` without delivering any events. Valid batches run synchronously in slice
+order, even when the deferred queue is full. Release locks used by listeners
+before calling this method.
+
+For a notification after the current hook has returned, use `publish_mod_event`.
+Each `mod_event` listener receives queued notifications in order on a server tick.
+
+When listeners can change an outcome, call `host.edit_mod_action(topic, context_json, proposed_json)`.
+For example, a crafting mod can describe the inputs in the context and put the proposed output
+in a separate JSON document. Each subscribed `mod_action_edit` listener runs synchronously with
+a read-only host and can inspect the context, update `*event.result_json` for subsequent listeners, or
+return `Flow::Cancel`. Listeners run in hook priority order with the usual rules for receiving
+cancelled events. With no listener, the proposed JSON is returned byte for byte. Cancellation,
+an invalid topic, invalid input or final JSON, or an unavailable world returns `None`. The topic
+ownership rule is the same as above, and each JSON document has a 64 KiB limit. The call runs
+before the publisher commits and leaves the notification queue untouched. The publisher validates
+the final result against its own schema before applying it.
+
 ## Settings snapshot limits
 
 Settings snapshots accept regular UTF-8 files only. File and package-directory symlinks,

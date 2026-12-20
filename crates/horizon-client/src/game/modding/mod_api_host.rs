@@ -526,6 +526,11 @@ pub(super) fn level_side(level: &impl SidedLevel) -> mod_api::LevelSide<'_> {
 }
 
 impl mod_api::LevelHost for super::GameLevel<'_> {
+    fn item_key_by_name(&self, id: &str) -> Option<mod_api::ItemKey> {
+        let id = mod_api::Identifier::parse(id).ok()?;
+        mod_api::__private::item_key_by_identifier(&id)
+    }
+
     fn face_sturdy(
         &self,
         pos: [i32; 3],

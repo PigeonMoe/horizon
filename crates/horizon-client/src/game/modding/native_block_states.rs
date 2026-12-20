@@ -149,6 +149,24 @@ impl BlockTables<'_> {
         Some(self.facts.get(state).replaceable)
     }
 
+    pub(super) fn block_state_blocks_motion(&self, state: BlockStateId) -> Option<bool> {
+        let block = self.registry.state(state)?;
+        Some(
+            self.facts.get(state).legacy_solid
+                && !matches!(
+                    block.name.as_str(),
+                    "minecraft:cobweb" | "minecraft:bamboo_sapling"
+                ),
+        )
+    }
+
+    pub(super) fn block_state_is_fallable(&self, state: BlockStateId) -> Option<bool> {
+        use horizon_world::level::classes::Interface;
+
+        self.registry.state(state)?;
+        Some(self.behaviours.data(state).implements(Interface::Fallable))
+    }
+
     pub(super) fn block_state_destroy_speed(&self, state: BlockStateId) -> Option<f32> {
         self.registry.state(state)?;
         Some(self.facts.get(state).hardness)
@@ -531,6 +549,20 @@ impl mod_api::prelude::BlockStatesBackend for BlockTables<'_> {
             mod_api::__private::LoadAccess::Metadata,
         );
         self.block_state_replaceable(state.try_into_engine(&()).ok()?)
+    }
+    fn block_state_blocks_motion(&self, state: mod_api::BlockState) -> Option<bool> {
+        mod_api::__private::check_access(
+            "block_state_blocks_motion",
+            mod_api::__private::LoadAccess::Metadata,
+        );
+        self.block_state_blocks_motion(state.try_into_engine(&()).ok()?)
+    }
+    fn block_state_is_fallable(&self, state: mod_api::BlockState) -> Option<bool> {
+        mod_api::__private::check_access(
+            "block_state_is_fallable",
+            mod_api::__private::LoadAccess::Metadata,
+        );
+        self.block_state_is_fallable(state.try_into_engine(&()).ok()?)
     }
     fn block_state_destroy_speed(&self, state: mod_api::BlockState) -> Option<f32> {
         mod_api::__private::check_access(
@@ -1056,6 +1088,12 @@ impl Game<'_> {
     pub(super) fn block_state_replaceable(&self, state: BlockStateId) -> Option<bool> {
         self.block_tables().block_state_replaceable(state)
     }
+    pub(super) fn block_state_blocks_motion(&self, state: BlockStateId) -> Option<bool> {
+        self.block_tables().block_state_blocks_motion(state)
+    }
+    pub(super) fn block_state_is_fallable(&self, state: BlockStateId) -> Option<bool> {
+        self.block_tables().block_state_is_fallable(state)
+    }
     /// `BlockBehaviour.Properties.destroyTime`, as `BlockState.getDestroySpeed` reads it:
     /// stone 1.5, obsidian 50, bedrock -1 (it can't be broken). None for an unknown state.
     pub(super) fn block_state_destroy_speed(&self, state: BlockStateId) -> Option<f32> {
@@ -1401,6 +1439,30 @@ mod tests {
                 Some(block("minecraft:torch"))
             );
             assert_eq!(host.item_block(item("minecraft:stick")), None);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn material_facts_match_solid_and_fallable_blocks() {
+        use mod_api::{Host, HostBlockStates};
+
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let host: &dyn Host = game;
+            let facts = host.block_states();
+            for (name, solid, fallable) in [
+                ("minecraft:glass", true, false),
+                ("minecraft:sand", true, true),
+                ("minecraft:air", false, false),
+                ("minecraft:cobweb", false, false),
+                ("minecraft:bamboo_sapling", false, false),
+                ("minecraft:pointed_dripstone", false, true),
+            ] {
+                let block = mod_platform::__private::part_tests::block_key(name);
+                let state = host.block_state_default(block).unwrap();
+                assert_eq!(facts.blocks_motion(state), Some(solid), "{name}");
+                assert_eq!(facts.is_fallable(state), Some(fallable), "{name}");
+            }
         });
     }
 

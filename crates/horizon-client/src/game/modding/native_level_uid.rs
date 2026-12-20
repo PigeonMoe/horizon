@@ -1,79 +1,76 @@
-//! A level's stable UUID for native server mods (`World.getUID`): made the first time it is asked
-//! and kept in `uid.dat` in the level's folder, as Bukkit keeps a world's.
+//! The level's stable UUID for server mods. Native Horizon keeps it in the level's
+//! uid.dat. Imported Paper and older PigeonMoe worlds can already have an identity.
 use super::Game;
 use mod_api::LevelRef;
-use std::path::Path;
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+};
 
-/// The file in a level's folder: the UUID as 16 bytes, its most significant half first.
+#[path = "native_level_uid/legacy.rs"]
+mod legacy;
+
 const UID_FILE: &str = "uid.dat";
 
-/// The UUID in `folder/uid.dat`, made and written when the file is not there. None when it holds
-/// anything but 16 bytes (a damaged file is never replaced) or cannot be read or written.
-pub(super) fn read_or_make_uid(folder: &Path) -> Option<u128> {
-    let file = folder.join(UID_FILE);
-    match std::fs::read(&file) {
-        Ok(bytes) => return Some(u128::from_be_bytes(bytes.try_into().ok()?)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return None,
-    }
-    let made = horizon_client::save::random_uuid()
+fn random_uid() -> u128 {
+    horizon_client::save::random_uuid()
         .iter()
-        .fold(0u128, |acc, &n| acc << 32 | u128::from(n as u32));
-    std::fs::create_dir_all(folder).ok()?;
-    // Written whole beside the file, then moved into place; a second writer's file wins and both
-    // read the same one afterwards.
-    let part = folder.join(format!("{UID_FILE}.{made:032x}.tmp"));
-    std::fs::write(&part, made.to_be_bytes()).ok()?;
-    let linked = std::fs::hard_link(&part, &file);
-    let _ = std::fs::remove_file(&part);
+        .fold(0u128, |acc, &n| acc << 32 | u128::from(n as u32))
+}
+
+/// Publish a whole file without replacing another writer's UUID or a damaged file.
+fn publish(folder: &Path, inherited: Option<u128>) -> io::Result<u128> {
+    fs::create_dir_all(folder)?;
+    let file = folder.join(UID_FILE);
+    let nonce = random_uid();
+    let uid = inherited.unwrap_or(nonce);
+    let part = folder.join(format!("{UID_FILE}.{nonce:032x}.tmp"));
+    let mut tmp = fs::File::create_new(&part)?;
+    let written = tmp
+        .write_all(&uid.to_be_bytes())
+        .and_then(|()| tmp.sync_all());
+    drop(tmp);
+    let linked = written.and_then(|()| fs::hard_link(&part, &file));
+    let _ = fs::remove_file(&part);
     match linked {
-        Ok(()) => Some(made),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Some(u128::from_be_bytes(
-            std::fs::read(&file).ok()?.try_into().ok()?,
-        )),
-        Err(_) => None,
+        Ok(()) => Ok(uid),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let winner = legacy::read_binary(&file)?.ok_or(e)?;
+            if inherited.is_some_and(|old| old != winner) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "concurrent uid.dat conflicts with imported world UUID",
+                ));
+            }
+            Ok(winner)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn read_or_make_uid(world: &Path, dimension: &str) -> io::Result<u128> {
+    let folder = horizon_client::save::dimension_dir(world, dimension);
+    let current = legacy::read_binary(&folder.join(UID_FILE))?;
+    let root = (dimension == "minecraft:overworld").then_some(world);
+    let inherited = legacy::read_consistent(&folder, root, current)?;
+    match current {
+        Some(uid) => Ok(uid),
+        None => publish(&folder, inherited),
     }
 }
 
 impl Game<'_> {
-    /// The level's UUID (`World.getUID`), kept in its folder under the open world. None for a stale
-    /// handle, on a client, with no world folder open, and when the file cannot be used.
+    /// Refuse conflicting identities instead of exposing an existing level as a new one.
     pub(super) fn level_world_uid(&self, level: LevelRef) -> Option<u128> {
         self.native_level_world(level)?;
-        let folder = horizon_client::save::dimension_dir(&self.world_dir()?, level.dimension_id());
-        read_or_make_uid(&folder)
+        let dimension = level.dimension_id();
+        read_or_make_uid(&self.world_dir()?, dimension)
+            .inspect_err(|e| log::error!("Cannot resolve world UUID for {dimension}: {e}"))
+            .ok()
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("level-uid-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
-    }
-
-    /// Made once, read back the same, different per level, and a damaged file is left alone.
-    #[test]
-    fn the_uid_is_made_once_and_kept() {
-        let (a, b) = (scratch("a"), scratch("b"));
-        let first = read_or_make_uid(&a).unwrap();
-        assert_eq!(read_or_make_uid(&a), Some(first));
-        assert_eq!(
-            std::fs::read(a.join(UID_FILE)).unwrap(),
-            first.to_be_bytes()
-        );
-        assert_ne!(read_or_make_uid(&b), Some(first), "two levels, two ids");
-        assert_eq!(
-            std::fs::read_dir(&a).unwrap().count(),
-            1,
-            "no temporary file stays"
-        );
-        std::fs::write(b.join(UID_FILE), b"short").unwrap();
-        assert_eq!(read_or_make_uid(&b), None);
-        assert_eq!(std::fs::read(b.join(UID_FILE)).unwrap(), b"short");
-        let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
-    }
-}
+#[path = "native_level_uid/tests.rs"]
+mod tests;

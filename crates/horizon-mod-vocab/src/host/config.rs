@@ -108,6 +108,20 @@ pub trait ConfigServerHost {
     /// Startup opt-in for test-only content. Test registration runs regardless.
     #[access(Metadata)]
     fn game_tests_enabled(&self) -> bool;
+    /// A monotonic reading in milliseconds with a process-local origin.
+    /// Use differences within the current server process for elapsed time
+    /// independent of the world clock, tick rate or a paused tick loop.
+    #[access(WorldOnly)]
+    fn server_monotonic_millis(&self) -> u64;
+    /// A monotonic reading in nanoseconds from the same process-local clock.
+    /// Use differences to profile short operations, such as one machine update.
+    #[access(WorldOnly)]
+    fn server_monotonic_nanos(&self) -> u64;
+    /// The server's current civil minute in its configured system time zone.
+    /// Values are year, month (1–12), day (1–31), hour (0–23) and minute (0–59).
+    /// For calendar labels, not for measuring an interval or a world tick.
+    #[access(WorldOnly)]
+    fn server_local_minute(&self) -> [i32; 5];
     /// Side: server.
     /// The entity broadcast range the server hosts with, in percent of vanilla's range
     /// (`entity-broadcast-range-percentage` of server.properties, `/serversettings`). 100 when

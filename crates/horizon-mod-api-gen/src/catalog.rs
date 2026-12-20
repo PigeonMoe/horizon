@@ -123,6 +123,8 @@ pub struct Hook {
     /// when the dispatch key varies by phase.
     pub part: Option<PartKind>,
     pub host: Option<HostAccess>,
+    /// The event type name when listeners borrow the envelope immutably.
+    pub shared_event: Option<String>,
     pub context: Option<PhaseContext>,
     pub counterparts: Counterparts,
     /// The contract version an injection's `hook_version` names.
@@ -260,6 +262,7 @@ struct HookEntry {
     version: Option<u64>,
     cancellable: Option<bool>,
     host: Option<HostAccess>,
+    shared_event: Option<String>,
     context: Option<PhaseContext>,
     #[serde(default)]
     call: Vec<(String, String)>,
@@ -332,6 +335,17 @@ impl Hook {
                 )
         ) {
             return Err(CatalogError::InvalidContract(name));
+        }
+        if let Some(event) = &entry.shared_event
+            && (api.contract != Contract::Listen
+                || scope.is_some()
+                || entry.host != Some(HostAccess::Read)
+                || syn::parse_str::<syn::Ident>(event).is_err())
+        {
+            return Err(CatalogError::InvalidHook {
+                hook: name,
+                error: "shared_event names the event type of a global read-host listener".into(),
+            });
         }
         if entry.stack_count.is_some() {
             if api.contract != Contract::Collect || api.out.is_none() || api.answered_by.is_some() {
@@ -414,6 +428,7 @@ impl Hook {
             scope,
             part: api.part,
             host: entry.host,
+            shared_event: entry.shared_event,
             context: entry.context,
             counterparts,
             version: entry.version.unwrap_or(1),
@@ -870,6 +885,7 @@ impl Hook {
             scope: None,
             part: None,
             host: None,
+            shared_event: None,
             context: None,
             counterparts: Counterparts::default(),
             version: 1,

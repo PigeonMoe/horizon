@@ -22,6 +22,12 @@ use crate::*;
 /// }
 /// ```
 pub trait LevelHost {
+    /// Resolve an item name in a read-only level callback. Malformed or unregistered
+    /// identifiers and hosts without a registry return None.
+    fn item_key_by_name(&self, _id: &str) -> Option<crate::ItemKey> {
+        None
+    }
+
     /// `BlockState.isFaceSturdy(level, pos, face, support)` of the block at `pos`: whether its
     /// `face` gives `support` (a full face, a centre post as a lantern or torch needs, a rigid
     /// rim), from its shape in this level (slabs and stairs by state, dynamic shapes with their

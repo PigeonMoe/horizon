@@ -2,14 +2,22 @@
 //! A paused pass
 //! observes nothing; a frozen world reports `world_running: false` except during a step.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use super::{
     Game,
     execution_role::ExecutionRole,
     scheduled_tasks::{SharedTasks, TaskPlace, run_all},
 };
+use horizon_core::identifier::Identifier;
 use mod_api::{ScheduleError, TaskId};
+use serde_json::value::RawValue;
 // Their old home, for mixin code that names them here.
 pub(super) use mod_api::{
     Authority, LifecycleContext, ServerTickPhase, TickId, WorldEpoch, WorldPhase,
@@ -18,6 +26,10 @@ pub(super) use mod_api::{
 /// Epoch allocation spans server and client `Game` instances and client level
 /// replacements, so the counter is process-wide.
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+const MOD_EVENT_QUEUE_CAPACITY: usize = 128;
+const MOD_EVENT_TICK_BUDGET: usize = 32;
+const MOD_EVENT_MAX_TOPIC_BYTES: usize = 128;
+const MOD_EVENT_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// A process-wide epoch no handle has carried yet: a server open's, or a
 /// client level's (`native_entity_refs.rs`), so a handle never crosses sides.
@@ -58,6 +70,33 @@ impl OpenAttempt {
     }
 }
 
+#[derive(Clone, Default)]
+struct ModEvents(Arc<Mutex<VecDeque<(String, String)>>>);
+
+impl ModEvents {
+    fn push(&self, topic: &str, json: &str) -> bool {
+        let mut queue = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if queue.len() >= MOD_EVENT_QUEUE_CAPACITY {
+            return false;
+        }
+        queue.push_back((topic.to_owned(), json.to_owned()));
+        true
+    }
+
+    fn take_ready(&self) -> Vec<(String, String)> {
+        let mut queue = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let ready = queue.len().min(MOD_EVENT_TICK_BUDGET);
+        queue.drain(..ready).collect()
+    }
+
+    fn clear(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
+}
+
 /// The lifecycle bookkeeping: the current attempt's epoch, session phase
 /// and non-paused tick count. It only decides whether a phase fires; every
 /// hook body is empty, so with no native mods nothing changes.
@@ -73,6 +112,8 @@ pub(super) struct NativeLifecycle {
     pub(super) client_http: super::native_http::SharedHttpQueue,
     /// The mods' client WebSockets (`websocket_open`): dropped whenever a world opens or closes.
     pub(super) websocket: super::native_websocket::SharedWebSocketQueue,
+    /// One queue per server epoch. Regions publish into it and only the global tick drains it.
+    mod_events: ModEvents,
     /// The section `entity_entering_section` files each entity under, for this epoch's world.
     pub(super) entity_sections: super::entity_sections::EntitySections,
     pub(super) section_observer: super::entity_sections::observer_cache::ObserverCache,
@@ -119,6 +160,7 @@ impl NativeLifecycle {
             tick_open: false,
             ..a
         });
+        self.mod_events = from.mod_events.clone();
         self.tasks = from.tasks.clone();
         self.http = from.http.clone();
         self.client_http = from.client_http.clone();
@@ -132,6 +174,7 @@ impl NativeLifecycle {
         self.http.clear();
         self.client_http.clear();
         self.websocket.clear();
+        self.mod_events = ModEvents::default();
         self.attempt = Some(OpenAttempt {
             authority,
             epoch,
@@ -163,6 +206,7 @@ impl NativeLifecycle {
         self.http.clear();
         self.client_http.clear();
         self.websocket.clear();
+        self.mod_events.clear();
         context
     }
 
@@ -170,6 +214,7 @@ impl NativeLifecycle {
         if let Some(attempt) = self.attempt.as_mut() {
             attempt.session = OpenState::Closing;
         }
+        self.mod_events.clear();
     }
 
     /// A failure after readiness retires the epoch, including during shutdown.
@@ -184,6 +229,7 @@ impl NativeLifecycle {
         self.http.clear();
         self.client_http.clear();
         self.websocket.clear();
+        self.mod_events.clear();
         context
     }
 
@@ -199,6 +245,7 @@ impl NativeLifecycle {
         self.http.clear();
         self.client_http.clear();
         self.websocket.clear();
+        self.mod_events.clear();
         context
     }
 
@@ -500,19 +547,137 @@ impl Game<'_> {
         self.native_lifecycle.tasks.cancel(owner, id)
     }
 
+    fn valid_mod_event(&self, topic: &str, payload_json: &str) -> bool {
+        self.native_lifecycle.attempt.is_some_and(|attempt| {
+            attempt.session == OpenState::Ready && attempt.authority != Authority::RemoteClient
+        }) && topic.len() <= MOD_EVENT_MAX_TOPIC_BYTES
+            && Self::valid_mod_payload(payload_json)
+            && mod_api::content::crash::current_native_mod().is_some_and(|owner| {
+                Identifier::parse_namespaced(topic).is_some_and(|id| id.namespace() == owner)
+            })
+    }
+
+    fn valid_mod_payload(json: &str) -> bool {
+        json.len() <= MOD_EVENT_MAX_PAYLOAD_BYTES && serde_json::from_str::<&RawValue>(json).is_ok()
+    }
+
+    pub(in crate::game) fn mod_action_cancelled(
+        &mut self,
+        topic: &str,
+        payload_json: &str,
+    ) -> bool {
+        if !self.valid_mod_event(topic, payload_json) {
+            return true;
+        }
+        let mut cancel = false;
+        self.native_mod_action_pre(mod_api::__private::ModActionPreCall {
+            topic,
+            payload_json,
+            cancel: &mut cancel,
+        });
+        cancel
+    }
+
+    pub(in crate::game) fn edit_mod_action(
+        &mut self,
+        topic: &str,
+        context_json: &str,
+        proposed_json: &str,
+    ) -> Option<String> {
+        if !self.valid_mod_event(topic, context_json) || !Self::valid_mod_payload(proposed_json) {
+            return None;
+        }
+        let mut result = proposed_json.to_owned();
+        let mut cancel = false;
+        self.native_mod_action_edit(mod_api::__private::ModActionEditCall {
+            topic,
+            context_json,
+            result_json: &mut result,
+            cancel: &mut cancel,
+        });
+        (!cancel && Self::valid_mod_payload(&result)).then_some(result)
+    }
+
+    pub(in crate::game) fn notify_mod_events(
+        &mut self,
+        topics: &[&str],
+        payloads_json: &[&str],
+    ) -> bool {
+        if !(1..=MOD_EVENT_TICK_BUDGET).contains(&topics.len())
+            || topics.len() != payloads_json.len()
+            || !topics
+                .iter()
+                .zip(payloads_json)
+                .all(|(topic, json)| self.valid_mod_event(topic, json))
+        {
+            return false;
+        }
+        for (topic, json) in topics.iter().zip(payloads_json) {
+            self.native_mod_event(topic, json);
+        }
+        true
+    }
+
+    pub(in crate::game) fn publish_mod_event(&mut self, topic: &str, payload_json: &str) -> bool {
+        self.valid_mod_event(topic, payload_json)
+            && self.native_lifecycle.mod_events.push(topic, payload_json)
+    }
+
     /// An errored tick returned at `result?` before this site.
     pub(super) fn native_lifecycle_server_tick_end(&mut self, paused: bool) {
         if let Some((context, phase)) = self.native_lifecycle.server_tick_end(paused) {
             self.native_lifecycle.read_scope = true;
             self.native_server_tick(&context, phase);
             self.native_lifecycle.read_scope = false;
+            // Never hold the queue lock during callbacks. A new publication waits for the next tick.
+            for (topic, payload_json) in self.native_lifecycle.mod_events.take_ready() {
+                self.native_mod_event(&topic, &payload_json);
+            }
         }
     }
 }
 
 #[cfg(test)]
+#[path = "native_lifecycle/mod_action_edit_tests.rs"]
+mod mod_action_edit_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regions_share_one_bounded_fifo_until_the_server_epoch_closes() {
+        let mut server = opening();
+        server.world_open_ready().unwrap();
+        let mut region = NativeLifecycle::default();
+        region.share_world_from(&server);
+        for n in 0..MOD_EVENT_QUEUE_CAPACITY {
+            let publisher = if n % 2 == 0 { &region } else { &server };
+            assert!(publisher.mod_events.push("claim:move", &n.to_string()));
+        }
+        assert!(!server.mod_events.push("claim:move", "null"));
+        let events = server.mod_events.take_ready();
+        assert_eq!(events.len(), MOD_EVENT_TICK_BUDGET);
+        for (n, (topic, payload)) in events.into_iter().enumerate() {
+            assert_eq!(topic, "claim:move");
+            assert_eq!(payload, n.to_string());
+        }
+        assert!(region.mod_events.push("claim:move", "null"));
+        server.begin_close();
+        assert!(region.mod_events.take_ready().is_empty());
+        server.world_close_final().unwrap();
+        server.begin_open(Authority::DedicatedServer);
+        server.world_open_ready().unwrap();
+        // Even a stale region handle cannot publish into the new world.
+        region.mod_events.push("claim:move", "false");
+        assert!(server.mod_events.take_ready().is_empty());
+        region.share_world_from(&server);
+        assert!(region.mod_events.push("claim:move", "true"));
+        assert_eq!(
+            server.mod_events.take_ready(),
+            [("claim:move".into(), "true".into())]
+        );
+    }
 
     #[test]
     fn client_epochs_never_emit_server_lifecycle_events() {
@@ -683,5 +848,260 @@ mod tests {
         assert!(lifecycle.world_close_failed().is_some());
         assert!(lifecycle.world_close_failed().is_none());
         assert!(lifecycle.world_close_final().is_none());
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_action_returns_its_listeners_decision_to_the_publisher_immediately() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use mod_api::{
+            Flow, Hooks, Host, ModActionPreEvent, ModEntry, ServerHost, ServerTickEvent,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct Publisher(Arc<Mutex<Vec<bool>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Publisher {
+            fn server_tick(&self, host: &mut dyn ServerHost, _: &mut ServerTickEvent<'_>) {
+                *self.0.lock().unwrap() = [
+                    ("publisher:research", "true"),
+                    ("publisher:research", "false"),
+                    ("other:research", "true"),
+                    ("publisher:research", "[] trailing"),
+                ]
+                .map(|(topic, payload)| host.mod_action_cancelled(topic, payload))
+                .into();
+            }
+        }
+
+        struct Policy(Arc<Mutex<Vec<String>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Policy {
+            fn mod_action_pre(&self, _: &dyn Host, event: &mut ModActionPreEvent<'_>) -> Flow {
+                assert_eq!(event.topic, "publisher:research");
+                self.0.lock().unwrap().push(event.payload_json.to_owned());
+                if event.payload_json == "true" {
+                    Flow::Continue
+                } else {
+                    Flow::Cancel
+                }
+            }
+        }
+
+        let decisions = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mods = vec![
+            ModEntry::new("publisher", Box::new(Publisher(decisions.clone()))),
+            ModEntry::new("policy", Box::new(Policy(seen.clone()))),
+        ]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                let _phase =
+                    mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+                assert!(game.mod_action_cancelled("publisher:research", "true"));
+                game.native_lifecycle.world_open_ready().unwrap();
+                assert!(game.mod_action_cancelled("publisher:research", "true"));
+                game.native_lifecycle_server_tick_start(true);
+                assert_eq!(*decisions.lock().unwrap(), [false, true, true, true]);
+                assert_eq!(*seen.lock().unwrap(), ["true", "false"]);
+                assert!(
+                    game.native_lifecycle
+                        .mod_events
+                        .0
+                        .lock()
+                        .unwrap()
+                        .is_empty()
+                );
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn notify_mod_events_validates_the_whole_batch_before_synchronous_delivery() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use mod_api::{Hooks, Host, ModEntry, ServerHost, ServerModEvent, ServerTickEvent};
+        use std::sync::{Arc, Mutex};
+
+        const LEAVE: &str = "publisher:leave";
+        const ENTER: &str = "publisher:enter";
+        const QUEUED: &str = "publisher:deferred";
+
+        #[derive(Clone, Default)]
+        struct Trace {
+            received: Arc<Mutex<Vec<String>>>,
+        }
+
+        struct Publisher(Trace);
+        #[mod_api::__subscriptions]
+        impl Hooks for Publisher {
+            fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
+                if !matches!(event.phase, ServerTickPhase::ServerTickEnd { .. }) {
+                    return;
+                }
+                assert!(!host.notify_mod_events(&[], &[]));
+                assert!(!host.notify_mod_events(&[LEAVE], &[]));
+                assert!(!host.notify_mod_events(&[LEAVE], &["1", "2"]));
+                assert!(!host.notify_mod_events(&[LEAVE, "listener:enter"], &["1", "2"]));
+                assert!(!host.notify_mod_events(&[LEAVE, ENTER], &["1", "null trailing"]));
+                let too_large = " ".repeat(MOD_EVENT_MAX_PAYLOAD_BYTES) + "0";
+                assert!(!host.notify_mod_events(&[LEAVE, ENTER], &["1", &too_large]));
+                assert!(!host.notify_mod_events(&[ENTER; 33], &["null"; 33]));
+                assert!(self.0.received.lock().unwrap().is_empty());
+
+                let mut queued = 0;
+                for pending in [
+                    MOD_EVENT_TICK_BUDGET - 1,
+                    MOD_EVENT_QUEUE_CAPACITY - 1,
+                    MOD_EVENT_QUEUE_CAPACITY,
+                ] {
+                    for i in queued..pending {
+                        assert!(host.publish_mod_event(QUEUED, &i.to_string()));
+                    }
+                    queued = pending;
+                    assert!(host.notify_mod_events(&[LEAVE, ENTER], &["1", "2"]));
+                    assert_eq!(
+                        std::mem::take(&mut *self.0.received.lock().unwrap()),
+                        ["publisher:leave 1", "publisher:enter 2"]
+                    );
+                }
+                assert!(!host.publish_mod_event(QUEUED, "null"));
+                assert!(host.notify_mod_events(&[LEAVE; 32], &["true"; 32]));
+                assert_eq!(self.0.received.lock().unwrap().len(), 32);
+                self.0.received.lock().unwrap().clear();
+            }
+        }
+
+        #[mod_api::__subscriptions]
+        impl Hooks for Trace {
+            fn mod_event(&self, _: &dyn Host, event: &ServerModEvent<'_>) {
+                self.received
+                    .lock()
+                    .unwrap()
+                    .push(format!("{} {}", event.topic, event.payload_json));
+            }
+        }
+
+        let trace = Trace::default();
+        let mods = vec![
+            ModEntry::new("publisher", Box::new(Publisher(trace.clone()))),
+            ModEntry::new("listener", Box::new(trace.clone())),
+        ]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                let _phase =
+                    mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+                game.native_lifecycle.world_open_ready().unwrap();
+                assert!(!game.notify_mod_events(&[ENTER], &["1"]));
+                game.native_lifecycle_server_tick_start(true);
+                game.native_lifecycle_server_tick_end(false);
+                assert_eq!(
+                    *trace.received.lock().unwrap(),
+                    (0..MOD_EVENT_TICK_BUDGET)
+                        .map(|i| format!("{QUEUED} {i}"))
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    game.native_lifecycle.mod_events.0.lock().unwrap().len(),
+                    MOD_EVENT_QUEUE_CAPACITY - MOD_EVENT_TICK_BUDGET
+                );
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn mod_events_are_delivered_after_the_publisher_in_fifo_order() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use mod_api::{Hooks, Host, ModEntry, ServerHost, ServerModEvent, ServerTickEvent};
+        use std::sync::{Arc, Mutex, atomic::AtomicBool};
+
+        #[derive(Default)]
+        struct Trace {
+            published: AtomicBool,
+            publishing: AtomicBool,
+            received: Mutex<Vec<String>>,
+        }
+
+        struct Publisher(Arc<Trace>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Publisher {
+            fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
+                if !matches!(event.phase, ServerTickPhase::ServerTickEnd { .. })
+                    || self.0.published.swap(true, Ordering::Relaxed)
+                {
+                    return;
+                }
+                self.0.publishing.store(true, Ordering::Relaxed);
+                assert!(!host.publish_mod_event("listener:update", "null"));
+                assert!(!host.publish_mod_event("publisher:UPDATE", "null"));
+                assert!(!host.publish_mod_event("publisher:update", "true false"));
+                assert!(!host.publish_mod_event(
+                    "publisher:update",
+                    &format!("\"{}\"", "x".repeat(MOD_EVENT_MAX_PAYLOAD_BYTES))
+                ));
+                for i in 0..MOD_EVENT_QUEUE_CAPACITY {
+                    assert!(host.publish_mod_event("publisher:update", &format!(" [ {i} ] ")));
+                }
+                assert!(!host.publish_mod_event("publisher:update", "null"));
+                self.0.publishing.store(false, Ordering::Relaxed);
+            }
+        }
+
+        struct Listener(Arc<Trace>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Listener {
+            fn mod_event(&self, _: &dyn Host, event: &ServerModEvent<'_>) {
+                assert!(!self.0.publishing.load(Ordering::Relaxed));
+                assert_eq!(event.topic, "publisher:update");
+                self.0
+                    .received
+                    .lock()
+                    .unwrap()
+                    .push(event.payload_json.to_owned());
+            }
+        }
+
+        let trace = Arc::new(Trace::default());
+        let mods = vec![
+            ModEntry::new("publisher", Box::new(Publisher(trace.clone()))),
+            ModEntry::new("listener", Box::new(Listener(trace.clone()))),
+        ]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                let _phase =
+                    mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+                game.native_lifecycle.world_open_ready().unwrap();
+                assert!(!game.publish_mod_event("publisher:update", "null"));
+                for tick in 1..=2 {
+                    game.native_lifecycle_server_tick_start(true);
+                    game.native_lifecycle_server_tick_end(false);
+                    assert_eq!(
+                        trace.received.lock().unwrap().len(),
+                        tick * MOD_EVENT_TICK_BUDGET
+                    );
+                }
+                assert_eq!(
+                    *trace.received.lock().unwrap(),
+                    (0..2 * MOD_EVENT_TICK_BUDGET)
+                        .map(|i| format!(" [ {i} ] "))
+                        .collect::<Vec<_>>()
+                );
+                game.native_lifecycle.begin_close();
+                game.native_lifecycle.world_close_final().unwrap();
+                game.native_lifecycle
+                    .begin_open(Authority::IntegratedServer);
+                game.native_lifecycle.world_open_ready().unwrap();
+                game.native_lifecycle_server_tick_start(true);
+                game.native_lifecycle_server_tick_end(false);
+                assert_eq!(
+                    trace.received.lock().unwrap().len(),
+                    2 * MOD_EVENT_TICK_BUDGET
+                );
+            });
+        });
     }
 }

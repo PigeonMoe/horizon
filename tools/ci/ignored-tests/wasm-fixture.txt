@@ -1,6 +1,7 @@
 # Tests that load the compiled wasm fixture mod (REFERENCE is the variable). The shards refuse
 # them by name without the input. Build fixtures and shared std locally, then run each alone with
 # `ignored_tests.py --needs HORIZON_WASM_FIXTURE --one-process-each`; no adopted workflow builds them.
+horizon-client game::native_lifecycle::mod_action_edit_tests::edit_mod_action_round_trips_between_compiled_wasm_and_native HORIZON_WASM_FIXTURE needs
 horizon-client game::native_server::wasm_selector_tests::wasm_selectors_resolve_in_game_and_refuse_before_guest_dispatch HORIZON_WASM_FIXTURE needs
 horizon-client game::native_server::wasm_selector_tests::wasm_server_tick_messages_reach_dedicated_game HORIZON_WASM_FIXTURE needs
 horizon-client game::native_hooks::math::tests::compiled_wasm_math_profile_import_matches_actual_game_host HORIZON_WASM_FIXTURE needs

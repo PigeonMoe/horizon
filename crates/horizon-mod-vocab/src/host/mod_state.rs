@@ -98,4 +98,40 @@ pub trait ModStateServerHost {
     /// Withdraws a task the calling mod scheduled: true if it was still waiting.
     #[access(WorldOnly)]
     fn cancel_task(&mut self, id: TaskId) -> bool;
+    /// Side: server.
+    /// Calls the read-only `mod_action_pre` listeners before returning to the publisher.
+    /// A cancellation or an invalid request returns true. A valid action with no listeners
+    /// returns false. The same topic ownership, JSON size and ready-server checks apply as
+    /// for `publish_mod_event`. This synchronous query does not enqueue a notification.
+    #[access(WorldOnly)]
+    fn mod_action_cancelled(&mut self, topic: &str, payload_json: &str) -> bool;
+    /// Side: server.
+    /// Offers a proposed JSON result to synchronous `mod_action_edit` listeners with a
+    /// read-only host. The context is immutable. Each listener sees the preceding result.
+    /// Returns the final JSON or None if cancelled, invalid, or outside the publisher's
+    /// ready-world scope. Each JSON document may contain up to 64 KiB.
+    #[access(WorldOnly)]
+    fn edit_mod_action(
+        &mut self,
+        topic: &str,
+        context_json: &str,
+        proposed_json: &str,
+    ) -> Option<String>;
+    /// Side: server.
+    /// Delivers 1 to 32 notifications to read-only `Hooks::mod_event` listeners before
+    /// returning. Topics and payloads correspond by index and must have equal lengths.
+    /// Validates the entire batch with the same topic, JSON and server checks as
+    /// `publish_mod_event`. On validation failure returns false without delivering any.
+    /// Delivery follows slice order, independently of the deferred notification queue.
+    #[access(WorldOnly)]
+    fn notify_mod_events(&mut self, topics: &[&str], payloads_json: &[&str]) -> bool;
+    /// Side: server.
+    /// Queues a notification for `Hooks::mod_event` on this ready server. The topic is a
+    /// resource identifier in the calling mod's namespace, at most 128 UTF-8 bytes. The
+    /// payload must be valid JSON and at most 64 KiB. Returns false if the call is outside the
+    /// owning mod's scope, the server is closing, or the arguments or queue capacity are exceeded.
+    /// The queue holds 128 notifications and delivers at most 32 per server tick in FIFO order.
+    /// Closing the world drops undelivered notifications.
+    #[access(WorldOnly)]
+    fn publish_mod_event(&mut self, topic: &str, payload_json: &str) -> bool;
 }

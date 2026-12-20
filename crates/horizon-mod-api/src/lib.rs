@@ -61,6 +61,13 @@ mod equip_reads;
 pub mod profiling;
 
 pub use mod_vocab::*;
+
+/// Sends an informational message to the game log from a mod callback.
+/// The WebAssembly guest logger forwards the level and the host adds the mod id.
+pub fn log_info(message: &str) {
+    log::info!("{message}");
+}
+
 /// Shared Wire values and the mod-side transport.
 pub mod wire {
     pub use mod_vocab::wire::*;

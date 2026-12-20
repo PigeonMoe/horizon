@@ -335,6 +335,11 @@ impl LevelRef {
     pub fn dimension(self) -> DimensionKey {
         self.dimension
     }
+    /// Name used by 26.3 PigeonMoe mods for [`LevelRef::world_uid`].
+    /// Both names use the same host call and persistent dimension identity.
+    pub fn world_uuid(self, host: &dyn Host) -> Option<u128> {
+        self.world_uid(host)
+    }
     /// The name of the level's dimension, for the game's own tables.
     // hidden: a game-side helper; mods ask the host
     #[doc(hidden)]
