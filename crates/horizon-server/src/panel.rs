@@ -24,6 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod plugins;
+
 /// The header that carries the session on every request the page makes.
 const SESSION_HEADER: &str = "x-horizon-session";
 /// How long a login link works.
@@ -332,7 +334,11 @@ fn handle(shared: &Arc<Shared>, address: SocketAddr, request: &Request) -> Respo
     if path == "/api/v1/panel/login" {
         return Response::error(403, "login links come from `horizon-server panel` only");
     }
-    api::route(shared, request)
+    match (method, path) {
+        ("GET", "/api/v1/panel/plugins") => plugins::list(shared),
+        ("POST", "/api/v1/panel/plugins/action") => plugins::run(shared, &request.body),
+        _ => api::route(shared, request),
+    }
 }
 
 /// Starts the panel on `address`.

@@ -278,6 +278,10 @@ select option { background: var(--base); color: #fff; }
 .row-side { font: 12px var(--mono); color: var(--ink-60); white-space: nowrap; }
 .row-actions { display: flex; gap: 4px; opacity: 0.85; }
 .rows li:hover .row-actions, .rows li:focus-within .row-actions { opacity: 1; }
+#plugins .row-actions { flex-wrap: wrap; justify-content: end; max-width: 55%; }
+#plugins button { min-height: 30px; height: auto; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+#plugins .row-main small, #plugins .row-side { white-space: normal; overflow-wrap: anywhere; }
+#plugins .row-side { max-width: 25%; }
 .avatar {
   width: 34px;
   height: 34px;
@@ -404,6 +408,7 @@ dialog p { margin: 0 0 16px; color: var(--ink-80); }
   .split { grid-template-columns: minmax(0, 1fr); }
   .rows li { flex-wrap: wrap; }
   .row-actions { width: 100%; justify-content: flex-end; margin-top: -4px; }
+  #plugins .row-actions { max-width: 100%; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .stat { padding: 12px 14px; }
   .stat header { flex-direction: column; align-items: flex-start; gap: 2px; }

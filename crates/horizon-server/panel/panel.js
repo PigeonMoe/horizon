@@ -202,6 +202,7 @@ const PAGES = {
   overview: ["Overview", "How the server is doing right now."],
   players: ["Players", "Who is online, who may join and who is banned."],
   console: ["Console", "The server's log as it happens. Commands run as if typed in the server's console."],
+  plugins: ["Plugins", "Packages loaded by the running game and actions set up on this server."],
   backups: ["Backups", "Zips of the world and the settings in backups/. Restoring keeps the current world as a backup."],
   reports: ["Crash reports", "The game writes one each time it stops unexpectedly."],
 };
@@ -219,6 +220,7 @@ function route() {
   $("page-lead").textContent = PAGES[page][1];
   document.title = `${PAGES[page][0]} · ${state.config ? state.config.server.motd : "Horizon server"}`;
   if (page === "console") scrollLog(true);
+  if (page === "plugins" && !$("app").hidden) refreshPlugins();
   if (state.status) renderUpdate(state.status.update);
   renderCharts();
 }
@@ -559,6 +561,62 @@ async function readCrash(name) {
   }
 }
 
+// --- Plugins --------------------------------------------------------------------------------------------
+
+let pluginKey;
+let readingPlugins = false;
+async function refreshPlugins() {
+  if (readingPlugins) return;
+  readingPlugins = true;
+  const status = $("plugin-status");
+  try {
+    const { plugins } = await api("GET", "/api/v1/panel/plugins");
+    const key = JSON.stringify(plugins);
+    if (key !== pluginKey) {
+      fill("plugins", null, plugins.map(({ id, version, card }) => h("li", {},
+        h("span", { class: "file-icon", "aria-hidden": "true" }, icon("puzzle")),
+        h("span", { class: "row-main" },
+          h("b", {}, card ? card.title : id),
+          card && h("small", {}, card.description ? `${id} · ${card.description}` : id),
+        ),
+        version && h("span", { class: "row-side" }, version),
+        card && card.actions.length > 0 && h("span", { class: "row-actions" },
+          card.actions.map((action) => button(action.label, () => pluginAction(id, card.title, action), { kind: "ghost" })),
+        ),
+      )));
+      pluginKey = key;
+      $("plugin-output").hidden = true;
+    }
+    status.hidden = plugins.length > 0;
+    if (!status.hidden) status.textContent = "No plugins loaded.";
+  } catch (e) {
+    if (e instanceof SignedOut) show("signed-out");
+    pluginKey = undefined;
+    $("plugins").replaceChildren();
+    $("plugin-output").hidden = true;
+    status.textContent = e.message;
+    status.hidden = false;
+  } finally {
+    readingPlugins = false;
+  }
+}
+
+async function pluginAction(plugin, title, action) {
+  if (!await ask({ title: `${action.label}?`, text: title, ok: "Run" })) return;
+  const output = $("plugin-output");
+  const inventory = pluginKey;
+  output.hidden = true;
+  try {
+    const reply = await api("POST", "/api/v1/panel/plugins/action", { plugin, action: action.id });
+    if (inventory !== pluginKey) return;
+    output.textContent = [`${title} · ${action.label}`, ...(reply.output || [])].join("\n");
+    output.hidden = false;
+  } catch (e) {
+    if (e instanceof SignedOut) show("signed-out");
+    toast(e.message, true);
+  }
+}
+
 // --- Polling --------------------------------------------------------------------------------------------
 
 async function refreshLists() {
@@ -618,7 +676,10 @@ async function poll() {
     renderCharts();
     state.logNext = logs.next;
     appendLog(logs.lines);
-    if (ticks++ % 5 === 0) await refreshLists();
+    if (ticks++ % 5 === 0) {
+      await refreshLists();
+      if (page === "plugins") refreshPlugins();
+    }
     if (ticks % 30 === 0) loadConfig();
   } catch (e) {
     if (e instanceof SignedOut) show("signed-out");

@@ -809,6 +809,24 @@ service manager's job). Whitelist and bans go through the console for now.
 **Updates:** when a newer release is out, the panel says so with an Update button, which runs the same
 path as `horizon-server update` (section 7) and then shows how it went.
 
+**Plugins.** This page lists the running engine's loaded packages. To add buttons for a package, place
+an operator-reviewed `panel-plugins/<id>.toml` in the server folder. For example, `panel-plugins/slimefun.toml`
+can contain the following card.
+
+```toml
+title = "Slimefun"
+[[actions]]
+id = "status"
+label = "Show status"
+command = "slimefun status"
+```
+
+The panel reads the cards while the page is open. Each button runs one fixed console command after
+confirmation. Its first word must match the package ID. The supervisor reserves `restart` for its own
+validated restart path. The browser sends only the plugin and action IDs. The supervisor rereads the card
+and checks that the package is still loaded on the same engine connection used to run the command.
+Missing or invalid cards leave the package visible without buttons. Existing `[config]` sections are ignored.
+
 **Later:** bans and IP bans, worlds, `server.properties` import, logs and crash reports, and modpacks (with
 the modpack work).
 
