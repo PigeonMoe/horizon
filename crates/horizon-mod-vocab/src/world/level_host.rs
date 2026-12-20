@@ -48,9 +48,52 @@ pub trait LevelHost {
     fn is_solid_render(&self, _pos: [i32; 3]) -> Option<bool> {
         None
     }
+    /// The registered dimension name of the level behind this view, when available.
+    fn dimension_name(&self) -> Option<String> {
+        None
+    }
+
+    /// Resolve a resident block entity in a loaded chunk of this level. A
+    /// removed entity's drop snapshot is only available through its event handle.
+    fn block_entity_at(&self, _pos: [i32; 3]) -> Option<crate::BlockEntityRef> {
+        None
+    }
+
     /// Read a block entity's saved data without identity metadata from this level.
     /// Stale generations and handles from another level or world return None.
     fn block_entity_data(&self, _entity: crate::BlockEntityRef) -> Option<crate::Compound> {
+        None
+    }
+
+    /// Read a registered attachment's persisted value from this level, without
+    /// decoding it or inserting a default. During block drops, the handle reads
+    /// the removed block entity's snapshot. Stale handles and attachments with
+    /// no persistence codec return None.
+    fn block_entity_saved_attachment(
+        &self,
+        _entity: crate::BlockEntityRef,
+        _namespace: &str,
+        _name: &str,
+    ) -> Option<crate::Compound> {
+        None
+    }
+
+    /// Read the persisted value of a loaded chunk attachment without decoding or creating it.
+    /// Missing, unloaded or out-of-scope chunks return None. This is available during block
+    /// drops so storage associated with a block without a block entity can be recovered.
+    fn chunk_saved_attachment(
+        &self,
+        _chunk: [i32; 2],
+        _namespace: &str,
+        _name: &str,
+    ) -> Option<crate::Compound> {
+        None
+    }
+
+    /// Snapshot a persisted attachment from the authoritative save, shared by its dimensions.
+    /// Only the calling mod's namespace is readable. An absent or invalid attachment or a
+    /// level without an authoritative save returns None. Reads never decode or create a value.
+    fn server_saved_attachment(&self, _namespace: &str, _name: &str) -> Option<crate::Compound> {
         None
     }
 

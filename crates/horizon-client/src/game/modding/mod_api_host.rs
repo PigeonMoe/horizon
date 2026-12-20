@@ -6,6 +6,14 @@ use {
     horizon_world::level::Ticks,
 };
 
+pub(super) fn saved_attachment(
+    attachments: &mod_api::Attachments,
+    namespace: &str,
+    name: &str,
+) -> Option<mod_api::Compound> {
+    attachments.persisted_value(namespace, name).ok()?.cloned()
+}
+
 fn world_attachments(
     world: &mut horizon_client::world::World,
     holder: mod_api::Holder,
@@ -584,6 +592,14 @@ impl mod_api::LevelHost for super::GameLevel<'_> {
                 .solid_render,
         )
     }
+    fn dimension_name(&self) -> Option<String> {
+        Some(self.api_level?.dimension_id().to_owned())
+    }
+
+    fn block_entity_at(&self, pos: [i32; 3]) -> Option<mod_api::BlockEntityRef> {
+        super::native_block_entity_refs::block_entity_at(self.world, self.api_level?, pos)
+    }
+
     fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
         use mod_api::__private::game::Fields;
         let fields = entity.fields();
@@ -606,6 +622,51 @@ impl mod_api::LevelHost for super::GameLevel<'_> {
         let entity = self.world.block_entities.get(&key)?;
         let name = &self.facts.get(self.world.block(x, y, z)).name;
         super::native_block_entity_refs::save_without_metadata(self.world, key, entity, name)
+    }
+
+    fn block_entity_saved_attachment(
+        &self,
+        entity: mod_api::BlockEntityRef,
+        namespace: &str,
+        name: &str,
+    ) -> Option<mod_api::Compound> {
+        use mod_api::__private::game::Fields;
+        let fields = entity.fields();
+        if self.api_level != Some(fields.level) {
+            return None;
+        }
+        let [x, y, z] = fields.position;
+        let key = (x, y, z);
+        let entities = &self.world.block_entities;
+        let attachments = if entities.generation(&key) == Some(fields.generation) {
+            entities.attachments(key)?
+        } else {
+            entities
+                .broken(&key, fields.generation)?
+                .attachments
+                .as_ref()?
+        };
+        saved_attachment(attachments, namespace, name)
+    }
+
+    fn chunk_saved_attachment(
+        &self,
+        [x, z]: [i32; 2],
+        namespace: &str,
+        name: &str,
+    ) -> Option<mod_api::Compound> {
+        let saved = self.world.chunks.get(&(x, z))?.saved.as_ref()?;
+        saved_attachment(&saved.attachments, namespace, name)
+    }
+
+    fn server_saved_attachment(&self, namespace: &str, name: &str) -> Option<mod_api::Compound> {
+        if mod_api::content::crash::current_native_mod() != Some(namespace) || name.is_empty() {
+            return None;
+        }
+        let id = mod_api::Identifier::from_parts(namespace, name).ok()?;
+        self.server_attachments?
+            .read(|store| saved_attachment(store, id.namespace(), id.path()))
+            .ok()?
     }
 
     fn block_state_id(&self, name: &str) -> Option<mod_api::BlockState> {
@@ -1017,6 +1078,31 @@ where
     L: std::ops::Deref<Target = super::GameLevel<'a>>,
     T: std::ops::Deref<Target = Ticks>,
 {
+    fn dimension_name(&self) -> Option<String> {
+        mod_api::LevelHost::dimension_name(&*self.level)
+    }
+    fn block_entity_at(&self, pos: [i32; 3]) -> Option<mod_api::BlockEntityRef> {
+        mod_api::LevelHost::block_entity_at(&*self.level, pos)
+    }
+    fn block_entity_saved_attachment(
+        &self,
+        entity: mod_api::BlockEntityRef,
+        namespace: &str,
+        name: &str,
+    ) -> Option<mod_api::Compound> {
+        mod_api::LevelHost::block_entity_saved_attachment(&*self.level, entity, namespace, name)
+    }
+    fn chunk_saved_attachment(
+        &self,
+        chunk: [i32; 2],
+        namespace: &str,
+        name: &str,
+    ) -> Option<mod_api::Compound> {
+        mod_api::LevelHost::chunk_saved_attachment(&*self.level, chunk, namespace, name)
+    }
+    fn server_saved_attachment(&self, namespace: &str, name: &str) -> Option<mod_api::Compound> {
+        mod_api::LevelHost::server_saved_attachment(&*self.level, namespace, name)
+    }
     fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
         mod_api::LevelHost::block_entity_data(&*self.level, entity)
     }

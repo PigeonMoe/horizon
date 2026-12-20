@@ -282,6 +282,7 @@ impl TickerJournal {
 /// A removed block entity held for the `block_drops` event of its break: its position, the
 /// identity it had and its saved data, read before the removal took its `CustomName` away.
 pub struct Broken {
+    pub attachments: Option<horizon_mod_runtime::attachments::Attachments>,
     pub pos: Pos,
     pub generation: u64,
     pub data: horizon_core::nbt::Compound,
@@ -1350,13 +1351,9 @@ impl BlockEntities {
     /// answers reads, and nothing else. One slot: a second hold replaces the first. Listeners of
     /// the event it serves read through a shared host and cannot start another break, so the two
     /// do not nest today; a hook that could would hold per break instead.
-    pub fn hold_broken(&mut self, pos: Pos, generation: u64, data: horizon_core::nbt::Compound) {
-        let pos = self.stored(pos);
-        self.broken = Some(Broken {
-            pos,
-            generation,
-            data,
-        });
+    pub fn hold_broken(&mut self, mut snapshot: Broken) {
+        snapshot.pos = self.stored(snapshot.pos);
+        self.broken = Some(snapshot);
     }
     /// The data [`Self::hold_broken`] holds, if it is that of the block entity at `pos` with
     /// `generation`.

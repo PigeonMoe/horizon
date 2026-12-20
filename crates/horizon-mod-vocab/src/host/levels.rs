@@ -529,6 +529,15 @@ pub trait LevelsBackend {
     /// (`ClientLevel.hasChunkAt`). API 381.
     #[access(WorldOnly)]
     fn level_is_loaded(&self, level: LevelRef, pos: [i32; 3]) -> bool;
+    /// Side: server. Snapshot a chunk attachment without loading or changing the chunk.
+    #[access(WorldOnly)]
+    fn level_loaded_chunk_attachment(
+        &self,
+        level: LevelRef,
+        chunk: [i32; 2],
+        namespace: &str,
+        name: &str,
+    ) -> Option<Compound>;
     /// Side: server.
     /// Whether a resident block offers an item handler during provider discovery.
     #[access(WorldOnly)]

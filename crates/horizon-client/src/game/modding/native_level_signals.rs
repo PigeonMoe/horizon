@@ -180,6 +180,34 @@ impl SignalAccess for ReadLevel<'_, '_> {
 }
 
 impl LevelHost for ReadLevel<'_, '_> {
+    fn dimension_name(&self) -> Option<String> {
+        Some(self.level.dimension_id().to_owned())
+    }
+    fn block_entity_at(&self, pos: [i32; 3]) -> Option<mod_api::BlockEntityRef> {
+        self.game.block_entity(self.level, pos)
+    }
+    fn block_entity_saved_attachment(
+        &self,
+        entity: mod_api::BlockEntityRef,
+        namespace: &str,
+        name: &str,
+    ) -> Option<mod_api::Compound> {
+        use mod_api::__private::game::Fields;
+        if entity.fields().level != self.level {
+            return None;
+        }
+        self.game
+            .block_entity_saved_attachment(entity, namespace, name)
+    }
+    fn chunk_saved_attachment(
+        &self,
+        chunk: [i32; 2],
+        namespace: &str,
+        name: &str,
+    ) -> Option<mod_api::Compound> {
+        self.game
+            .level_loaded_chunk_attachment(self.level, chunk, namespace, name)
+    }
     fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
         use mod_api::__private::game::Fields;
         if entity.fields().level != self.level {

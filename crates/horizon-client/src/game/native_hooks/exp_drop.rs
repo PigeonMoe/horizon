@@ -96,11 +96,8 @@ impl Game<'_> {
             let amount = level
                 .part_break_experience(pos, state, breaker, tool.as_ref())
                 .unwrap_or_else(|| {
-                    horizon_world::level::removal::break_experience(
-                        &mut level.world.random,
-                        kind,
-                    )
-                    .unwrap_or(0)
+                    horizon_world::level::removal::break_experience(&mut level.world.random, kind)
+                        .unwrap_or(0)
                 });
             Some(
                 if tool
@@ -148,25 +145,30 @@ impl Game<'_> {
 /// removal clears from the level.
 pub(in crate::game) type LiveBlockEntity = (
     horizon_client::containers::BlockEntity,
-    Option<(Compound, u64)>,
+    Option<horizon_client::block_entities::Broken>,
 );
 
 impl Game<'_> {
-    /// The block entity at `key` as a player's break finds it before the removal takes it out of
-    /// the world. The saved data is read only when a `block_drops` listener will want it.
+    /// The block entity at `key` before the removal takes it out of the world.
+    /// Snapshot the saved data when the applicable drop hook has a listener.
     pub(in crate::game) fn live_block_entity(
         &self,
         key: (i32, i32, i32),
         block: &str,
+        hook: mod_api::HookId,
     ) -> Option<LiveBlockEntity> {
         let entity = self.world.block_entities.get(&key)?.clone();
-        let view = (self.native_authoritative()
-            && mod_api::__private::listened(mod_api::HookId::BlockDrops))
-        .then(|| {
-            let data = self.saved_block_entity_data(key, &entity, block)?;
-            Some((data, self.world.block_entities.generation(&key)?))
-        })
-        .flatten();
+        let view = (self.native_authoritative() && mod_api::__private::listened(hook))
+            .then(|| {
+                let data = self.saved_block_entity_data(key, &entity, block)?;
+                Some(horizon_client::block_entities::Broken {
+                    pos: key,
+                    generation: self.world.block_entities.generation(&key)?,
+                    data,
+                    attachments: self.world.block_entities.attachments(key).cloned(),
+                })
+            })
+            .flatten();
         Some((entity, view))
     }
     /// `Block.dropResources` for a player's break (`block_dropped`), with the data of the block
@@ -183,16 +185,22 @@ impl Game<'_> {
     ) -> crate::game::spill::BlockDrops {
         let ([x, y, z], state) = at;
         let (breaker, tool, live) = who;
-        if let Some((data, generation)) = live.and_then(|(_, view)| view) {
-            self.world
-                .block_entities
-                .hold_broken((x, y, z), generation, data);
-        }
-        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.with_level(|_, level, _| {
+        self.with_broken_block_entity(live, |game| {
+            game.with_level(|_, level, _| {
                 level.block_dropped(BlockPos::new(x, y, z), state, breaker, tool, loot.0, loot.1)
             })
-        }));
+        })
+    }
+
+    fn with_broken_block_entity<T>(
+        &mut self,
+        live: Option<LiveBlockEntity>,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if let Some(snapshot) = live.and_then(|(_, view)| view) {
+            self.world.block_entities.hold_broken(snapshot);
+        }
+        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self)));
         self.world.block_entities.release_broken();
         dropped.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }

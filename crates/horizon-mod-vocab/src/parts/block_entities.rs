@@ -32,6 +32,34 @@ pub(crate) struct ServerLevelView<'a> {
 }
 
 impl crate::LevelHost for ServerLevelView<'_> {
+    fn dimension_name(&self) -> Option<String> {
+        self.level.dimension().id(self.host)
+    }
+    fn block_entity_at(&self, pos: [i32; 3]) -> Option<crate::BlockEntityRef> {
+        self.host.block_entity(self.level, pos)
+    }
+    fn block_entity_saved_attachment(
+        &self,
+        entity: crate::BlockEntityRef,
+        namespace: &str,
+        name: &str,
+    ) -> Option<crate::Compound> {
+        let backend = crate::backend_of(self.host)?;
+        if backend.block_entity_level(entity)? != self.level {
+            return None;
+        }
+        self.host
+            .block_entity_saved_attachment(entity, namespace, name)
+    }
+    fn chunk_saved_attachment(
+        &self,
+        chunk: [i32; 2],
+        namespace: &str,
+        name: &str,
+    ) -> Option<crate::Compound> {
+        crate::backend_of(self.host)?
+            .level_loaded_chunk_attachment(self.level, chunk, namespace, name)
+    }
     fn has_item_capability(&self, pos: [i32; 3], side: Option<crate::Direction>) -> Option<bool> {
         crate::backend_of(self.host)?.level_has_item_capability(self.level, pos, side)
     }

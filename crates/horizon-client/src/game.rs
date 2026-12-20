@@ -432,6 +432,7 @@ struct GameLevel<'w> {
     cake_requested: std::cell::Cell<bool>,
     cake_answer: Option<bool>,
     api_level: Option<mod_api::LevelRef>,
+    server_attachments: Option<horizon_mod_runtime::attachments::server::ServerView<'w>>,
     positions: piston_carry_state::PositionState<'w>,
     border: &'w horizon_core::geometry::border::BorderGeometry,
     world: &'w mut World,
@@ -3525,6 +3526,8 @@ impl Game<'_> {
             cake_requested: std::cell::Cell::new(false),
             cake_answer: None,
             api_level: self.level(self.dim.id()),
+            server_attachments: (native_authoritative && !self.world_root.as_os_str().is_empty())
+                .then(|| self.transactions.server_view(&self.level.server_attachments)),
             command_block_transition: None,
             positions: piston_carry_state::PositionState {
                 gateways: &mut self.be_anims.gateway_servers,
@@ -4835,7 +4838,7 @@ impl Game<'_> {
         } else {
             self.loot_block_entity(pos, &facts.name)
         };
-        let live = self.live_block_entity(key, &facts.name);
+        let live = self.live_block_entity(key, &facts.name, mod_api::HookId::BlockDrops);
         if let Some((entity, _)) = &live {
             self.pending
                 .record_from(&self.world, pos, entity, &facts.name);

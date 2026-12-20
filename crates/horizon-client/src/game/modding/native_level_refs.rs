@@ -112,6 +112,34 @@ impl horizon_world::level::LevelAccess for FireOddsView<'_, '_> {
 }
 
 impl mod_api::LevelHost for FireOddsView<'_, '_> {
+    fn dimension_name(&self) -> Option<String> {
+        Some(self.level.dimension_id().to_owned())
+    }
+    fn block_entity_at(&self, pos: [i32; 3]) -> Option<mod_api::BlockEntityRef> {
+        self.game.block_entity(self.level, pos)
+    }
+    fn block_entity_saved_attachment(
+        &self,
+        entity: mod_api::BlockEntityRef,
+        namespace: &str,
+        name: &str,
+    ) -> Option<mod_api::Compound> {
+        use mod_api::__private::game::Fields;
+        if entity.fields().level != self.level {
+            return None;
+        }
+        self.game
+            .block_entity_saved_attachment(entity, namespace, name)
+    }
+    fn chunk_saved_attachment(
+        &self,
+        chunk: [i32; 2],
+        namespace: &str,
+        name: &str,
+    ) -> Option<mod_api::Compound> {
+        self.game
+            .level_loaded_chunk_attachment(self.level, chunk, namespace, name)
+    }
     fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
         use mod_api::__private::game::Fields;
         let fields = entity.fields();
@@ -1297,6 +1325,21 @@ impl Game<'_> {
         self.native_level_read_world(level)
             .is_some_and(|w| w.is_loaded_at(pos[0], pos[1], pos[2]))
     }
+    pub(super) fn level_loaded_chunk_attachment(
+        &self,
+        level: LevelRef,
+        [x, z]: [i32; 2],
+        namespace: &str,
+        name: &str,
+    ) -> Option<mod_api::Compound> {
+        if !self.level_in_place(level) {
+            return None;
+        }
+        let world = self.native_level_world(level)?;
+        let saved = world.chunks.get(&(x, z))?.saved.as_ref()?;
+        super::mod_api_host::saved_attachment(&saved.attachments, namespace, name)
+    }
+
     pub(super) fn level_has_item_capability(
         &self,
         level: LevelRef,
