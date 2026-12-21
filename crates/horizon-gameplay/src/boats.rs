@@ -72,6 +72,8 @@ pub struct Boat {
     pub tick_count: i32,
     /// Server tick in which the boat last moved under its own tick.
     pub last_tick: Option<u64>,
+    /// Last pose published to riders, reset with the live entity.
+    pub published_pose: Option<(Vec3, [f32; 2])>,
     /// `AbstractBoat.bubbleMultiplier`, `bubbleAngle` and `bubbleAngleO`
     /// (a client's).
     pub bubble_multiplier: f32,
@@ -197,6 +199,7 @@ impl Boat {
             bubble_down: false,
             eject_riders: false,
             tick_count: 0,
+            published_pose: None,
             last_tick: None,
             bubble_multiplier: 0.0,
             bubble_angle: 0.0,

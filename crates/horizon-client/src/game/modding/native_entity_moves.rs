@@ -1050,16 +1050,13 @@ impl Game<'_> {
                 let Some(motion) = motion else {
                     return false;
                 };
-                motion.velocity = change(motion.velocity);
-                let v = motion.velocity;
-                g.send(
-                    &horizon_protocol::packets::play::Clientbound::SetEntityMotion(
-                        horizon_protocol::packets::play::SetEntityMotion {
-                            id: g.entity_id,
-                            velocity: [v.x, v.y, v.z],
-                        },
-                    ),
-                );
+                let velocity = change(motion.velocity);
+                motion.velocity = velocity;
+                if target == Target::Player && motion.teleported {
+                    g.motion_after_teleport = Some(velocity);
+                } else {
+                    g.send_motion(velocity);
+                }
                 true
             })
             .unwrap_or(false)

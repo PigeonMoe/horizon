@@ -8,6 +8,9 @@
 #[path = "minecarts/dismount_tests.rs"]
 mod dismount_tests;
 #[cfg(test)]
+#[path = "minecarts/cart_rollback_tests.rs"]
+mod cart_rollback_tests;
+#[cfg(test)]
 #[path = "minecarts/lifetime_tests.rs"]
 mod lifetime_tests;
 #[cfg(test)]
@@ -19,6 +22,7 @@ mod save_lending;
 mod section_steps;
 
 use super::{Game, Hit, InteractTarget, Keys, entity::Entity};
+use super::{lan_vehicles::GuestDismount, native_hooks::VehicleRollback};
 use horizon_client::actions::Action;
 use horizon_client::entity_rules::EntityRules;
 use horizon_client::mobs::seen_grid::SeenGrid;
@@ -27,6 +31,7 @@ use horizon_client::{
     items::ItemStack,
     mesher::Vertex,
     mobs::{Species, Who, anim::Poses, riders},
+    motion::PlayerMotion,
     particles::{ParticleOptions, ParticleType},
     pose::{Dimensions, Pose},
     random_source,
@@ -83,6 +88,15 @@ mod near_carts;
 pub(super) use hit::CartHit;
 // The cart state and its pure rules live in horizon-gameplay; the old paths keep working.
 pub(in crate::game) use horizon_gameplay::minecarts::*;
+
+#[derive(Default)]
+struct CartRiderTick {
+    rollback: Option<VehicleRollback>,
+    // A callback can move the guest itself, leaving no landing to commit.
+    guest_ejected: bool,
+    dismount: Option<GuestDismount>,
+}
+
 impl Game<'_> {
     /// `getCurrentBlockPosOrRailBelow`.
     fn rail_block(&self, p: Vec3) -> [i32; 3] {
@@ -612,6 +626,7 @@ impl Game<'_> {
         c: &mut Minecart,
         intent: [f64; 2],
         hopper_consumed: &mut bool,
+        rider: &mut CartRiderTick,
     ) {
         // `TrackIteration`: the slope, halt and boost speeds each apply once
         // per tick, and the iteration keeps moving while distance is left.
@@ -648,7 +663,7 @@ impl Game<'_> {
             c.previous_pitch = c.pitch;
             self.note_cart_pass(c, pos);
             if &*rail.name == "minecraft:activator_rail" {
-                self.activate_cart(c, rail.powered);
+                self.activate_cart(c, rail.powered, rider);
             }
             let ridden = self.cart_is_vehicle(c.id);
             let initial_h = c.velocity.horizontal_distance();
@@ -911,6 +926,7 @@ impl Game<'_> {
         intent: [f64; 2],
         slot: usize,
         index: &mut CartIndex,
+        rider: &mut CartRiderTick,
     ) -> bool {
         #[cfg(not(test))]
         let cache_enabled = true;
@@ -949,20 +965,50 @@ impl Game<'_> {
         // applyGravity
         c.velocity.y -= c.get_gravity();
         let pos = self.rail_block(c.position);
+        let experimental = self.minecart_improvements();
         let mut hopper_consumed = false;
-        if self.minecart_improvements() {
-            self.move_along_track_new(c, intent, &mut hopper_consumed);
+        let old_rail = if experimental {
+            self.move_along_track_new(c, intent, &mut hopper_consumed, rider);
+            None
         } else if let Some(rail) = self.rail(Some(c.id), pos[0], pos[1], pos[2]) {
             c.on_rails = true;
             self.move_along_track(c, pos, &rail, intent, slot);
-            self.note_cart_pass(c, pos);
-            if &*rail.name == "minecraft:activator_rail" {
-                self.activate_cart(c, rail.powered);
-            }
+            Some(rail)
         } else {
             c.on_rails = false;
             self.come_off_track(c);
             c.fire_move_at = Some(c.position);
+            None
+        };
+        let ejecting_rail = old_rail.as_ref().is_some_and(|rail| {
+            c.kind == CartKind::Rideable
+                && rail.powered
+                && &*rail.name == "minecraft:activator_rail"
+        });
+        // Paper observes the remaining passengers after the rail behavior
+        // runs, so a rider already ejected cannot veto the cart's movement.
+        if ejecting_rail {
+            self.note_cart_pass(c, pos);
+            self.activate_cart(c, true, rider);
+        }
+        let denied = self.ridden_hull_move_denial(c.id, c.previous, c.position);
+        let restore_pose = |cart: &mut Minecart| {
+            cart.position = cart.previous;
+            cart.yaw = cart.previous_yaw;
+            cart.pitch = cart.previous_pitch;
+        };
+        if let Some((_, paper_rollback)) = denied {
+            c.velocity = Vec3::ZERO;
+            c.lerp_steps.clear();
+            c.fall_blast = None;
+            if !paper_rollback {
+                restore_pose(c);
+            }
+        } else if !ejecting_rail && let Some(rail) = old_rail {
+            self.note_cart_pass(c, pos);
+            if &*rail.name == "minecraft:activator_rail" {
+                self.activate_cart(c, rail.powered, rider);
+            }
         }
         // Only the movement above uses the snapshot. Drop it before storing the cart.
         c.near_carts = None;
@@ -986,6 +1032,21 @@ impl Game<'_> {
             }
             c.yaw %= 360.0;
             c.pitch %= 360.0;
+        }
+        if let Some((player, true)) = denied {
+            rider.rollback = self.edit_vehicle_rollback(
+                c.id,
+                player,
+                (c.position, [c.yaw, c.pitch]),
+                (c.previous, [c.previous_yaw, c.previous_pitch]),
+            );
+            if !rider
+                .rollback
+                .as_ref()
+                .is_some_and(VehicleRollback::keeps_attempted_pose)
+            {
+                restore_pose(c);
+            }
         }
         if !self.minecart_improvements() {
             self.cart_block_effects(c, None);
@@ -1101,7 +1162,7 @@ impl Game<'_> {
         );
     }
     /// `activateMinecart` on an activator rail.
-    fn activate_cart(&mut self, c: &mut Minecart, powered: bool) {
+    fn activate_cart(&mut self, c: &mut Minecart, powered: bool, tick: &mut CartRiderTick) {
         match c.kind {
             CartKind::Rideable if powered => {
                 // Minecart.activateMinecart: ejectPassengers.
@@ -1110,6 +1171,21 @@ impl Game<'_> {
                     && self.riding == Some(c.id)
                 {
                     self.riding = None;
+                    if self.lan_acting.is_some() {
+                        tick.guest_ejected = true;
+                        // stopRiding chooses the landing before the rest of
+                        // the cart tick can change its position or heading.
+                        if let Some(rider) = self.player.as_ref() {
+                            let landing =
+                                if let Some(landing) = self.portal_dismount_point(c.position) {
+                                    landing
+                                } else {
+                                    let target = self.cart_dismount_target(c, rider);
+                                    self.apply_cart_dismount_pose(target)
+                                };
+                            tick.dismount = self.admit_guest_dismount(landing);
+                        }
+                    }
                 }
                 for (_, rider, player) in self.seated_passengers(c.id) {
                     if player {
@@ -1750,9 +1826,14 @@ impl Game<'_> {
             // opening the cart, a command or a save reads it, never a tick, and
             // a mineshaft's chest cart carries its whole roll as NBT. The
             // stored cart keeps its slots for whatever reads them meanwhile.
-            let (due, section_step) =
-                self.with_entity_held_out(id, |game| section_steps::tick(game, id, i, &mut index));
+            let mut rider = CartRiderTick::default();
+            let (due, section_step) = self.with_entity_held_out(id, |game| {
+                section_steps::tick(game, id, i, &mut index, &mut rider)
+            });
             section_steps::tell(self, id, section_step);
+            if self.finish_vehicle_rollback(super::commands::Target::Cart(id), rider.rollback) {
+                index.forget_carts();
+            }
             if due {
                 self.perform_cart_command(id);
                 index.forget_carts();
@@ -1892,14 +1973,19 @@ impl Game<'_> {
         }
         (vehicle, carts)
     }
-    /// The rider's tick: the cart moves with the rider's input as its push.
+    #[cfg(test)]
     pub(super) fn tick_cart_riding(&mut self, keys: Keys) -> bool {
+        self.tick_cart_riding_turn(keys).0
+    }
+
+    /// The cart moves with the rider's input. An activator rail may end the ride.
+    pub(super) fn tick_cart_riding_turn(&mut self, keys: Keys) -> (bool, Option<GuestDismount>) {
         let Some(i) = self.carts.iter().position(|c| Some(c.id) == self.riding) else {
-            return false;
+            return (false, None);
         };
         if keys.shift {
             self.dismount_cart(i);
-            return true;
+            return (true, None);
         }
         // ServerPlayer.getLastClientMoveIntent: getInputVector((left, 0, forward), 1, yRot).
         let left = f64::from(i8::from(keys.left) - i8::from(keys.right));
@@ -1914,52 +2000,80 @@ impl Game<'_> {
         let (s, co) = (f64::from(r.sin()), f64::from(r.cos()));
         let intent = [left * co - forward * s, forward * co + left * s];
         let id = self.carts[i].id;
-        let result =
-            self.with_entity_held_out(id, |game| section_steps::tick_riding(game, id, i, intent));
+        let mut rider = CartRiderTick::default();
+        let result = self.with_entity_held_out(id, |game| {
+            section_steps::tick_riding(game, id, i, intent, &mut rider)
+        });
         let Some((_, alive, cart_step, player_step)) = result else {
-            return true;
+            return (true, rider.dismount);
         };
         section_steps::tell(self, id, cart_step);
         section_steps::tell_player(self, player_step);
-        // AbstractMinecart.activateMinecart: a powered activator rail ejects
-        // the rider, and getDismountLocationForPassenger places it beside the
-        // cart instead of leaving it at the seat.
-        if alive
+        // The local simulation can place the rider directly. A server guest's
+        // seat update must be sent before committing the admitted landing.
+        if !rider.guest_ejected
+            && alive
             && self.riding.is_none()
             && let Some(i) = self.carts.iter().position(|cart| cart.id == id)
         {
             self.dismount_cart(i);
         }
-        true
+        self.finish_vehicle_rollback(super::commands::Target::Cart(id), rider.rollback);
+        (true, rider.dismount)
     }
+
     /// `getDismountLocationForPassenger`: beside the cart's motion direction,
     /// else on top, in the pose that fits there (`LivingEntity.setPose`).
     pub(super) fn dismount_cart(&mut self, i: usize) {
-        let id = self.carts[i].id;
-        if self.riding == Some(id) && !self.native_may_leave(id) {
+        let Some(target) = self.prepare_cart_dismount(i) else {
             return;
-        }
-        self.riding = None;
-        if self.dismount_in_portal(self.carts[i].position) {
-            return;
-        }
-        let poses = self
-            .player
-            .as_ref()
-            .map_or_else(Vec::new, super::mounts::rider_poses);
-        let (target, pose) = self.cart_player_dismount(i, &poses);
+        };
         let from = self.player.as_ref().map(|player| player.position);
         if let Some(p) = self.player.as_mut() {
             p.position = target;
             p.velocity = Vec3::ZERO;
-            if let Some(pose) = pose
-                && let Err(e) = p.set_pose(pose)
-            {
-                log::warn!("cart dismount pose: {e}");
-            }
         }
         section_steps::tell_player(self, from.map(|from| (from, target)));
     }
+
+    /// Detach the rider and calculate the ordinary landing before placing them.
+    pub(super) fn prepare_cart_dismount(&mut self, i: usize) -> Option<Vec3> {
+        let id = self.carts[i].id;
+        if self.riding == Some(id) && (!self.native_may_leave(id) || self.riding != Some(id)) {
+            return None;
+        }
+        let i = self.carts.iter().position(|c| c.id == id)?;
+        self.riding = None;
+        if let Some(at) = self.portal_dismount_point(self.carts[i].position) {
+            return Some(at);
+        }
+        let landing = self.cart_player_dismount_target(i, self.player.as_ref()?);
+        Some(self.apply_cart_dismount_pose(landing))
+    }
+
+    fn apply_cart_dismount_pose(&mut self, (target, pose): (Vec3, Option<Pose>)) -> Vec3 {
+        if let Some(pose) = pose
+            && let Some(player) = self.player.as_mut()
+            && let Err(error) = player.set_pose(pose)
+        {
+            log::warn!("dismount pose: {error}");
+        }
+        target
+    }
+
+    /// Search each pose's heights and side offsets in vanilla's order.
+    pub(super) fn cart_player_dismount_target(
+        &self,
+        i: usize,
+        rider: &PlayerMotion,
+    ) -> (Vec3, Option<Pose>) {
+        self.cart_dismount_target(&self.carts[i], rider)
+    }
+
+    fn cart_dismount_target(&self, cart: &Minecart, rider: &PlayerMotion) -> (Vec3, Option<Pose>) {
+        self.cart_dismount_at(cart, &super::mounts::rider_poses(rider), rider)
+    }
+
     /// `AbstractMinecart.getDismountLocationForPassenger` for a player whose box
     /// in each of `Player.getDismountPoses` is `poses`: the first pose, then
     /// height (`POSE_DISMOUNT_HEIGHTS`), then cell beside the cart
@@ -1969,13 +2083,13 @@ impl Game<'_> {
     /// cart (`Entity.getDismountLocationForPassenger`) in the first pose that
     /// fits under the ceiling there (`findCeilingFrom`). The pose is the one
     /// to set, `None` when none fits.
-    pub(super) fn cart_player_dismount(
+    fn cart_dismount_at(
         &self,
-        i: usize,
+        c: &Minecart,
         poses: &[(Pose, Dimensions)],
+        rider: &PlayerMotion,
     ) -> (Vec3, Option<Pose>) {
         use horizon_core::geometry::{Axis, VoxelShape, block_floor_height};
-        let c = &self.carts[i];
         let (bx, by, bz) = (
             c.position.x.floor() as i32,
             c.position.y.floor() as i32,
@@ -1983,6 +2097,7 @@ impl Game<'_> {
         );
         let face = cart_motion_face(c.yaw, c.flipped, self.minecart_improvements());
         let offsets = dismount_offsets(face);
+        let collision = self.player_dismount_collision(rider);
         let level = self.stand_up_level();
         for &(pose, dimensions) in poses {
             let reach = f64::from(dimensions.width.min(1.0) / 2.0);
@@ -2017,7 +2132,7 @@ impl Game<'_> {
                             at.z + reach,
                         ),
                     );
-                    if self.can_dismount_to(bounds) {
+                    if self.can_dismount_to(bounds, &collision) {
                         return (at, Some(pose));
                     }
                 }
@@ -2920,7 +3035,13 @@ mod tnt_impact_tests {
             let mut cart = Minecart::new(1, CartKind::Tnt, at);
             cart.velocity = velocity;
             for _ in 0..40 {
-                if !game.tick_cart(&mut cart, [0.0; 2], 0, &mut super::CartIndex::default()) {
+                if !game.tick_cart(
+                    &mut cart,
+                    [0.0; 2],
+                    0,
+                    &mut super::CartIndex::default(),
+                    &mut super::CartRiderTick::default(),
+                ) {
                     result = true;
                     break;
                 }
@@ -3025,7 +3146,13 @@ mod tnt_impact_tests {
         let mut cart = Minecart::new(1, CartKind::Rideable, Vec3::new(5.5, 64.5, 8.5));
         cart.velocity = Vec3::new(0.4, 0.0, 0.0);
         game.carts.push(cart.clone());
-        assert!(game.tick_cart(&mut cart, [0.0; 2], 0, &mut super::CartIndex::default()));
+        assert!(game.tick_cart(
+            &mut cart,
+            [0.0; 2],
+            0,
+            &mut super::CartIndex::default(),
+            &mut super::CartRiderTick::default(),
+        ));
         let powered = registry
             .state(game.world.block(6, 65, 8))
             .unwrap()
@@ -3584,7 +3711,7 @@ mod rejected_passenger_tests {
             })));
             assert_eq!(game.riding, None);
             let mut active = game.carts[0].clone();
-            game.activate_cart(&mut active, true);
+            game.activate_cart(&mut active, true, &mut CartRiderTick::default());
             assert_eq!(game.general_row(rider).unwrap().mount, None);
             game.pickup_from_cart(0, &mut CartIndex::default());
             assert_eq!(game.mob_object(candidate).unwrap().extra.mount, Some(cart));
@@ -3643,7 +3770,7 @@ mod rejected_passenger_tests {
             active.position = Vec3::new(40.0, 70.0, 40.0);
             active.yaw = 90.0;
             active.flipped = true;
-            game.activate_cart(&mut active, true);
+            game.activate_cart(&mut active, true, &mut CartRiderTick::default());
             let rider = game.mob_object(ghost).unwrap();
             assert_eq!(rider.extra.mount, None);
             assert_eq!(rider.position, Vec3::new(40.0, 70.0 + HEIGHT, 40.0));
@@ -3744,7 +3871,7 @@ mod hook_mutation_regressions {
                     game.mobs.push(mob);
                 }
                 let mut active = game.carts[0].clone();
-                game.activate_cart(&mut active, true);
+                game.activate_cart(&mut active, true, &mut CartRiderTick::default());
                 assert_eq!(game.mob_object(73).unwrap().extra.mount, Some(74));
                 assert_eq!(
                     heard
@@ -3785,7 +3912,7 @@ mod hook_mutation_regressions {
                 game.mobs.push(child);
                 let mut active = game.carts[0].clone();
                 active.position = Vec3::new(40.0, 70.0, 40.0);
-                game.activate_cart(&mut active, true);
+                game.activate_cart(&mut active, true, &mut CartRiderTick::default());
                 assert!(game.mob_object(72).unwrap().removed);
                 assert_eq!(game.mob_object(72).unwrap().position, original);
                 assert_eq!(game.mob_object(73).unwrap().position, original);

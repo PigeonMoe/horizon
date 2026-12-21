@@ -10,10 +10,10 @@
 //! Sneaking gets out (`Player.rideTick`: `wantsToStopRiding`), and the client
 //! is teleported where the player lands (`ServerPlayer.dismountTo`).
 use super::{Dim, Game, Keys, lan::LanHost, minecarts::SEAT};
-use horizon_client::collisions::SceneCollisions;
 use horizon_client::lan::guest::Guest;
-use horizon_client::lan::hub::{VehicleEffect, no_blocks_in};
+use horizon_client::lan::hub::{Hub, VehicleEffect, no_blocks_in};
 use horizon_client::mobs::equine;
+use horizon_client::{camera::wrap_degrees, collisions::SceneCollisions};
 use horizon_core::geometry::{Aabb, Axis, Vec3};
 use horizon_protocol::{
     packets::play::{self, Clientbound as C},
@@ -62,6 +62,54 @@ impl WatchedVehicle {
             rider: None,
             at: [0.0; 3],
             still: 0,
+        }
+    }
+}
+
+pub(super) struct GuestDismount {
+    player: u128,
+    entity: i32,
+    level: Dim,
+    from: Vec3,
+    landing: Option<Vec3>,
+}
+
+pub(super) enum DeferredGuestDismount {
+    /// A new seat during the admission callback clears the in-flight landing.
+    Checking,
+    Ready(GuestDismount),
+}
+
+impl GuestDismount {
+    pub(super) fn matches_guest(&self, level: Dim, rider: &Guest, position: [f64; 3]) -> bool {
+        level == self.level
+            && rider.dimension == self.level.id()
+            && rider.uuid == self.player
+            && rider.entity_id == self.entity
+            && position == self.from.components()
+            && rider.vehicle.is_none()
+            && !rider.dead
+            && rider.health > 0.0
+    }
+
+    fn destination(&self) -> Vec3 {
+        self.landing.unwrap_or(self.from)
+    }
+
+    pub(super) fn send_position(&self, hub: &mut Hub, index: usize) {
+        let at = self.destination();
+        hub.guests.update(index, |rider| {
+            if let Some(body) = rider.motion.as_mut() {
+                body.position = at;
+                if self.landing.is_none() {
+                    body.velocity = Vec3::ZERO;
+                }
+            }
+        });
+        if self.landing.is_some() {
+            hub.teleport_keeping_motion(index, at.components());
+        } else {
+            hub.teleport(index, Some(at.components()));
         }
     }
 }
@@ -281,8 +329,7 @@ impl Game<'_> {
         }
         let (keys, dead) = (input_keys(g.input), g.dead || g.health <= 0.0);
         let boat = self.boats.iter().position(|b| b.id == vehicle);
-        // Choose the seat before swapping this guest into the window player's slot.
-        let boat_seat = usize::from(boat.is_some() && !self.guest_controls_vehicle(conn, vehicle));
+        let boat_seat = boat.and_then(|i| self.guest_boat_seat(i, g.entity_id as u32));
         let cart = self.carts.iter().any(|c| c.id == vehicle);
         let mount = self.mobs.iter().any(|m| m.id == vehicle);
         let cushion = self.cushions.iter().any(|c| c.id == vehicle);
@@ -322,8 +369,9 @@ impl Game<'_> {
                     .update(gi, |guest| guest.vehicle_good = value);
             }
         }
-        // Getting out goes through leave_guest, which tells the client and
-        // teleports it (ServerPlayer.dismountTo).
+        // The guest turn publishes the seat change before an ordinary boat
+        // or minecart dismount commits its landing.
+        let mut dismount = None;
         let seat = self.as_guest(conn, |game| {
             // A cushion does not move: the rider sits on it until it sneaks
             // (`Cushion.removePassenger` plays the get-up sound).
@@ -344,23 +392,38 @@ impl Game<'_> {
             }
             if let Some(i) = game.boats.iter().position(|b| Some(b.id) == game.riding) {
                 if keys.shift || ejected {
-                    game.dismount(i);
+                    dismount = game
+                        .prepare_boat_dismount(i)
+                        .and_then(|landing| game.admit_guest_dismount(landing));
                     return None;
                 }
-                let p = game.boat_seat(i, boat_seat);
-                return Some([p.x, p.y, p.z]);
+                return boat_seat.map(Vec3::components);
             }
-            // The minecart moves with the rider's input, and lets it out when
-            // it sneaks or the cart breaks. An animal takes the rider's input
-            // for its own tick (`travelRidden`), or lets it off.
-            if !game.tick_cart_riding(keys) && game.tick_mount_riding(keys) {
-                game.riding?;
-                game.position_rider();
+            if keys.shift
+                && let Some(i) = game.carts.iter().position(|c| Some(c.id) == game.riding)
+            {
+                dismount = game
+                    .prepare_cart_dismount(i)
+                    .and_then(|landing| game.admit_guest_dismount(landing));
+            } else {
+                let (cart, ejected) = game.tick_cart_riding_turn(keys);
+                dismount = ejected;
+                if !cart {
+                    let (mount, landing) = game.tick_mount_riding_turn(keys);
+                    dismount = landing;
+                    if mount {
+                        game.riding?;
+                        game.position_rider();
+                    }
+                }
             }
             game.riding?;
             let p = game.player.as_ref()?.position;
             Some([p.x, p.y, p.z])
         });
+        if let Some(dismount) = dismount {
+            self.finish_guest_dismount(conn, dismount);
+        }
         if let Some(Some(at)) = seat
             && let Some(host) = self.lan.as_mut()
         {
@@ -386,6 +449,112 @@ impl Game<'_> {
         }
     }
 
+    pub(super) fn admit_guest_dismount(&mut self, landing: Vec3) -> Option<GuestDismount> {
+        let rider = self.player.as_ref()?;
+        let (entity, from, level) = (rider.entity_id, rider.position, self.dim);
+        let player = horizon_client::lan::playerdata::ints_uuid(self.acting_uuid());
+        let allowed = from == landing || self.current_player_teleport_allowed(landing, "dismount");
+        // The writable callback can move, remove or remount the rider.
+        (self.dim == level
+            && self.riding.is_none()
+            && horizon_client::lan::playerdata::ints_uuid(self.acting_uuid()) == player
+            && self.player.as_ref().is_some_and(|rider| {
+                rider.entity_id == entity && rider.position == from && !rider.health.dead_or_dying()
+            }))
+        .then_some(GuestDismount {
+            player,
+            entity,
+            level,
+            from,
+            landing: allowed.then_some(landing),
+        })
+    }
+
+    /// Wait for the rider's turn to publish the unmount before sending the
+    /// landing.
+    pub(super) fn defer_guest_dismount(&mut self, landing: Vec3) {
+        self.guest_dismount = Some(DeferredGuestDismount::Checking);
+        let admitted = self.admit_guest_dismount(landing);
+        if matches!(self.guest_dismount, Some(DeferredGuestDismount::Checking)) {
+            self.guest_dismount = admitted.map(DeferredGuestDismount::Ready);
+        }
+    }
+
+    pub(super) fn finish_requested_player_dismount(&mut self, landing: Vec3) {
+        if self.lan_acting.is_some() {
+            self.defer_guest_dismount(landing);
+            return;
+        }
+        let Some(dismount) = self.admit_guest_dismount(landing) else {
+            return;
+        };
+        let at = dismount.destination();
+        if let Some(rider) = self.player.as_mut() {
+            self.previous_position = dismount.from;
+            rider.position = at;
+            rider.velocity = Vec3::ZERO;
+        }
+        let from = dismount.from.components();
+        let to = at.components();
+        if from != to {
+            if let Ok(id) = u32::try_from(dismount.entity) {
+                self.entity_section_step(id, from, to);
+            }
+            if self.riding.is_none()
+                && self.active_teleport_origin() == Some((dismount.player, dismount.level, to))
+            {
+                self.notify_player_position(
+                    dismount.player,
+                    (dismount.level, from),
+                    (dismount.level, to),
+                );
+            }
+        }
+    }
+
+    /// The guest turn has detached the seat. Send its separately cancellable
+    /// `ServerPlayer.dismountTo` position packet after the passenger update.
+    fn finish_guest_dismount(&mut self, conn: u32, dismount: GuestDismount) {
+        let Some(host) = self.lan.as_mut() else {
+            return;
+        };
+        let Some(index) = host.hub.guests.connection_index(conn) else {
+            return;
+        };
+        let rider = &host.hub.guests[index];
+        if !dismount.matches_guest(self.dim, rider, rider.position) {
+            return;
+        }
+        dismount.send_position(&mut host.hub, index);
+        self.report_guest_dismount(conn, dismount);
+    }
+
+    pub(super) fn report_guest_dismount(&mut self, conn: u32, dismount: GuestDismount) {
+        let at = dismount.destination();
+        if at == dismount.from {
+            return;
+        }
+        if let Ok(id) = u32::try_from(dismount.entity) {
+            self.entity_section_step(id, dismount.from.components(), at.components());
+        }
+        if self.player_position_listened() {
+            self.as_guest(conn, |game| {
+                if game.dim == dismount.level
+                    && game.riding.is_none()
+                    && game.player.as_ref().is_some_and(|rider| {
+                        rider.entity_id == dismount.entity && rider.position == at
+                    })
+                {
+                    game.notify_player_position(
+                        dismount.player,
+                        (dismount.level, dismount.from.components()),
+                        (dismount.level, at.components()),
+                    );
+                }
+            });
+        }
+    }
+
     /// The maximum passenger capacity of `vehicle`.
     pub(super) fn vehicle_capacity(&self, vehicle: u32) -> usize {
         if let Some(b) = self.boats.iter().find(|b| b.id == vehicle) {
@@ -400,10 +569,10 @@ impl Game<'_> {
     /// After an interaction: a player that got into a vehicle sits in it,
     /// and its last good vehicle position is where the vehicle is.
     pub(super) fn guest_boarded(&mut self, conn: u32, before: Option<u32>) {
-        let Some((gi, vehicle)) = self.lan.as_ref().and_then(|host| {
+        let Some((gi, vehicle, rider)) = self.lan.as_ref().and_then(|host| {
             let gi = host.hub.guests.iter().position(|g| g.conn == conn)?;
             let vehicle = host.hub.guests[gi].vehicle?;
-            Some((gi, vehicle))
+            Some((gi, vehicle, host.hub.guests[gi].entity_id as u32))
         }) else {
             return;
         };
@@ -435,10 +604,7 @@ impl Game<'_> {
             .boats
             .iter()
             .position(|b| b.id == vehicle)
-            .map(|i| {
-                let seat = usize::from(!self.guest_controls_vehicle(conn, vehicle));
-                (self.boats[i].position, self.boat_seat(i, seat))
-            })
+            .and_then(|i| Some((self.boats[i].position, self.guest_boat_seat(i, rider)?)))
             .or_else(|| {
                 self.carts
                     .iter()
@@ -516,6 +682,8 @@ impl Game<'_> {
         if !controls_vehicle {
             return;
         }
+        let player = g.uuid;
+        let rider = g.entity_id as u32;
         let owner = host.hub.singleplayer_owner == Some(g.uuid);
         let allow_flight = host.hub.config.allow_flight;
         let (vehicle, good) = (g.vehicle, g.vehicle_good);
@@ -664,6 +832,56 @@ impl Game<'_> {
             back(self.lan.as_mut().unwrap(), old, yaw);
             return;
         }
+        if target != old && mod_api::__private::listened(mod_api::HookId::VehicleClientMovePre) {
+            let mut cancel = false;
+            self.native_vehicle_client_move_pre(
+                player,
+                id,
+                self.dim.id(),
+                [old.x, old.y, old.z],
+                [target.x, target.y, target.z],
+                &mut cancel,
+            );
+            if cancel {
+                if let Some(i) = mount {
+                    self.mobs[i].velocity = Vec3::ZERO;
+                } else if let Some(i) = boat {
+                    self.boats.update(i, |boat| boat.velocity = Vec3::ZERO);
+                }
+                back(self.lan.as_mut().unwrap(), old, yaw);
+                return;
+            }
+        }
+        let driver_move = if self.ridden_move_listened() {
+            self.lan.as_mut().unwrap().hub.guests.update(gi, |guest| {
+                guest.record_paper_move(
+                    target.components(),
+                    [wrap_degrees(p.yaw), wrap_degrees(p.pitch)],
+                )
+            })
+        } else {
+            None
+        };
+        if !self.ridden_vehicle_packet_allowed(
+            id,
+            old,
+            target,
+            player,
+            driver_move.map(|(from, _)| from),
+        ) {
+            if let Some((from, rotation)) = driver_move {
+                self.lan.as_mut().unwrap().hub.guests.update(gi, |guest| {
+                    guest.reset_paper_move_pose(from, rotation);
+                });
+            }
+            if let Some(i) = mount {
+                self.mobs[i].velocity = Vec3::ZERO;
+            } else if let Some(i) = boat {
+                self.boats.update(i, |b| b.velocity = Vec3::ZERO);
+            }
+            back(self.lan.as_mut().unwrap(), old, yaw);
+            return;
+        }
         // clientVehicleIsFloating: the move didn't go down a step, the vehicle hadn't come down onto
         // something on its last move (`verticalCollisionBelow` before this one), and nothing but air is
         // around its box grown by 0.0625 and stretched 0.55 down (water holds a boat up). A flying or
@@ -779,6 +997,7 @@ impl Game<'_> {
                 std::panic::resume_unwind(panic);
             }
             self.mobs[i] = m;
+            self.notify_vehicle_driver_move(conn, player, old, target);
             // propagateFallToPassengers reaches the guests through `host`: it is out
             // of `self.lan` while their packet is handled.
             let falls: Vec<(u32, f64, f32)> = events
@@ -876,14 +1095,27 @@ impl Game<'_> {
             self.boat_fall(&self.boats[i], resolved.y)
         };
         self.boats.update(i, |b| b.fall_distance = fall);
-        let seat = self.player_boat_seat(i);
-        let Some(host) = self.lan.as_mut() else {
-            return;
-        };
-        host.hub.guests.update(gi, |g| {
-            g.previous_position = g.position;
-            g.position = [seat.x, seat.y, seat.z];
-        });
+        if let Some(seat) = self.guest_boat_seat(i, rider)
+            && let Some(host) = self.lan.as_mut()
+        {
+            host.hub.guests.update(gi, |g| {
+                g.previous_position = g.position;
+                g.position = seat.components();
+            });
+        }
+        self.notify_vehicle_driver_move(conn, player, old, target);
+    }
+
+    fn notify_vehicle_driver_move(&mut self, conn: u32, player: u128, from: Vec3, to: Vec3) {
+        if from != to && self.player_position_listened() {
+            self.as_guest(conn, |game| {
+                game.notify_player_position(
+                    player,
+                    (game.dim, [from.x, from.y, from.z]),
+                    (game.dim, [to.x, to.y, to.z]),
+                );
+            });
+        }
     }
 
     /// `Entity.getControllingPassenger` of a vehicle a server player rides: a

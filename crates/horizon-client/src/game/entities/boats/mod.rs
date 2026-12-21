@@ -14,12 +14,15 @@ mod paddle_sound_tests;
 #[cfg(test)]
 mod rider_fall_tests;
 mod placement;
+#[cfg(test)]
+mod rollback_tests;
 pub(super) use placement::OutlineFluidRay;
 
 pub(super) use horizon_client_gameplay::boat_models::BoatModels;
 pub(super) use horizon_gameplay::boats::*;
 
 use super::{Game, InteractTarget, entity::Entity, entity_culling::at, pick_view_vector};
+use super::native_hooks::VehicleRollback;
 use horizon_client::actions::Action;
 use horizon_client::entity_rules::EntityRules;
 use horizon_client::{
@@ -382,7 +385,15 @@ impl Game<'_> {
         if b.on_ground { 0.0 } else { fall }
     }
     /// `AbstractBoat.tick` for one boat (`controlled` when the player rides it).
-    pub(super) fn tick_boat(&mut self, mut b: Boat, controlled: bool) -> Boat {
+    pub(super) fn tick_boat(&mut self, b: Boat, controlled: bool) -> Boat {
+        self.tick_boat_with_recovery(b, controlled).0
+    }
+
+    fn tick_boat_with_recovery(
+        &mut self,
+        mut b: Boat,
+        controlled: bool,
+    ) -> (Boat, Option<VehicleRollback>) {
         b.last_tick = Some(self.ticks);
         b.previous = b.position;
         b.previous_yaw = b.yaw;
@@ -557,6 +568,28 @@ impl Game<'_> {
                 b.velocity.y = 0.0;
             }
         }
+        let mut recovery = None;
+        if let Some((player, paper_rollback)) =
+            self.ridden_hull_move_denial(b.id, b.previous, b.position)
+        {
+            b.velocity = Vec3::ZERO;
+            b.delta_rotation = 0.0;
+            if paper_rollback {
+                recovery = self.edit_vehicle_rollback(
+                    b.id,
+                    player,
+                    (b.position, [b.yaw, b.pitch]),
+                    (b.previous, [b.previous_yaw, b.pitch]),
+                );
+            }
+            if !recovery
+                .as_ref()
+                .is_some_and(VehicleRollback::keeps_attempted_pose)
+            {
+                b.position = b.previous;
+                b.yaw = b.previous_yaw;
+            }
+        }
         // AbstractBoat.tick's applyEffectsFromBlocks: powder snow or a cobweb makes the
         // boat stuck, which slows its next move, and resets its fall.
         self.boat_stuck_in_blocks(&mut b);
@@ -570,7 +603,7 @@ impl Game<'_> {
         );
         b.velocity = horizon_world::entity_move::scale_by_block_speed(b.velocity, factor);
         Self::tick_boat_paddles(&mut b, &mut self.audio, self.remote.is_none());
-        b
+        (b, recovery)
     }
     /// `AbstractBoat.tick`'s paddle loop: it advances the oars on both sides,
     /// even when this side does not move the hull. Its sound is
@@ -638,6 +671,8 @@ impl Game<'_> {
         let mut round = self.native_tick_round();
         // A server player's boat is driven by its client (lan_vehicles.rs).
         let driven = self.guest_vehicles();
+        let checks_guest_move = self.native_authoritative()
+            && mod_api::__private::listened(mod_api::HookId::GuestBoatTickMovePre);
         // EntityTickEvent.Post comes once AbstractBoat.tick is over, after the
         // passes of `boat_server_passes` (lava, ejection, bubbles, contacts),
         // and before the next boat ticks, as `ServerLevel.tickNonPassenger`.
@@ -688,6 +723,13 @@ impl Game<'_> {
                             b.delta_rotation = 0.0;
                         });
                     }
+                    if checks_guest_move && ticking(p.x.floor() as i32, p.z.floor() as i32) {
+                        if driven.contains(&id) {
+                            self.tick_guest_boat_movement(i, id);
+                        } else {
+                            self.remember_boat_pose(i, id);
+                        }
+                    }
                     self.boat_server_passes(id, &driven, &ticking, &round);
                     break 'boat;
                 }
@@ -713,12 +755,16 @@ impl Game<'_> {
                     let section_step = self.with_entity_held_out(id, |game| {
                         let b = game.boats[i].clone();
                         let from = b.position;
-                        let b = game.tick_boat(b, false);
+                        let (b, recovery) = game.tick_boat_with_recovery(b, false);
                         let to = b.position;
-                        game.store_boat_back(i, b).then_some((from, to))
+                        game.store_boat_back(i, b).then_some((from, to, recovery))
                     });
-                    if let Some((from, to)) = section_step {
+                    if let Some((from, to, recovery)) = section_step {
                         self.entity_section_step(id, [from.x, from.y, from.z], [to.x, to.y, to.z]);
+                        self.finish_vehicle_rollback(super::commands::Target::Boat(id), recovery);
+                    }
+                    if checks_guest_move {
+                        self.remember_boat_pose(i, id);
                     }
                     self.boat_server_passes(id, &driven, &ticking, &round);
                 }
@@ -734,6 +780,72 @@ impl Game<'_> {
             };
         }
     }
+
+    /// Paper's `VehicleMoveEvent` compares the tick's final hull position
+    /// with its previous published pose, including guest-driven hulls.
+    fn tick_guest_boat_movement(&mut self, index: usize, id: u32) {
+        let Some(i) = self.boat_tick_index(index, id) else {
+            return;
+        };
+        let boat = &self.boats[i];
+        let attempted = (boat.position, [boat.yaw, boat.pitch]);
+        if let Some(origin) = boat.published_pose
+            && let Some(player) = self.guest_boat_tick_move_denial(id, origin.0, attempted.0)
+        {
+            self.boats.update(i, |boat| {
+                boat.velocity = Vec3::ZERO;
+                boat.delta_rotation = 0.0;
+            });
+            let recovery = self.edit_vehicle_rollback(id, player, attempted, origin);
+            // The driver's packet moves its seat immediately. A second seat
+            // may still be at the boat's earlier packet baseline this tick.
+            let dimension = self.dim.id();
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.guests.update_all(|guest| {
+                    if guest.vehicle == Some(id) && guest.dimension == dimension {
+                        let at = attempted.0.components();
+                        if let Some(base) = guest.vehicle_good {
+                            for axis in 0..3 {
+                                let delta = at[axis] - base[axis];
+                                guest.position[axis] += delta;
+                                guest.previous_position[axis] += delta;
+                            }
+                        }
+                        guest.vehicle_good = Some(at);
+                    }
+                });
+            }
+            if recovery.is_some() {
+                self.finish_vehicle_rollback(super::commands::Target::Boat(id), recovery);
+            } else {
+                self.place_vehicle_rollback(
+                    super::commands::Target::Boat(id),
+                    origin.0.components(),
+                    origin.1,
+                );
+            }
+        }
+        self.remember_boat_pose(i, id);
+    }
+
+    fn boat_tick_index(&self, index: usize, id: u32) -> Option<usize> {
+        if self.boats.get(index).is_some_and(|boat| boat.id == id) {
+            Some(index)
+        } else {
+            self.boats.iter().position(|boat| boat.id == id)
+        }
+    }
+
+    fn remember_boat_pose(&mut self, index: usize, id: u32) {
+        if let Some(i) = self.boat_tick_index(index, id) {
+            let boat = &self.boats[i];
+            let pose = Some((boat.position, [boat.yaw, boat.pitch]));
+            if boat.published_pose != pose {
+                self.boats.update(i, |boat| boat.published_pose = pose);
+            }
+        }
+    }
+
     /// The rest of `AbstractBoat.tick` on the server, for every boat, the
     /// client-driven ones too: `applyEffectsFromBlocks` (lava breaks a boat
     /// at once), the passengers of one under water too long get out, and it
@@ -1278,10 +1390,22 @@ impl Game<'_> {
     /// `getDismountLocationForPassenger` (`Game::boat_player_dismount`): ahead
     /// of the player where they fit, else on top of the boat.
     pub(super) fn dismount(&mut self, i: usize) {
-        let id = self.boats[i].id;
-        if self.riding == Some(id) && !self.native_may_leave(id) {
-            return;
+        if let Some(target) = self.prepare_boat_dismount(i)
+            && let Some(p) = self.player.as_mut()
+        {
+            p.position = target;
+            p.velocity = Vec3::ZERO;
         }
+    }
+
+    /// Detach the rider and calculate the ordinary landing without placing
+    /// the player. A boat inside a portal uses the free-position dismount.
+    pub(super) fn prepare_boat_dismount(&mut self, i: usize) -> Option<Vec3> {
+        let id = self.boats[i].id;
+        if self.riding == Some(id) && (!self.native_may_leave(id) || self.riding != Some(id)) {
+            return None;
+        }
+        let i = self.boats.iter().position(|b| b.id == id)?;
         self.riding = None;
         // `AbstractBoat.tick`'s non-authoritative branch: the copy of a boat
         // that no player of this side drives drops its cached motion
@@ -1290,23 +1414,18 @@ impl Game<'_> {
         // of coasting on the velocity of the ride that just ended.
         self.boats.update(i, |b| b.velocity = Vec3::ZERO);
         self.boats.update(i, |b| b.delta_rotation = 0.0);
-        if self.dismount_in_portal(self.boats[i].position) {
-            return;
+        if let Some(at) = self.portal_dismount_point(self.boats[i].position) {
+            return Some(at);
         }
-        let Some(p) = self.player.as_ref() else {
-            return;
-        };
-        let (target, pose) = self.boat_player_dismount(&self.boats[i], self.yaw, p);
-        if let Some(p) = self.player.as_mut() {
-            p.position = target;
-            p.velocity = Vec3::ZERO;
-            // LivingEntity.setPose: the dismount pose that fit.
-            if let Some(pose) = pose
-                && let Err(e) = p.set_pose(pose)
-            {
-                log::warn!("boat dismount pose: {e}");
-            }
+        let (target, pose) =
+            self.boat_player_dismount(&self.boats[i], self.yaw, self.player.as_ref()?);
+        if let Some(pose) = pose
+            && let Some(player) = self.player.as_mut()
+            && let Err(e) = player.set_pose(pose)
+        {
+            log::warn!("boat dismount pose: {e}");
         }
+        Some(target)
     }
     /// `Entity.setYRot` on a boat just made (its old rotation moves with it).
     pub(super) fn set_boat_yaw(&mut self, id: u32, yaw: f32) {

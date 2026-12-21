@@ -1704,6 +1704,7 @@ impl Game<'_> {
                 entered = water > 0.0;
             }
         };
+        let was_on_ground = a.on_ground;
         if let Some(step) = a.tick_move_looking(
             &mut scene,
             facts,
@@ -1716,8 +1717,21 @@ impl Game<'_> {
         ) {
             // LivingEntity.aiStep: `travel` first, then the blocks' push.
             a.tick_settle(medium, step);
-            a.push_by_bubble_column_over(world, registry, facts, collision, |pos| tops.push(pos));
+            let next = a.position;
+            let allowed = self.ridden_vehicle_move_allowed(id, at, next);
+            let a = &mut self.armor_stands[i];
+            if allowed {
+                a.push_by_bubble_column_over(world, registry, facts, collision, |pos| {
+                    tops.push(pos)
+                });
+            } else {
+                a.position = at;
+                a.yaw = a.previous_yaw;
+                a.on_ground = was_on_ground;
+                entered = false;
+            }
         }
+        let a = &self.armor_stands[i];
         let section_step = (a.id, a.previous, a.position);
         loud |= !tops.is_empty();
         for pos in tops {
@@ -4303,6 +4317,150 @@ mod stand_stuck_tests {
             "stuck in the web: from {y} by {speed} to {}",
             a.position.y
         );
+    }
+}
+
+#[cfg(test)]
+
+mod stand_ridden_move_tests {
+    use crate::game::native_guest_turn_tests::with_guests;
+    use horizon_client::{chunk::Chunk, entities::ArmorStand};
+    use horizon_core::{geometry::Vec3, position::ChunkPos};
+    use mod_api::{Flow, Hooks, ModEntry, RiddenVehicleMovePreEvent, ServerHost};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_moving_stand_checks_its_player_passenger_before_crossing() {
+        const ID: u32 = 151;
+        const RIDER: u128 = 13;
+        const START: Vec3 = Vec3::new(0.5, 200.0, 2.5);
+        struct Claim(Arc<AtomicUsize>);
+
+        #[mod_api::__subscriptions]
+        impl Hooks for Claim {
+            fn ridden_vehicle_move_pre(
+                &self,
+                _: &dyn ServerHost,
+                event: &mut RiddenVehicleMovePreEvent<'_>,
+            ) -> Flow {
+                assert_eq!(event.player, RIDER);
+                assert_eq!(event.vehicle, ID);
+                assert_eq!(event.dimension, "minecraft:overworld");
+                assert_eq!(event.from, START.components());
+                assert!(event.to[0] > 1.0);
+                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                }
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mods = vec![ModEntry::new(
+            "stand-move-claim",
+            Box::new(Claim(calls.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_guests(|game| {
+                game.build_registries();
+                game.set_allow_commands(true);
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                game.block_ticks
+                    .add_empty_chunk(ChunkPos::new(0, 0))
+                    .unwrap();
+                assert!(game.run_command("forceload add 0 0"));
+                game.armor_stands.push(ArmorStand::new(ID, START, 0.0));
+                let rider = game.player(RIDER).unwrap().entity();
+                let stand = game.entity(ID).unwrap();
+                assert!(game.entity_start_riding(rider, stand, true));
+
+                let motion = Vec3::new(0.75, 0.0, 0.0);
+                game.armor_stands[0].velocity = motion;
+                game.tick_armor_stands().unwrap();
+                assert_eq!(game.armor_stands[0].position, START);
+                assert!(game.armor_stands[0].velocity.x > 0.0);
+                assert_eq!(game.entity_vehicle(rider), Some(stand));
+
+                game.armor_stands[0].velocity = motion;
+                game.tick_armor_stands().unwrap();
+                assert!(game.armor_stands[0].position.x > 1.0);
+                assert_eq!(game.entity_vehicle(rider), Some(stand));
+            });
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[cfg(test)]
+mod turtle_egg_trample_tests {
+    use crate::game::{native_entity_refs::tests::with_game, *};
+    use horizon_core::random::{LegacyRandom, LevelRandom, RandomSource};
+    use mod_api::{BlockTriggerEntityPreEvent, Flow, Hooks, LevelHost, ModEntry, Mods};
+    use std::sync::{Arc, Mutex};
+
+    struct Claim(Arc<Mutex<Vec<u32>>>);
+
+    #[mod_api::__subscriptions]
+    impl Hooks for Claim {
+        fn block_trigger_entity_pre(
+            &self,
+            level: &dyn LevelHost,
+            event: &mut BlockTriggerEntityPreEvent<'_>,
+        ) -> Flow {
+            assert_eq!([event.pos.x, event.pos.y, event.pos.z], [8, 64, 8]);
+            assert_eq!(event.player, None);
+            let state = level.block_state([8, 64, 8]).unwrap();
+            assert_eq!(level.state_block(state), Some("minecraft:turtle_egg"));
+            self.0.lock().unwrap().push(event.entity);
+            if event.entity == 10 {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_stands_turtle_egg_trample_uses_the_real_entity_and_current_block() {
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let mods: Mods = vec![ModEntry::new("egg-claim", Box::new(Claim(heard.clone())))].into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                let seed = (0..1000)
+                    .find(|seed| LegacyRandom::new(*seed).next_int_bound(100).unwrap() == 0)
+                    .unwrap();
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+                let registry = game.pack.assets.registry;
+                let egg = registry.default_state("minecraft:turtle_egg").unwrap();
+                let air = registry.default_state("minecraft:air").unwrap();
+                game.world.set(8, 64, 8, egg).unwrap();
+                for (entity, expected) in [(10, egg), (11, air)] {
+                    let mut stand = horizon_client::entities::ArmorStand::new(
+                        entity,
+                        Vec3::new(8.5, 64.4375, 8.5),
+                        0.0,
+                    );
+                    stand.on_ground = true;
+                    let index = game.armor_stands.len();
+                    game.armor_stands.push(stand);
+                    game.world.random = LevelRandom::for_level(LegacyRandom::new(seed));
+                    game.armor_stand_turtle_eggs(index, false).unwrap();
+                    assert_eq!(game.world.block(8, 64, 8), expected);
+                }
+            });
+        });
+        assert_eq!(*heard.lock().unwrap(), [10, 11]);
     }
 }
 

@@ -893,16 +893,51 @@ impl Game<'_> {
                         }
                     };
                     super::super::tick_profile::end_mob(level_id, sampled);
+                    let vehicle = &mobs[i];
+                    let denied_move = kept
+                        && !vehicle.removed
+                        && !self.ridden_vehicle_move_allowed_with(
+                            vehicle.id,
+                            vehicle.previous,
+                            vehicle.position,
+                            |mut seat| {
+                                for _ in 0..=mobs.len()
+                                    + self.persist.off_level.len()
+                                    + self.persist.passenger_slots.len()
+                                {
+                                    if seat == vehicle.id {
+                                        return true;
+                                    }
+                                    let Some(parent) =
+                                        self.passenger_object_vehicle_with_mobs(seat, &mobs)
+                                    else {
+                                        return false;
+                                    };
+                                    seat = parent;
+                                }
+                                false
+                            },
+                        );
                     let m = &mut mobs[i];
+                    if denied_move {
+                        // Paper cancels a living entity's move with absSnapTo, retaining its velocity.
+                        m.position = m.previous;
+                        m.yaw = m.previous_yaw;
+                        m.head_yaw = m.previous_head_yaw;
+                        m.body_yaw = m.previous_body_yaw;
+                    }
                     // Its `xo` (`previous`) is where its tick began, unless a teleport in the
                     // tick (`snapTo`) moved it along: that teleport, then where the tick left
                     // it, are two position updates (`EntityInLevelCallback.onMove` for each).
                     if round.sections() {
+                        let first = section_moves.len();
                         let captured = crate::mobs::living::section_writes::drain_for(
                             m.id,
                             &mut section_moves,
                         );
-                        if kept && !m.removed {
+                        if denied_move {
+                            section_moves.truncate(first);
+                        } else if kept && !m.removed {
                             let changed = captured != 0 || m.previous != m.position;
                             if changed && captured == 0 {
                                 // A position changed before the lifted tick (or a raw test fixture)
@@ -1495,6 +1530,10 @@ mod alert_routing_tests {
         assert_eq!(carried, [(9002, Some(12)), (9003, Some(13))]);
     }
 }
+
+#[cfg(test)]
+#[path = "mounted_move_tests.rs"]
+mod mounted_move_tests;
 
 #[cfg(test)]
 #[path = "mob_tick_access_tests.rs"]

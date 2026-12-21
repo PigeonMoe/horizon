@@ -21,7 +21,8 @@ impl super::Mob {
         (context, subject)
     }
 
-    pub(super) fn collision_subject(&self) -> PowderSnowSubject<'_> {
+    /// The rider's equipment and current movement for dismount collisions.
+    pub fn collision_subject(&self) -> PowderSnowSubject<'_> {
         PowderSnowSubject {
             fall_distance: self.fall_distance,
             walkable_type: self.kind.flags.powder_snow_walkable,

@@ -3,7 +3,7 @@
 //! `primeFuse` plays `entity.tnt.primed` on the blocks source only when the
 //! cart is not silent.
 use super::super::*;
-use super::{CartHit, CartKind, Minecart};
+use super::{CartHit, CartKind, CartRiderTick, Minecart};
 use crate::game::game_tests::tests::server_game;
 use horizon_client::items::ItemStack;
 
@@ -57,7 +57,7 @@ fn a_silent_tnt_cart_primes_without_its_sound() {
     tnt_cart(&mut game, 42, true);
     game.audio.capture = Some(Vec::new());
     let mut silent = game.carts[0].clone();
-    game.activate_cart(&mut silent, true);
+    game.activate_cart(&mut silent, true, &mut CartRiderTick::default());
     assert_eq!(silent.fuse, 80, "a silent cart still primes");
     assert!(
         game.queued_entity_packets()
@@ -74,7 +74,7 @@ fn a_silent_tnt_cart_primes_without_its_sound() {
     tnt_cart(&mut game, 43, false);
     game.audio.capture = Some(Vec::new());
     let mut normal = game.carts[0].clone();
-    game.activate_cart(&mut normal, true);
+    game.activate_cart(&mut normal, true, &mut CartRiderTick::default());
     assert_eq!(normal.fuse, 80);
     let sounds = game.audio.capture.take().unwrap();
     assert_eq!(sounds.len(), 1, "{sounds:?}");
@@ -150,7 +150,7 @@ fn a_tnt_cart_blasts_as_whoever_lit_it() {
     game.carts
         .push(Minecart::new(43, CartKind::Tnt, Vec3::new(9.5, 64.0, 8.5)));
     let mut primed = game.carts[0].clone();
-    game.activate_cart(&mut primed, true);
+    game.activate_cart(&mut primed, true, &mut CartRiderTick::default());
     assert_eq!(primed.fuse, 80);
     assert!(primed.ignition.is_none(), "the rail carries no igniter");
     let ignition = primed.ignition.clone();

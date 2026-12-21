@@ -44,29 +44,40 @@ impl Game<'_> {
     }
 
     pub(in crate::game) fn passenger_object_vehicle(&self, id: u32) -> Option<u32> {
-        if let Some(mob) = self.mob_object(id) {
+        self.passenger_object_vehicle_with_mobs(id, &[])
+    }
+
+    /// Look up the same object graph when the creature tick has taken the
+    /// resident list out of the game. Saved non-mob riders still refer to it.
+    pub(in crate::game) fn passenger_object_vehicle_with_mobs(
+        &self,
+        id: u32,
+        borrowed: &[horizon_client::mobs::Mob],
+    ) -> Option<u32> {
+        let borrowed_mob = |id| borrowed.iter().find(|mob| mob.id == id);
+        let present = |id| {
+            borrowed_mob(id).map_or_else(|| self.passenger_object_present(id), |mob| !mob.removed)
+        };
+        if let Some(mob) = borrowed_mob(id).or_else(|| self.mob_object(id)) {
             return (!mob.removed)
                 .then_some(mob.extra.mount)
                 .flatten()
-                .filter(|vehicle| self.passenger_object_present(*vehicle));
+                .filter(|vehicle| present(*vehicle));
         }
-        if !self.passenger_object_present(id) {
+        if !present(id) {
             return None;
         }
         if !self.resident_entities.general.rows.is_empty()
             && matches!(self.level_entity(id as i32), Some(Target::General(_)))
         {
-            return self
-                .general_row(id)?
-                .mount
-                .filter(|&v| self.passenger_object_present(v));
+            return self.general_row(id)?.mount.filter(|&v| present(v));
         }
         if let Some(index) = self.save_index() {
             return index
                 .slot_vehicles(id)
                 .iter()
                 .copied()
-                .find(|&vehicle| self.passenger_object_present(vehicle));
+                .find(|&vehicle| present(vehicle));
         }
         // The slot test first: presence walks the level's mobs, boats and carts, so asking it of
         // every vehicle with riders made each lookup cost all vehicles times all entities.
@@ -77,7 +88,7 @@ impl Game<'_> {
                 (slots
                     .iter()
                     .any(|slot| matches!(slot, PassengerSlot::Live(rider) if *rider == id))
-                    && self.passenger_object_present(vehicle))
+                    && present(vehicle))
                 .then_some(vehicle)
             })
     }

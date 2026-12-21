@@ -189,6 +189,47 @@ impl Game<'_> {
         None
     }
     /// A live portal root carries a direct or indirect mount through complete objects.
+    /// Follow a rider's direct seat up to the moving hull. The hull may be
+    /// out of its resident list for a physics update.
+    pub(in crate::game) fn vehicle_carries_seat(&self, vehicle: u32, mut seat: u32) -> bool {
+        for _ in 0..=self.mobs.len()
+            + self.resident_entities.general.rows.len()
+            + self.persist.off_level.len()
+            + 1
+        {
+            if seat == vehicle {
+                return true;
+            }
+            let Some(parent) = self
+                .native_vehicle_id(Target::Mob(seat))
+                .or_else(|| self.native_vehicle_id(Target::General(seat)))
+            else {
+                return false;
+            };
+            seat = parent;
+        }
+        false
+    }
+
+    /// Use the server's seat order even for a hull borrowed by its tick.
+    pub(in crate::game) fn native_indirect_passenger_ids(&self, vehicle: u32) -> Vec<u32> {
+        let children = |id| {
+            self.seated_passengers(id)
+                .into_iter()
+                .rev()
+                .map(|(_, id, _)| id)
+        };
+        let mut next: Vec<_> = children(vehicle).collect();
+        let mut all = Vec::new();
+        while let Some(id) = next.pop() {
+            if id != vehicle && !all.contains(&id) {
+                all.push(id);
+                next.extend(children(id));
+            }
+        }
+        all
+    }
+
     pub(super) fn vehicle_tree_contains_mount(&self, root: u32, mount: u32) -> bool {
         self.entity(root).is_some()
             && (self.mob_object(mount).is_some_and(|mob| !mob.removed)
@@ -817,6 +858,16 @@ impl Game<'_> {
     /// vehicle lets it out, as `/ride ... dismount` does. False when it rode
     /// nothing, a mod's `mob_ride` hook kept it on, or for a stale handle.
     pub(super) fn entity_stop_riding(&mut self, entity: EntityRef) -> bool {
+        self.stop_entity_riding(entity, Self::stop_riding_requested)
+    }
+
+    /// Travel owns the passenger's destination and reads the source after
+    /// settling the seat. Do not queue an independent landing for that move.
+    pub(super) fn entity_stop_riding_for_travel(&mut self, entity: EntityRef) -> bool {
+        self.stop_entity_riding(entity, Self::stop_riding)
+    }
+
+    fn stop_entity_riding(&mut self, entity: EntityRef, stop_player: fn(&mut Self)) -> bool {
         let Some(t) = self.native_entity_target(entity) else {
             return false;
         };
@@ -826,7 +877,7 @@ impl Game<'_> {
         match t {
             Target::Mob(id) => self.dismount_mob(id),
             Target::Player | Target::Guest(_) => {
-                self.for_player(t, |g| g.stop_riding());
+                self.for_player(t, stop_player);
             }
             Target::General(id) => return self.stop_general_riding(id, vehicle),
             _ => return false,
@@ -860,7 +911,7 @@ impl Game<'_> {
         };
         let mut any = false;
         for p in passengers.into_iter().rev() {
-            any |= self.entity_stop_riding(p);
+            any |= self.stop_entity_riding(p, Self::stop_riding);
         }
         any
     }

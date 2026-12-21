@@ -324,6 +324,17 @@ impl Game<'_> {
             .filter(|&p| riding(p))
             .collect()
     }
+    /// Resolve a guest by entity ID in the actual passenger order. The
+    /// integrated owner, if mounted, is already included by seated_passengers.
+    pub(super) fn guest_boat_seat(&self, i: usize, rider: u32) -> Option<Vec3> {
+        let boat = self.boats.get(i)?;
+        let passengers = self.seated_passengers(boat.id);
+        let seat = passengers
+            .iter()
+            .position(|&(_, id, player)| id == rider && player)?;
+        Some(boat.seat(seat, passengers.len(), false, PLAYER_RIDING_OFFSET, false))
+    }
+
     /// Where the player in boat `i` sits: in the middle alone, in front of a
     /// mob.
     pub(super) fn player_boat_seat(&self, i: usize) -> Vec3 {

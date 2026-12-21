@@ -39,7 +39,13 @@ fn a_furnace_cart_is_capped_at_half_the_rule_speed_under_the_new_physics() {
             let mut cart = Minecart::new(1, kind, at);
             cart.velocity = Vec3::new(0.0, 0.0, 1.0);
             cart.first_tick = false;
-            game.tick_cart(&mut cart, [0.0; 2], 0, &mut CartIndex::default());
+            game.tick_cart(
+                &mut cart,
+                [0.0; 2],
+                0,
+                &mut CartIndex::default(),
+                &mut CartRiderTick::default(),
+            );
             cart.velocity.horizontal_distance()
         };
         // On a rail, the first iteration's cap.
@@ -84,7 +90,12 @@ fn an_unpowered_rail_stops_a_cart_just_below_the_speed_threshold() {
             cart.on_rails = true;
             cart.first_tick = false;
             cart.velocity = Vec3::new(x, 0.0, z);
-            game.move_along_track_new(&mut cart, [0.0; 2], &mut false);
+            game.move_along_track_new(
+                &mut cart,
+                [0.0; 2],
+                &mut false,
+                &mut CartRiderTick::default(),
+            );
             assert_eq!(cart.position.z == at.z, stops);
         }
     });
@@ -124,7 +135,13 @@ fn an_experimental_cart_records_each_steps_old_rotation() {
         cart.first_tick = false;
         cart.yaw = 123.0;
         cart.pitch = 7.0;
-        game.tick_cart(&mut cart, [0.0; 2], 0, &mut CartIndex::default());
+        game.tick_cart(
+            &mut cart,
+            [0.0; 2],
+            0,
+            &mut CartIndex::default(),
+            &mut CartRiderTick::default(),
+        );
         assert!(
             (cart.previous_yaw - 90.0).abs() < 0.001,
             "old yaw is the first step's, got {} (started at 123)",
@@ -927,7 +944,13 @@ fn a_derailed_cart_on_the_ground_drops_a_step_under_the_move_threshold() {
             cart.velocity = Vec3::new(speed, 0.0, 0.0);
             cart.on_ground = true;
             cart.first_tick = false;
-            game.tick_cart(&mut cart, [0.0; 2], 0, &mut CartIndex::default());
+            game.tick_cart(
+                &mut cart,
+                [0.0; 2],
+                0,
+                &mut CartIndex::default(),
+                &mut CartRiderTick::default(),
+            );
             (cart.position.x - at.x, cart.position.y)
         };
         // Halved on the ground to 2.93e-4: under sqrt(1e-7) (3.16e-4) once the floor cuts the fall.

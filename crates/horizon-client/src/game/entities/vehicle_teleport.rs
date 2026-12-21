@@ -132,12 +132,13 @@ impl Game<'_> {
         // The search returns the standing pose, so a candidate must fit the
         // standing box, not the rider's current-pose box.
         let (stand_width, stand_height, _) = rider.dims_in_pose(mod_api::Pose::Standing);
+        let collision = super::respawn_anchor::DismountCollision::mob(rider);
         let (position, standing) = horizon_gameplay::vehicle_teleport::cart_dismount(
             cart,
             stand_width,
             stand_height,
             |pos| self.block_collision_shape(pos),
-            |bounds| self.can_dismount_to(bounds),
+            |bounds| self.can_dismount_to(bounds, &collision),
         );
         Some((position, standing.then_some(crate::pose::Pose::Standing)))
     }
@@ -390,6 +391,54 @@ impl Game<'_> {
         turn_riders: bool,
         motion: TeleportMotion,
     ) -> horizon_client::Result<bool> {
+        self.transfer_vehicle_across(
+            target,
+            destination,
+            at,
+            rotation,
+            turn_riders,
+            motion,
+            false,
+        )
+    }
+
+    /// A redirected rollback must report a denied transfer to the caller so
+    /// it can return the affected rider to the original position.
+    pub(in crate::game) fn teleport_vehicle_rollback_across(
+        &mut self,
+        target: Target,
+        destination: super::Dim,
+        at: [f64; 3],
+        rotation: [f32; 2],
+    ) -> bool {
+        match self.transfer_vehicle_across(
+            target,
+            destination,
+            at,
+            Some(rotation),
+            true,
+            TeleportMotion::Stop,
+            true,
+        ) {
+            Ok(moved) => moved,
+            Err(error) => {
+                log::error!("vehicle rollback into {}: {error}", destination.id());
+                false
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transfer_vehicle_across(
+        &mut self,
+        target: Target,
+        destination: super::Dim,
+        at: [f64; 3],
+        rotation: Option<[f32; 2]>,
+        turn_riders: bool,
+        motion: TeleportMotion,
+        rollback: bool,
+    ) -> horizon_client::Result<bool> {
         let Some(root) = vehicle_id(target) else {
             return Ok(false);
         };
@@ -400,7 +449,7 @@ impl Game<'_> {
             }
             // Refused passengers are dismounted and remain in the source level.
             if !game.tree_may_travel(root, destination) {
-                return Ok(true);
+                return Ok(!rollback);
             }
             // Open the destination before changing or removing any entity.
             game.enter_level(destination)?;
