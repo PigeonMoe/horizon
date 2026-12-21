@@ -103,7 +103,7 @@ fn a_table_with_no_block_keeps_to_its_item_and_lets_the_mods_keep_its_grid() {
         assert_eq!(w, window);
         assert_eq!(first.map(|s| s.item), Some("minecraft:oak_planks".into()));
         assert_eq!(result.as_deref(), Some("minecraft:crafting_table"));
-        assert_eq!(pos, [0, 0, 0], "the block the player stands in");
+        assert_eq!(pos, Some([0, 0, 0]), "the block the player stands in");
         // No crafting table is there: the stick keeps it open.
         game.lan_tables_tick();
         assert!(table(game).is_some());

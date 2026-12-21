@@ -280,6 +280,19 @@ impl Drop for ItemPlace {
 /// attachments). While its mod is disabled, lookups refuse both reads and writes through its
 /// places; re-enabling the mod makes the same registrations available again.
 pub trait PlaceProvider: Send + Sync + 'static {
+    /// Whether `key` is a live slot and can back a menu, including when it is empty.
+    fn menu_slot_exists(&self, _host: &mut dyn ServerHost, _key: u64) -> bool {
+        false
+    }
+    /// The maximum amount this menu slot accepts of `resource`, or zero to refuse it.
+    fn menu_slot_capacity(
+        &self,
+        _host: &mut dyn ServerHost,
+        _key: u64,
+        _resource: &ItemResource,
+    ) -> u32 {
+        0
+    }
     /// The stack at `key`, if any.
     fn stack(&self, host: &mut dyn ServerHost, key: u64) -> Option<ItemStack>;
     /// Puts up to `amount` of `resource` at `key`, in transaction `tx`: how much went. What
@@ -509,10 +522,15 @@ impl ItemPlace {
             // A slot backed by a mod's storage reads it through its handler; every other slot
             // reads as before.
             ItemPlace::MenuSlot { menu, slot } => match menu.slot_backing(host, *slot) {
+                Some(MenuSlotBacking::Place(place)) if place.is_decoration() => {
+                    menu.slot(host, *slot)?
+                }
                 Some(MenuSlotBacking::Place(place)) => {
                     let (handler, index) = place.handler(host, menu.player)?;
-                    let resource = handler.resource(host, index)?;
-                    resource.to_stack(handler.amount(host, index))
+                    handler.with_handler(|handler| {
+                        let resource = handler.resource(host, index)?;
+                        resource.to_stack(handler.amount(host, index))
+                    })
                 }
                 _ => menu.slot(host, *slot)?,
             },
@@ -759,11 +777,11 @@ impl ItemPlace {
             };
             for &anywhere in passes {
                 while left > 0 {
-                    let moved = match (insert, anywhere) {
+                    let moved = handler.with_handler(|handler| match (insert, anywhere) {
                         (true, false) => handler.insert(host, tx, slot, resource, left),
                         (true, true) => handler.insert_any(host, tx, resource, left),
                         (false, _) => handler.extract(host, tx, slot, resource, left),
-                    };
+                    });
                     match handler.checked(moved, left, self).ok_or(())? {
                         0 => break,
                         moved => left -= moved,
@@ -805,6 +823,9 @@ impl ItemPlace {
                         (entity.capability(host, &ENTITY_ITEMS, ()), slot)
                     }
                     MenuSlotBacking::Place(place) => {
+                        if insert && !place.allows_insertion() {
+                            return Ok(0);
+                        }
                         let (handler, index) = place.handler(host, menu.player).ok_or(())?;
                         (Some(handler), index)
                     }

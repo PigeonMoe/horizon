@@ -1493,6 +1493,13 @@ pub trait PlayersBackendMut {
     #[access(WorldOnly)]
     fn player_open_ender_chest(&mut self, player: PlayerRef) -> bool;
     /// Side: server.
+    /// Opens the connected player's regular crafting table menu without an underlying block.
+    /// The 3-by-3 grid, recipe book, result and returning items on close follow the stock
+    /// crafting table menu. `container_opened` has no position and can refuse the open.
+    /// Returns the new window, or None for a stale, spectator, fake or refused player.
+    #[access(WorldOnly)]
+    fn player_open_crafting_menu(&mut self, player: PlayerRef) -> Option<i32>;
+    /// Side: server.
     /// Opens content mod menu type `menu` for a connected player from anywhere, with no
     /// block (`ServerPlayer.openMenu(provider, extraDataWriter)`): an item's use, an entity,
     /// a command. The menu replaces the one they had open. Its container slots show empty
@@ -1541,12 +1548,10 @@ pub trait PlayersBackendMut {
         keep: Vec<ItemKey>,
     ) -> Result<Option<i32>, OpenStationError>;
     /// Side: server.
-    /// Backs the container slots of the mod menu `window` that `player_open_mod_menu` opened
-    /// for the player with storage that is not a block entity (arismoko/horizon#3385; NeoForge's
-    /// `StackCopySlot` and `ResourceHandlerSlot`): `places[n]` is what slot `n` shows. From then
-    /// on a click or shift-click on those slots, and an `ItemPlace::MenuSlot` write, go through
-    /// that storage's own handler, journalled; the client sees ordinary synced slots, mirrored
-    /// after each click and each write through an `ItemPlace` of that storage, never each tick.
+    /// Backs slots of a window opened by a mod. Each storage place uses its own
+    /// journalled handler for clicks, shift-clicks and ItemPlace writes. Decorations
+    /// stay buttons or labels. The client sees ordinary synced slots after clicks
+    /// and writes. Shared block and mod inventories also refresh each server tick.
     /// A slot past `places` stays the mods' own (`native_menu_clicked`). [`MenuSlotPlace::Result`]
     /// marks a take-only result slot; input changes fire `MenuPart::menu_slot_changed`. The menu
     /// closes once a place stops resolving or a held/mod place's bound stack changes, checked

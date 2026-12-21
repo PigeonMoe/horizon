@@ -868,7 +868,7 @@ mod tests {
                     Box::new(horizon_client::menu::Menu::new(
                         horizon_client::menu::Kind::Crafting,
                     )),
-                    [0, 64, 0],
+                    Some([0, 64, 0]),
                 ));
                 *host.menus.entry(2).or_default().crafting.table = Some((
                     2,
@@ -876,7 +876,7 @@ mod tests {
                     Box::new(horizon_client::menu::Menu::new(
                         horizon_client::menu::Kind::Crafting,
                     )),
-                    [0, 64, 0],
+                    Some([0, 64, 0]),
                 ));
                 game.sculk.tracker_loaded = true;
                 game.sculk.tracker.cooldown_ticks = 10;

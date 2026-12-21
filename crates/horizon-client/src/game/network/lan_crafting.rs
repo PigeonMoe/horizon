@@ -31,12 +31,15 @@ pub(super) enum MenuRemoval {
 
 /// The guest's menus the game runs: kept between clicks, so a drag (quick
 /// craft) spans them as in vanilla.
+/// Portable crafting menus have no world position to validate or report to hooks.
+pub(super) type OpenCraftingTable = (i32, i32, Box<Menu>, Option<[i32; 3]>);
+
 #[derive(Default)]
 pub(super) struct GuestCrafting {
     /// The inventory menu; its grid lives in the hub's guest.
     pub(super) inventory: MenuOwner<Option<Box<Menu>>>,
     /// The open crafting table: its window, state id, menu and block.
-    pub(super) table: MenuOwner<Option<(i32, i32, Box<Menu>, [i32; 3])>>,
+    pub(super) table: MenuOwner<Option<OpenCraftingTable>>,
     /// The open furnace's or brewing stand's window and menu (`AbstractFurnaceMenu`,
     /// `BrewingStandMenu`); its slots live in the block entity and the hub's
     /// container menu keeps the client in sync.
@@ -1322,7 +1325,16 @@ impl Game<'_> {
         pos: [i32; 3],
         grid: Vec<Option<ItemStack>>,
     ) -> Option<i32> {
-        if !self.guest_may_open(conn, "minecraft:crafting", Some(pos), false) {
+        self.lan_open_crafting_menu(conn, Some(pos), grid)
+    }
+
+    pub(super) fn lan_open_crafting_menu(
+        &mut self,
+        conn: u32,
+        pos: Option<[i32; 3]>,
+        grid: Vec<Option<ItemStack>>,
+    ) -> Option<i32> {
+        if !self.guest_may_open(conn, "minecraft:crafting", pos, false) {
             return None;
         }
         // ServerPlayer.openMenu closes the menu that was open.
@@ -1344,7 +1356,7 @@ impl Game<'_> {
             let guest = &self.lan.as_ref()?.hub.guests[gi];
             let (uuid, name) = (guest.uuid, guest.name.clone());
             let mut result = menu.slot(0).cloned();
-            self.native_prepare_item_craft(uuid, &name, Some(pos), &mut result);
+            self.native_prepare_item_craft(uuid, &name, pos, &mut result);
             let env = self.menu_env();
             menu.set_slot(&env, 0, result);
         }
@@ -1428,7 +1440,7 @@ impl Game<'_> {
             let (uuid, name) = (guest.uuid, guest.name.clone());
             let mut result = menu.slot(0).cloned();
             let vanilla = result.clone();
-            self.native_prepare_item_craft(uuid, &name, Some(pos), &mut result);
+            self.native_prepare_item_craft(uuid, &name, pos, &mut result);
             if result != vanilla && !changed.contains(&0) {
                 changed.push(0);
             }
@@ -1483,7 +1495,8 @@ impl Game<'_> {
 
     /// `CraftingMenu.stillValid`: the block is still a crafting table and the
     /// guest is within reach of it.
-    pub(super) fn lan_table_valid(&self, g: &Guest, pos: [i32; 3]) -> bool {
+    pub(super) fn lan_table_valid(&self, g: &Guest, pos: Option<[i32; 3]>) -> bool {
+        let Some(pos) = pos else { return true };
         let name = &self
             .res
             .facts()
@@ -1837,7 +1850,7 @@ impl Game<'_> {
             if let Some(guest) = game.lan.as_ref().map(|host| &host.hub.guests[gi]) {
                 let (uuid, name) = (guest.uuid, guest.name.clone());
                 let mut result = menu.slot(0).cloned();
-                game.native_prepare_item_craft(uuid, &name, Some(pos), &mut result);
+                game.native_prepare_item_craft(uuid, &name, pos, &mut result);
                 let env = game.menu_env();
                 menu.set_slot(&env, 0, result);
             }

@@ -14,6 +14,9 @@ pub struct FakeRegistries {
     loaded: HashSet<String>,
     fluid_sounds: HashMap<String, (&'static str, &'static str)>,
     fluid_buckets: HashMap<String, String>,
+    enchantments: HashMap<String, HashSet<String>>,
+    enchantment_limits: HashMap<String, u32>,
+    enchantment_conflicts: HashMap<String, HashSet<String>>,
 }
 
 impl FakeRegistries {
@@ -54,6 +57,55 @@ impl FakeRegistries {
         self.components
             .insert((item.to_owned(), component.to_owned()), value);
         self
+    }
+    /// Makes an enchantment support this item in the fake registry.
+    pub fn allow_enchantment(&mut self, enchantment: &str, item: &str) -> &mut Self {
+        self.enchantments
+            .entry(enchantment.to_owned())
+            .or_default()
+            .insert(item.to_owned());
+        self
+    }
+    pub(super) fn enchantment_supports(&self, enchantment: &str, item: crate::ItemKey) -> bool {
+        let Some(item) = Self::resolved_item_id(item) else {
+            return false;
+        };
+        self.enchantments
+            .get(enchantment)
+            .is_some_and(|items| items.contains(item))
+    }
+    /// Registers the maximum level of one enchantment for tests.
+    pub fn register_enchantment(&mut self, id: &str, max_level: u32) -> &mut Self {
+        self.enchantment_limits.insert(id.to_owned(), max_level);
+        self
+    }
+    /// Declares that the two enchantments are mutually exclusive.
+    pub fn conflict_enchantments(&mut self, first: &str, second: &str) -> &mut Self {
+        let (first, second) = if first < second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        self.enchantment_conflicts
+            .entry(first.to_owned())
+            .or_default()
+            .insert(second.to_owned());
+        self
+    }
+    pub(super) fn enchantment_max_level(&self, id: &str) -> Option<u32> {
+        self.enchantment_limits.get(id).copied()
+    }
+    pub(super) fn enchantments_compatible(&self, first: &str, second: &str) -> bool {
+        let (first, second) = if first < second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        first != second
+            && !self
+                .enchantment_conflicts
+                .get(first)
+                .is_some_and(|ids| ids.contains(second))
     }
     /// Marks item `item` as having enchantment effect `effect`, as
     /// `ItemResource::has_enchantment_effect` asks.

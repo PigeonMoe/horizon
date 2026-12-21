@@ -353,6 +353,15 @@ impl crate::prelude::PlayersHost for FakeHost {
     }
 }
 impl crate::prelude::ItemsHost for FakeHost {
+    fn enchantment_supports(&self, id: &str, item: crate::ItemKey) -> bool {
+        self.registries.enchantment_supports(id, item)
+    }
+    fn enchantment_max_level(&self, id: &str) -> Option<u32> {
+        self.registries.enchantment_max_level(id)
+    }
+    fn enchantments_compatible(&self, first: &str, second: &str) -> bool {
+        self.registries.enchantments_compatible(first, second)
+    }
     fn item_key(&self, id: &crate::Identifier) -> Option<crate::ItemKey> {
         crate::content::registry_keys::item_key_by_identifier(id)
     }
@@ -447,6 +456,18 @@ impl crate::host::mod_state::ModStateHost for FakeHost {
     }
 }
 impl crate::prelude::ModStateServerHost for FakeHost {
+    fn server_attachment_entries(
+        &self,
+        id: &crate::Identifier,
+        prefix: &str,
+        max_entries: u32,
+    ) -> Result<Compound, mod_api::AttachmentError> {
+        let value = self
+            .attachments
+            .persisted_value(id.namespace(), id.path())?;
+        crate::Attachments::persisted_entries(value, prefix, max_entries)
+    }
+
     fn transaction_open(&mut self) -> TransactionSeal {
         self.journal.open((
             self.players.clone(),
@@ -502,6 +523,13 @@ crate::impl_client_host_areas!(FakeHost);
 
 impl Backend for FakeHost {}
 impl crate::prelude::LevelsBackend for FakeHost {
+    fn level_world_uid(&self, level: LevelRef) -> Option<u128> {
+        if level == self.level.level() {
+            self.level.world_uuid
+        } else {
+            None
+        }
+    }
     fn level_in_place(&self, level: LevelRef) -> bool {
         level == self.level.level()
     }
@@ -678,6 +706,10 @@ impl crate::prelude::KeysBackend for FakeHost {
     }
 }
 impl crate::prelude::PlayersBackend for FakeHost {
+    fn player_persistent_data(&self, player: PlayerRef) -> Option<crate::Compound> {
+        (self.players.handle(player.uuid())? == player).then_some(())?;
+        Some(self.players.get(player.uuid())?.persistent_data.clone())
+    }
     fn player_selected_slot(&self, player: PlayerRef) -> Option<usize> {
         Some(self.players.get(player.uuid())?.selected_slot)
     }
@@ -957,6 +989,22 @@ impl crate::prelude::EntitiesBackendMut for FakeHost {
     }
 }
 impl crate::prelude::PlayersBackendMut for FakeHost {
+    fn player_set_persistent_data(
+        &mut self,
+        player: PlayerRef,
+        data: crate::Compound,
+    ) -> Result<(), crate::PlayerDataRefusal> {
+        let owner = player.uuid();
+        if self.players.handle(owner) != Some(player) {
+            return Err(crate::PlayerDataRefusal::Stale);
+        }
+        self.players
+            .get_mut(owner)
+            .ok_or(crate::PlayerDataRefusal::Stale)?
+            .persistent_data = data;
+        Ok(())
+    }
+
     fn player_action_bar(
         &mut self,
         player: PlayerRef,

@@ -623,7 +623,7 @@ impl Game<'_> {
             return self.inventory_menu_slot_holds(name, slot, stack);
         }
         if let Some(MenuSlotBacking::Place(place)) = self.menu_slot_backing(menu, slot)
-            && place.is_result()
+            && !place.allows_insertion()
         {
             return Some(0);
         }
@@ -642,6 +642,11 @@ impl Game<'_> {
             Self::inventory_screen_slot(name, i32::try_from(slot).ok()?)?;
             self.container_screen_visible().then_some(())?;
             return self.inventory_menu_slot_gives(name, slot);
+        }
+        if let MenuSlotBacking::Place(place) = self.menu_slot_backing(menu, slot)?
+            && place.is_decoration()
+        {
+            return Some(false);
         }
         let rules = self.native_menu_rules(menu, slot)?;
         Some(rules.slot_gives(&self.menu_env(), slot))
@@ -2071,7 +2076,7 @@ mod tests {
                 Box::new(horizon_client::menu::Menu::new(
                     horizon_client::menu::Kind::Crafting,
                 )),
-                [0; 3],
+                Some([0; 3]),
             ));
             assert_eq!(game.player_container_menu(player), None);
             assert_eq!(inventory.slot_count(game), None);

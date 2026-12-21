@@ -53,7 +53,7 @@ pub(in crate::game) struct MenuSlotPlaces {
 impl MenuSlotPlaces {
     /// A backing with no held or mod bindings, for snapshot tests.
     pub(super) fn for_test(window: i32, places: Vec<MenuSlotPlace>) -> Self {
-        let take_only = places.iter().map(|p| p.is_result()).collect();
+        let take_only = places.iter().map(|p| !p.allows_insertion()).collect();
         let last_stacks = vec![None; places.len()];
         Self {
             window,
@@ -161,6 +161,7 @@ impl Game<'_> {
         let guest = self
             .online_player_record(player)
             .ok_or(MenuSlotBackRefusal::NoPlayerOrWindow)?;
+        let generation = guest.menu_generation;
         // During the player's own turn their hands are swapped into the level in place, and
         // their record holds what the turn swapped out.
         let acting = self.lan_acting_uuid == Some(uuid) && !self.lan_acting_fake;
@@ -243,18 +244,38 @@ impl Game<'_> {
         let take_only: Vec<bool> = places
             .iter()
             .enumerate()
-            .map(|(n, place)| place.is_result() || mod_type.is_some_and(|m| m.results.contains(&n)))
+            .map(|(n, place)| {
+                !place.allows_insertion() || mod_type.is_some_and(|m| m.results.contains(&n))
+            })
             .collect();
         let Some(lan) = self.lan.as_mut() else {
             return Err(MenuSlotBackRefusal::NoPlayerOrWindow);
         };
+        // A provider can close a window while its capability resolves. Never
+        // install a stale binding on a replacement with the same window id.
+        if !lan.hub.guest(conn).is_some_and(|guest| {
+            guest.menu_generation == generation
+                && guest.menu.as_ref().is_some_and(|open| {
+                    open.window == window && open.slots == Slots::Native && open.size == size
+                })
+        }) {
+            return Err(MenuSlotBackRefusal::NoPlayerOrWindow);
+        }
         let count = places.len();
         let entry = &mut lan.menus.entry(conn).or_default().slot_places;
-        // The slots this window's old backing mirrored that the new one does not show.
-        let before = entry
+        // A mirror no longer backed by storage must not become a second
+        // copy of the item. A decoration already on screen keeps its icon.
+        let clear = entry
             .as_ref()
             .filter(|old| old.window == window)
-            .map_or(0, |old| old.places.len());
+            .into_iter()
+            .flat_map(|old| &old.places)
+            .enumerate()
+            .filter_map(|(n, prior)| {
+                (!prior.is_decoration() && places.get(n).is_none_or(|p| p.is_decoration()))
+                    .then_some(n)
+            })
+            .collect::<Vec<_>>();
         // During the turn the mirror can't be read, so its first fill is a change notice, taken
         // after the turn (`run_native_menu_events`) with nobody swapped in.
         let defer = count > 0 && menu.is_none();
@@ -277,8 +298,10 @@ impl Game<'_> {
         if let Some(index) = lan.hub.guests.connection_index(conn)
             && let Some(shown) = lan.hub.guests.native_menu_mut(index)
         {
-            for slot in shown.iter_mut().take(before).skip(count) {
-                *slot = None;
+            for n in &clear {
+                if let Some(slot) = shown.get_mut(*n) {
+                    *slot = None;
+                }
             }
         }
         if count > 0
@@ -286,7 +309,8 @@ impl Game<'_> {
         {
             self.refresh_menu_places(conn, uuid, menu);
         }
-        if before > count
+        if !clear.is_empty()
+            && !acting
             && let Some(lan) = self.lan.as_mut()
         {
             lan.hub.resend_menu(conn, window, &self.world);
@@ -390,7 +414,7 @@ impl Game<'_> {
                 if !place.resolves(self, player) {
                     return false;
                 }
-                if before.hidden.contains(&slot) {
+                if place.is_decoration() || before.hidden.contains(&slot) {
                     return true;
                 }
                 let Some(shown) = self
@@ -534,6 +558,12 @@ impl Game<'_> {
                 open = false;
                 break;
             }
+            if place.is_decoration() && !hidden.contains(&n) {
+                if let Some(stacks) = &mut observed {
+                    stacks.push(None);
+                }
+                continue;
+            }
             let api_stack = ItemPlace::MenuSlot { menu, slot: n }.stack(host);
             if hidden.contains(&n) {
                 if let Some(stacks) = &mut observed {
@@ -590,6 +620,36 @@ impl Game<'_> {
     }
 
     /// Reads the current mod-API stacks for backed slots `0..count` of `menu`.
+    /// Refresh shared inventories immediately before the level sends menu changes.
+    pub(super) fn refresh_shared_menus(&mut self) {
+        let Some(lan) = self.lan.as_ref() else {
+            return;
+        };
+        let bound: Vec<_> = lan
+            .menus
+            .iter()
+            .filter_map(|(conn, menus)| {
+                let backing = menus.slot_places.as_ref().filter(|backing| {
+                    backing.places.iter().any(|place| {
+                        matches!(
+                            place.storage(),
+                            MenuSlotStorage::BlockEntityItems { .. }
+                                | MenuSlotStorage::BlockItems { .. }
+                                | MenuSlotStorage::ModSlot { .. }
+                        )
+                    })
+                })?;
+                let guest = lan.hub.guest(*conn)?;
+                (guest.dimension == self.dim.id()).then_some((*conn, guest.uuid, backing.window))
+            })
+            .collect();
+        for (conn, uuid, window) in bound {
+            if let Some(menu) = self.menu(uuid, window) {
+                self.refresh_menu_places(conn, uuid, menu);
+            }
+        }
+    }
+
     fn read_backed_stacks(
         &mut self,
         menu: MenuRef,
@@ -877,6 +937,14 @@ impl Game<'_> {
         if hidden {
             return true;
         }
+        if at < count
+            && self
+                .native_menu_place(conn, window, at)
+                .is_some_and(|place| place.is_decoration())
+        {
+            // Let the mod receive the button click, without a storage transaction.
+            return false;
+        }
         let pickup = mode == 0 && matches!(button, 0 | 1);
         if !(pickup || mode == 1) || (count..size).contains(&at) || at >= size + 36 {
             return false;
@@ -934,6 +1002,7 @@ pub(super) fn place_matches_backing(root: &ItemPlace, places: &[MenuSlotPlace]) 
             matches!(
                 place.storage(),
                 MenuSlotStorage::ModItem { provider: p, key: k, .. }
+                    | MenuSlotStorage::ModSlot { provider: p, key: k }
                     if p == *provider && k == *key
             )
         }),
@@ -1076,6 +1145,7 @@ pub(super) mod tests {
     pub(in crate::game) use super::super::native_entity_refs::tests::with_game as with_base_game;
     use super::super::native_item_places::tests::{guest, open_to_lan};
     use super::*;
+    use crate::game::api_values::TryIntoApi;
     use horizon_client::items::ItemStack;
     use horizon_client::lan::menu::Slots;
     use mod_api::{MenuReplace, MenuSlotBacking};
@@ -1170,6 +1240,550 @@ pub(super) mod tests {
             }),
             slot: n,
         }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_backed_menu_commits_its_last_click_before_a_close_in_the_same_batch() {
+        use horizon_client::lan::guest::InboxItem;
+        use horizon_protocol::packets::play::{ContainerClick, ContainerClose, Serverbound};
+
+        with_game(|game| {
+            let window = backpack_menu(game);
+            let player = game.menu(123, window).unwrap().fields().player;
+            game.player_back_mod_menu_slots(player, window, held_places(Hand::Main, 0..27))
+                .unwrap();
+            let click = |slot| {
+                Serverbound::ContainerClick(ContainerClick {
+                    container: window,
+                    state: 0,
+                    slot,
+                    button: 0,
+                    input: 0,
+                    changed: Vec::new(),
+                    carried: None,
+                })
+            };
+            edit_guest(game, |guest| {
+                guest.load_timeout = 0;
+                guest.inbox.extend(
+                    [
+                        click(27),
+                        click(0),
+                        Serverbound::ContainerClose(ContainerClose { container: window }),
+                    ]
+                    .into_iter()
+                    .map(|packet| InboxItem::Packet(packet, None)),
+                );
+            });
+
+            game.tick_lan_packets();
+
+            let host: &mut dyn ServerHost = game;
+            assert!(host.menu(123, window).is_none());
+            assert_eq!(held_slot(0).amount(host), 64);
+            let guest = game.lan.as_ref().unwrap().hub.guest(1).unwrap();
+            assert!(guest.inventory[9].is_none());
+            assert!(guest.carried.is_none());
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_slot_is_shared_by_two_views_and_refuses_a_stale_second_take() {
+        use super::super::native_guest_turn_tests::with_guests;
+        use mod_api::{AttachmentCodec, AttachmentType, Compound, Holder, PlaceProvider, Tag};
+        use std::sync::Arc;
+
+        const PROVIDER: &str = "shared_fixture:inventory";
+        static DATA: AttachmentType<Compound> = AttachmentType {
+            namespace: "shared_fixture",
+            name: "inventory",
+            default: Compound::new,
+            codec: Some(AttachmentCodec {
+                encode: |value| Ok(value.clone()),
+                decode: |value| Ok(value.clone()),
+            }),
+            copy_on_death: false,
+            sync: false,
+        };
+        struct Shared;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Shared {
+            fn register(
+                &self,
+                registrar: &mut dyn mod_api::Registrar,
+                _: &mod_api::RegistrationContext,
+            ) {
+                registrar.place_provider(PROVIDER, Arc::new(Shared));
+            }
+        }
+        impl PlaceProvider for Shared {
+            fn menu_slot_exists(&self, _: &mut dyn ServerHost, key: u64) -> bool {
+                key == 7
+            }
+            fn menu_slot_capacity(
+                &self,
+                _: &mut dyn ServerHost,
+                _: u64,
+                _: &mod_api::ItemResource,
+            ) -> u32 {
+                0
+            }
+            fn stack(&self, host: &mut dyn ServerHost, key: u64) -> Option<mod_api::ItemStack> {
+                if key != 7 {
+                    return None;
+                }
+                let data = DATA.get_existing(host, Holder::Server).ok()??;
+                let Tag::Compound(stack) = data.get(&"item".into())? else {
+                    return None;
+                };
+                mod_api::ItemStack::from_nbt(host, stack)
+            }
+            fn insert(
+                &self,
+                _: &mut dyn ServerHost,
+                _: &mod_api::Transaction,
+                _: u64,
+                _: &mod_api::ItemResource,
+                _: u32,
+            ) -> u32 {
+                0
+            }
+            fn extract(
+                &self,
+                host: &mut dyn ServerHost,
+                _: &mod_api::Transaction,
+                key: u64,
+                resource: &mod_api::ItemResource,
+                amount: u32,
+            ) -> u32 {
+                let Some(stack) = self.stack(host, key) else {
+                    return 0;
+                };
+                if amount != stack.count() || !resource.matches(&stack) {
+                    return 0;
+                }
+                if DATA.set(host, Holder::Server, Compound::new()).is_ok() {
+                    amount
+                } else {
+                    0
+                }
+            }
+        }
+
+        let mods: mod_api::Mods =
+            vec![mod_api::ModEntry::new("shared_fixture", Box::new(Shared))].into();
+        crate::game::api_values::install_parts(&mods).unwrap();
+        mod_platform::testing::with_mods(mods, || {
+            with_guests(|game| {
+                game.world_root = game.save.root.clone();
+                let host: &mut dyn ServerHost = game;
+                let rock = ItemStack::new("minecraft:stone", 4)
+                    .try_into_api()
+                    .unwrap()
+                    .to_nbt(host)
+                    .unwrap();
+                DATA.set(
+                    host,
+                    Holder::Server,
+                    Compound::from([("item".into(), Tag::Compound(rock))]),
+                )
+                .unwrap();
+                let windows = [12, 13].map(|uuid| {
+                    let player = host.player(uuid).unwrap();
+                    let window = host
+                        .open_menu(
+                            uuid,
+                            1,
+                            mod_api::Text::literal("Shared"),
+                            Vec::new(),
+                            MenuReplace::CloseFirst,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    let mut slots = vec![MenuSlotPlace::Decoration; 9];
+                    slots[7] = MenuSlotPlace::ModSlot {
+                        provider: PROVIDER,
+                        key: 7,
+                    };
+                    player.back_mod_menu_slots(host, window, slots).unwrap();
+                    let menu = host.menu(uuid, window).unwrap();
+                    assert_eq!(menu.slot(host, 7).flatten().unwrap().count(), 4);
+                    window
+                });
+                assert!(game.place_menu_click(12, windows[0], 7, 0, 0));
+                let host: &mut dyn ServerHost = game;
+                let other = host.menu(13, windows[1]).unwrap();
+                assert_eq!(other.slot(host, 7).flatten().unwrap().count(), 4);
+                assert!(game.place_menu_click(13, windows[1], 7, 0, 0));
+                game.refresh_shared_menus();
+                let host: &mut dyn ServerHost = game;
+                assert_eq!(other.slot(host, 7), Some(None));
+                assert_eq!(other.cursor().amount(host), 0);
+                let first = host.menu(12, windows[0]).unwrap();
+                assert_eq!(first.cursor().amount(host), 4);
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_guest_block_click_opens_and_backs_a_mod_menu_in_one_turn() {
+        use crate::game::{Hit, native_guest_turn_tests::with_guests};
+        use horizon_client::{chunk::Chunk, containers::BlockEntity};
+        use mod_api::{BlockUpdateFlags, Flow, Hooks, HostSide, InteractionResult};
+        use std::sync::Arc;
+
+        struct OpenOnClick;
+        #[mod_api::__subscriptions]
+        impl Hooks for OpenOnClick {
+            fn register(&self, r: &mut dyn mod_api::Registrar, ctx: &mod_api::RegistrationContext) {
+                Backpack.register(r, ctx);
+            }
+
+            fn right_click_block(
+                &self,
+                host: HostSide<'_>,
+                event: &mut mod_api::RightClickBlockEvent<'_>,
+            ) -> Flow {
+                let HostSide::Server(host) = host else {
+                    return Flow::Continue;
+                };
+                let player = host.player(event.click.player).unwrap();
+                let level = player.entity().level(host).unwrap();
+                let block = host.block_entity(level, event.click.pos).unwrap();
+                let window = host
+                    .open_block_inventory_menu(
+                        player,
+                        block,
+                        3,
+                        mod_api::Text::literal("Machine"),
+                        Vec::new(),
+                        MenuReplace::InPlace,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let places = vec![
+                    MenuSlotPlace::BlockEntityItems {
+                        entity: block,
+                        slot: 0,
+                        allow_insert: true,
+                    },
+                    MenuSlotPlace::HeldItem {
+                        hand: Hand::Main,
+                        slot: 0,
+                    },
+                ];
+                assert_eq!(player.back_mod_menu_slots(host, window, places), Ok(()));
+                *event.cancellation_result = InteractionResult::Consume;
+                Flow::Cancel
+            }
+        }
+
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "menu_fixture",
+            Box::new(OpenOnClick),
+        )]
+        .into();
+        crate::game::api_values::install_parts(&mods).unwrap();
+        mod_platform::testing::with_mods(mods, || {
+            with_guests(|game| {
+                game.options.dedicated = Some(Vec::new());
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let pos = [3, 64, 4];
+                let chest = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:chest")
+                    .unwrap();
+                let level = game.level("minecraft:overworld").unwrap();
+                assert_eq!(
+                    game.level_set_block(level, pos, chest, BlockUpdateFlags::NEIGHBORS),
+                    Ok(true)
+                );
+                let Some(BlockEntity::Chest(chest)) =
+                    game.world.block_entities.get_mut(&(3, 64, 4))
+                else {
+                    panic!("the placed chest has no inventory");
+                };
+                let stone = ItemStack::new("minecraft:stone", 5);
+                chest[0] = Some(stone.clone());
+                let mut box_stack = ItemStack::new("minecraft:shulker_box", 1);
+                let dirt = ItemStack::new("minecraft:dirt", 2);
+                box_stack.data_mut().container.push((0, dirt.clone()));
+                game.lan.as_mut().unwrap().hub.update_guest(12, |guest| {
+                    guest.selected = 3;
+                    guest.inventory[3] = Some(box_stack);
+                });
+
+                let hit = Hit {
+                    pos,
+                    face: [0, 1, 0],
+                    point: [3.5, 65.0, 4.5],
+                    inside: false,
+                };
+                let index = game.guest_index(12).unwrap();
+                assert!(game.guest_use_item_on(12, index, hit, Hand::Main).unwrap());
+                game.run_native_menu_events();
+                let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                let window = guest.menu.as_ref().unwrap().window;
+                assert_eq!(game.menu_places_of(12), Some((window, 2, Some(3))));
+                assert_eq!(&guest.native_menu[..2], &[Some(stone), Some(dirt)]);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_stock_client_menu_mirrors_a_block_inventory_and_protects_outputs() {
+        use crate::game::api_values::TryIntoApi;
+        use horizon_client::chunk::Chunk;
+        use mod_api::{BlockUpdateFlags, ItemResource};
+        use std::sync::Arc;
+
+        with_base_game(|game| {
+            open_to_lan(game);
+            let mut guest = guest(1);
+            guest.inventory[9] = Some(ItemStack::new("minecraft:stone", 64));
+            game.lan.as_mut().unwrap().hub.guests.push(guest);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let level = game.level("minecraft:overworld").unwrap();
+            let pos = [2, 64, 2];
+            let chest = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:chest")
+                .unwrap();
+            let air = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:air")
+                .unwrap();
+            let stone_block = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            let flags = BlockUpdateFlags::NEIGHBORS;
+            assert_eq!(game.level_set_block(level, pos, chest, flags), Ok(true));
+            let block = game.block_entity(level, pos).unwrap();
+            let player = game.player(123).unwrap();
+            let plain = [3, 64, 2];
+            assert_eq!(
+                game.level_set_block(level, plain, stone_block, flags),
+                Ok(true)
+            );
+            assert!(game.block_entity(level, plain).is_none());
+            let host: &mut dyn ServerHost = game;
+            let opened = host
+                .open_inventory_menu_at(
+                    player,
+                    level,
+                    plain,
+                    2,
+                    mod_api::Text::literal("Plain carrier"),
+                    Vec::new(),
+                    MenuReplace::CloseFirst,
+                )
+                .unwrap();
+            assert!(opened.is_some());
+            assert_eq!(
+                host.open_inventory_menu_at(
+                    player,
+                    level,
+                    [4, 68, 2],
+                    2,
+                    mod_api::Text::literal("Air"),
+                    Vec::new(),
+                    MenuReplace::CloseFirst
+                )
+                .unwrap(),
+                None
+            );
+            assert!(host.menu(123, opened.unwrap()).is_some());
+            let mut display = vec![None; 27];
+            display[1] = Some(
+                ItemStack::new("minecraft:gray_stained_glass_pane", 1)
+                    .try_into_api()
+                    .unwrap(),
+            );
+            let host: &mut dyn ServerHost = game;
+            let window = host
+                .open_block_inventory_menu(
+                    player,
+                    block,
+                    3,
+                    mod_api::Text::literal("Machine"),
+                    display,
+                    MenuReplace::CloseFirst,
+                )
+                .unwrap()
+                .unwrap();
+            let menu = host.menu(123, window).unwrap();
+            let mut places = vec![MenuSlotPlace::Decoration; 27];
+            places[19] = MenuSlotPlace::BlockEntityItems {
+                entity: block,
+                slot: 0,
+                allow_insert: true,
+            };
+            places[24] = MenuSlotPlace::BlockEntityItems {
+                entity: block,
+                slot: 1,
+                allow_insert: false,
+            };
+            assert_eq!(
+                game.player_back_mod_menu_slots(player, window, places),
+                Ok(())
+            );
+            assert!(!game.place_menu_click(123, window, 1, 0, 0));
+            assert!(game.place_menu_click(123, window, 27, 0, 1));
+            let host: &mut dyn ServerHost = game;
+            assert_eq!(ItemPlace::MenuSlot { menu, slot: 19 }.amount(host), 64);
+            assert_eq!(ItemPlace::MenuSlot { menu, slot: 1 }.amount(host), 1);
+
+            let output = ItemPlace::MenuSlot { menu, slot: 24 };
+            let raw_output = ItemPlace::BlockEntity {
+                level,
+                pos,
+                side: None,
+                slot: 1,
+            };
+            let stone =
+                ItemResource::of(&ItemStack::new("minecraft:stone", 1).try_into_api().unwrap());
+            assert_eq!(
+                host.transaction(|host, tx| Ok::<_, ()>(output.insert(host, tx, &stone, 1))),
+                Ok(0)
+            );
+            assert_eq!(
+                host.transaction(|host, tx| Ok::<_, ()>(raw_output.insert(host, tx, &stone, 2))),
+                Ok(2)
+            );
+            game.refresh_shared_menus();
+            let host: &mut dyn ServerHost = game;
+            assert_eq!(menu.slot(host, 24).flatten().unwrap().count(), 2);
+            assert!(game.place_menu_click(123, window, 24, 0, 0));
+            let host: &mut dyn ServerHost = game;
+            assert_eq!(menu.cursor().amount(host), 2);
+
+            assert_eq!(game.level_set_block(level, pos, air, flags), Ok(true));
+            assert_eq!(game.level_set_block(level, pos, chest, flags), Ok(true));
+            game.refresh_shared_menus();
+            assert!(game.menu(123, window).is_none());
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_backed_menu_moves_a_potion_with_an_implicit_effect_icon_from_the_hotbar() {
+        use crate::game::native_entity_refs::tests::run_on_guest_stack;
+        use horizon_items::item_data::parse_stack;
+        use horizon_protocol::packets::play::{ContainerClick, Serverbound};
+        use mod_api::{ItemResource, ModEntry};
+
+        struct CoolerBacking;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for CoolerBacking {
+            fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+                let item = r.item_key("minecraft:player_head");
+                r.item_container(&item, |_: &dyn mod_api::Host| Some(27));
+            }
+        }
+
+        run_on_guest_stack(|| {
+            let mods: mod_api::Mods =
+                vec![ModEntry::new("cooler_backing", Box::new(CoolerBacking))].into();
+            crate::game::api_values::install_parts(&mods).unwrap();
+            mod_platform::testing::with_mods(mods, || {
+                with_base_game(|game| {
+                    let parse = |snbt| parse_stack(snbt).unwrap().unwrap();
+                    let cooler = parse(
+                        r#"{id:"minecraft:player_head",count:1,components:{"minecraft:custom_data":{PublicBukkitValues:{"slimefun:slimefun_item":"COOLER"}}}}"#,
+                    );
+                    let potion = r#"{id:"minecraft:potion",count:1,components:{"minecraft:custom_data":{PublicBukkitValues:{"slimefun:slimefun_item":"GOLDEN_APPLE_JUICE"}},"minecraft:custom_name":"Golden Apple Juice","minecraft:potion_contents":{custom_effects:[{id:"minecraft:health_boost",duration:400}]}}}"#;
+                    let serving = parse(potion);
+                    let expected = ItemResource::of(&serving.try_into_api().unwrap());
+                    let different = potion.replace("duration:400", "duration:400,show_icon:0b");
+                    let different = ItemResource::of(&parse(&different).try_into_api().unwrap());
+                    assert_ne!(different, expected);
+
+                    open_to_lan(game);
+                    let mut player = guest(1);
+                    player.loaded = true;
+                    player.load_timeout = 0;
+                    player.selected = 0;
+                    player.inventory[0] = Some(cooler);
+                    player.inventory[2] = Some(serving);
+                    game.lan.as_mut().unwrap().hub.guests.push(player);
+                    let host: &mut dyn ServerHost = game;
+                    let window = host
+                        .open_menu(
+                            123,
+                            3,
+                            mod_api::Text::literal("Cooler [27 Slots]"),
+                            Vec::new(),
+                            MenuReplace::CloseFirst,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    let player = game.player(123).unwrap();
+                    game.player_back_mod_menu_slots(player, window, held_places(Hand::Main, 0..27))
+                        .unwrap();
+                    let menu = game.menu(123, window).unwrap();
+                    assert_eq!(
+                        game.menu_slot_backing(menu, 56),
+                        Some(MenuSlotBacking::Player(2))
+                    );
+                    let source = ItemPlace::MenuSlot { menu, slot: 56 };
+                    let host: &mut dyn ServerHost = game;
+                    // A different resolved icon setting is a different resource.
+                    assert_eq!(
+                        host.transaction(|host, tx| Ok::<_, ()>(
+                            source.extract(host, tx, &different, 1)
+                        )),
+                        Ok(0)
+                    );
+                    assert_eq!(source.resource(host), Some(expected.clone()));
+
+                    let click = |game: &mut Game<'_>, slot| {
+                        game.lan_guest_packet(
+                            1,
+                            Serverbound::ContainerClick(ContainerClick {
+                                container: window,
+                                state: 0,
+                                slot,
+                                button: 0,
+                                input: 0,
+                                changed: Vec::new(),
+                                carried: None,
+                            }),
+                        );
+                        game.run_native_menu_events();
+                    };
+                    click(game, 56);
+                    let host: &mut dyn ServerHost = game;
+                    assert!(
+                        source.stack(host).is_none(),
+                        "the authoritative hotbar is empty"
+                    );
+                    assert_eq!(menu.cursor().resource(host), Some(expected.clone()));
+
+                    click(game, 7);
+                    let host: &mut dyn ServerHost = game;
+                    assert!(menu.cursor().stack(host).is_none());
+                    assert_eq!(held_slot(7).resource(host), Some(expected));
+                    assert!(source.stack(host).is_none());
+                });
+            });
+        });
     }
 
     #[test]

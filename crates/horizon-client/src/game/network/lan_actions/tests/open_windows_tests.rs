@@ -23,7 +23,7 @@ fn every_kind_of_window_counts_as_open() {
     assert_eq!(open_windows(Some(3), None, None), [3]);
     // A crafting table, with no `GuestPlay` entry: its owner lives in `GuestMenus`.
     let mut table = GuestMenus::default();
-    *table.crafting.table = Some((4, 0, Box::new(Menu::new(Kind::Crafting)), [0, 64, 0]));
+    *table.crafting.table = Some((4, 0, Box::new(Menu::new(Kind::Crafting)), Some([0, 64, 0])));
     assert_eq!(open_windows(None, Some(&table), None), [4]);
     let mut station = GuestMenus::default();
     *station.station = Some(GuestStation::open_for_test(5));

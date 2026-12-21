@@ -1,13 +1,12 @@
-//! Storage that is not a block entity behind a mod menu's slots (arismoko/horizon#3385):
-//! NeoForge 26.3's `StackCopySlot` (a stack held inside another item) and `ResourceHandlerSlot`
-//! (an index of an item handler). A mod opens its menu type with `PlayerRef::open_mod_menu`
-//! (arismoko/horizon#3384) and then backs its container slots with [`PlayerRef::back_mod_menu_slots`]; a click
-//! or shift-click on such a slot, and an [`ItemPlace::MenuSlot`] write to it, go through that
-//! storage's own handler in one journalled transaction, as a block entity's slots do.
+//! Native menu bindings. Held and mod containers, shared block inventories,
+//! entity handlers and mod slots use the storage's transaction journal.
+//! Decorations preserve the mod's display stack without exposing an item.
 use crate::{
-    Capability, ENTITY_ITEMS, EntityRef, Hand, ITEM_ITEMS, ItemPlace, ItemResource, PlayerRef,
-    ResourceHandler, ServerHost,
+    BlockEntityRef, BlockKey, Capability, ENTITY_ITEMS, EntityRef, Hand, ITEM_ITEMS, ITEMS,
+    ItemPlace, ItemResource, LevelRef, PlaceProvider, PlayerRef, ResourceHandler, ServerHost,
+    Transaction,
 };
+use std::sync::Arc;
 
 /// The underlying storage of a [`MenuSlotPlace`]: a held container's slot, an entity's item
 /// handler slot, or a mod place's container slot. Used directly by [`MenuSlotPlace::Result`] to
@@ -37,6 +36,41 @@ pub enum MenuSlotStorage {
         key: u64,
         /// The slot's index in the container.
         slot: usize,
+    },
+    /// A display or button slot supplied by the mod. It does not accept inventory moves.
+    Decoration,
+    /// A slot of the current block entity's unsided [`ITEMS`] capability. This binds to a
+    /// block entity generation, so replacing it at the same position closes the menu.
+    BlockEntityItems {
+        /// The block entity holding the inventory.
+        entity: BlockEntityRef,
+        /// The slot in its item handler.
+        slot: usize,
+        /// False for slots that the player can extract from but cannot fill, such as outputs.
+        allow_insert: bool,
+    },
+    /// A slot of a block capability without a block entity. The provider must stop resolving
+    /// when its inventory is gone. The owning mod invalidates viewers if an identical carrier
+    /// and its inventory are both replaced before the menu is checked again.
+    BlockItems {
+        /// The inventory's level.
+        level: LevelRef,
+        /// The block providing the inventory.
+        pos: [i32; 3],
+        /// The carrier block's identity. Properties may change while the menu is open.
+        expected_block: BlockKey,
+        /// The slot in its item handler.
+        slot: usize,
+        /// Whether players can place items in the slot through this menu.
+        allow_insert: bool,
+    },
+    /// A slot of a registered mod place provider. Other viewers can show the same storage.
+    /// Disabled providers or keys that no longer resolve close the menu.
+    ModSlot {
+        /// Name passed to `Registrar::place_provider`.
+        provider: &'static str,
+        /// The provider's own key for this slot.
+        key: u64,
     },
 }
 
@@ -87,6 +121,41 @@ pub enum MenuSlotPlace {
     /// items out of it, but cannot place or swap items into it, and quick-move from the player's
     /// inventory skips it. Changes to a result slot do not trigger `menu_slot_changed`.
     Result(MenuSlotStorage),
+    /// A display or button slot supplied by the mod. It does not accept inventory moves.
+    Decoration,
+    /// A slot of the current block entity's unsided [`ITEMS`] capability. This binds to a
+    /// block entity generation, so replacing it at the same position closes the menu.
+    BlockEntityItems {
+        /// The block entity holding the inventory.
+        entity: BlockEntityRef,
+        /// The slot in its item handler.
+        slot: usize,
+        /// False for slots that the player can extract from but cannot fill, such as outputs.
+        allow_insert: bool,
+    },
+    /// A slot of a block capability without a block entity. The provider must stop resolving
+    /// when its inventory is gone. The owning mod invalidates viewers if an identical carrier
+    /// and its inventory are both replaced before the menu is checked again.
+    BlockItems {
+        /// The inventory's level.
+        level: LevelRef,
+        /// The block providing the inventory.
+        pos: [i32; 3],
+        /// The carrier block's identity. Properties may change while the menu is open.
+        expected_block: BlockKey,
+        /// The slot in its item handler.
+        slot: usize,
+        /// Whether players can place items in the slot through this menu.
+        allow_insert: bool,
+    },
+    /// A slot of a registered mod place provider. Other viewers can show the same storage.
+    /// Disabled providers or keys that no longer resolve close the menu.
+    ModSlot {
+        /// Name passed to `Registrar::place_provider`.
+        provider: &'static str,
+        /// The provider's own key for this slot.
+        key: u64,
+    },
 }
 
 /// Why [`PlayerRef::back_mod_menu_slots`] backed nothing; the menu and its slots stay as they
@@ -97,8 +166,8 @@ pub enum MenuSlotBackRefusal {
     /// The player is not online here (also a host with no game behind it), or `window` is not
     /// the menu they have open.
     NoPlayerOrWindow,
-    /// The open menu is not a mod menu opened with no block (its slots are a block entity's,
-    /// an entity's or the game's own), so its slots cannot show another storage.
+    /// The open window already has a vanilla inventory or another kind of
+    /// backing and cannot be bound to a mod's storage.
     UnsupportedMenu,
     /// More places than the menu has container slots.
     TooManyPlaces,
@@ -143,6 +212,30 @@ impl MenuSlotPlace {
                 slot,
             },
             Self::Result(storage) => storage,
+            Self::Decoration => MenuSlotStorage::Decoration,
+            Self::BlockEntityItems {
+                entity,
+                slot,
+                allow_insert,
+            } => MenuSlotStorage::BlockEntityItems {
+                entity,
+                slot,
+                allow_insert,
+            },
+            Self::BlockItems {
+                level,
+                pos,
+                expected_block,
+                slot,
+                allow_insert,
+            } => MenuSlotStorage::BlockItems {
+                level,
+                pos,
+                expected_block,
+                slot,
+                allow_insert,
+            },
+            Self::ModSlot { provider, key } => MenuSlotStorage::ModSlot { provider, key },
         }
     }
 
@@ -179,12 +272,122 @@ impl MenuSlotPlace {
                 let place = ItemPlace::Mod { provider, key };
                 Some((place.capability(host, &ITEM_ITEMS)?, slot))
             }
+            MenuSlotStorage::Decoration => None,
+            MenuSlotStorage::BlockEntityItems { entity, slot, .. } => {
+                let level = entity.level;
+                let pos = entity.position;
+                if host.block_entity(level, pos) != Some(entity)
+                    || player.entity().level(host) != Some(level)
+                {
+                    return None;
+                }
+                Some((level.capability(host, &ITEMS, pos, None)?, slot))
+            }
+            MenuSlotStorage::BlockItems {
+                level,
+                pos,
+                expected_block,
+                slot,
+                ..
+            } => {
+                if player.entity().level(host) != Some(level)
+                    || level.block_state(host, pos)?.block() != expected_block
+                {
+                    return None;
+                }
+                Some((level.capability(host, &ITEMS, pos, None)?, slot))
+            }
+            MenuSlotStorage::ModSlot { provider, key } => {
+                let (provider, owner) = host.capability_providers().place_provider(provider)?;
+                let _scope = crate::mark_mod(owner, "menu_slot_exists");
+                if !provider.menu_slot_exists(host, key) {
+                    return None;
+                }
+                Some((
+                    Capability {
+                        handler: Box::new(ModMenuSlot { provider, key }),
+                        owner: Some(owner),
+                    },
+                    0,
+                ))
+            }
         }
+    }
+
+    /// A display/button slot has its own icon and never stores an item.
+    pub const fn is_decoration(self) -> bool {
+        matches!(self.storage(), MenuSlotStorage::Decoration)
+    }
+
+    /// Whether the menu accepts insertion through this backing, before handler filters.
+    pub const fn allows_insertion(self) -> bool {
+        !self.is_result()
+            && !matches!(
+                self.storage(),
+                MenuSlotStorage::Decoration
+                    | MenuSlotStorage::BlockEntityItems {
+                        allow_insert: false,
+                        ..
+                    }
+                    | MenuSlotStorage::BlockItems {
+                        allow_insert: false,
+                        ..
+                    }
+            )
     }
 
     /// Whether this place still names storage, for the menu of `player`: false closes the menu.
     pub fn resolves(self, host: &mut dyn ServerHost, player: PlayerRef) -> bool {
-        self.handler(host, player)
-            .is_some_and(|(handler, slot)| slot < handler.size(host))
+        self.is_decoration()
+            || self
+                .handler(host, player)
+                .is_some_and(|(handler, slot)| handler.with_handler(|h| slot < h.size(host)))
+    }
+}
+
+struct ModMenuSlot {
+    provider: Arc<dyn PlaceProvider>,
+    key: u64,
+}
+
+impl ResourceHandler<ItemResource> for ModMenuSlot {
+    fn size(&self, _: &mut dyn ServerHost) -> usize {
+        1
+    }
+
+    fn resource(&self, host: &mut dyn ServerHost, _: usize) -> Option<ItemResource> {
+        Some(ItemResource::of(&self.provider.stack(host, self.key)?))
+    }
+
+    fn amount(&self, host: &mut dyn ServerHost, _: usize) -> u32 {
+        self.provider
+            .stack(host, self.key)
+            .map_or(0, |stack| stack.count())
+    }
+
+    fn capacity(&self, host: &mut dyn ServerHost, _: usize, resource: &ItemResource) -> u32 {
+        self.provider.menu_slot_capacity(host, self.key, resource)
+    }
+
+    fn insert(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &Transaction,
+        _: usize,
+        resource: &ItemResource,
+        amount: u32,
+    ) -> u32 {
+        self.provider.insert(host, tx, self.key, resource, amount)
+    }
+
+    fn extract(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &Transaction,
+        _: usize,
+        resource: &ItemResource,
+        amount: u32,
+    ) -> u32 {
+        self.provider.extract(host, tx, self.key, resource, amount)
     }
 }

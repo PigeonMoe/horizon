@@ -32,6 +32,27 @@ fn result_place_preserves_storage_and_marks_take_only() {
 }
 
 #[test]
+fn decoration_and_shared_slots_keep_their_rules_when_wrapped_as_results() {
+    let icon = MenuSlotPlace::Decoration;
+    assert!(icon.is_decoration() && icon.into_result().is_decoration());
+    assert!(!icon.allows_insertion() && !icon.into_result().allows_insertion());
+    let slot = MenuSlotPlace::ModSlot {
+        provider: "test:machine",
+        key: 42,
+    };
+    let output = slot.into_result();
+    assert!(slot.allows_insertion());
+    assert!(!output.allows_insertion());
+    assert_eq!(slot.storage(), output.storage());
+    let root = ItemPlace::Mod {
+        provider: "test:machine",
+        key: 42,
+    };
+    assert!(place_matches_backing(&root, &[output]));
+    assert!(!place_matches_backing(&root, &[icon]));
+}
+
+#[test]
 fn entity_and_mod_place_writes_match_backed_slots() {
     let entity = mod_api::EntityRef::new(mod_api::WorldEpoch::new(1), 42);
     let other_entity = mod_api::EntityRef::new(mod_api::WorldEpoch::new(1), 99);
