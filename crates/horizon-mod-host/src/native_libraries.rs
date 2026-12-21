@@ -69,7 +69,9 @@ fn verify(folder: &Path, libraries: &[Library]) -> Result<(), String> {
     Ok(())
 }
 
-fn load(folder: &Path) -> Result<Vec<&'static mod_api::__private::native::NativeMod>, String> {
+pub(crate) fn load(
+    folder: &Path,
+) -> Result<Vec<&'static mod_api::__private::native::NativeMod>, String> {
     let path = folder.join("native-mods.json");
     let record = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice::<Record>(&bytes)

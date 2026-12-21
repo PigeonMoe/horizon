@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Stage local, trusted PigeonMoe server builds. Run a plugin probe only, never the game."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import zipfile
+
+import prebuilt_game as sdk
+
+
+def copy(source: Path, destination: Path) -> None:
+    if source.is_symlink() or not source.is_file() or destination.exists():
+        raise ValueError(f"Expected a regular input and a fresh destination: {source}, {destination}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, destination)
+
+
+def toolchain_info(directory: Path) -> dict[str, str]:
+    return dict(line.split(": ", 1) for line in sdk.run(["rustc", "-vV"], cwd=directory).splitlines() if ": " in line)
+
+
+def runtime(source: Path, identity: dict, destination: Path) -> None:
+    # Copy only the fixed server program, its shared libraries and the matching Rust std.
+    # No Cargo outputs used solely for linking, player files, or prepared game data.
+    for name in identity["slices"]["runtime"]:
+        path = Path(name)
+        if path == Path(sdk.RUNTIME) / sdk.EXECUTABLE:
+            target = destination / ("horizon-engine" + path.suffix)
+        elif path.parent == Path("deps") and path.suffix in {".dylib", ".so", ".dll"}:
+            target = destination / path.name
+        else:
+            continue
+        if sdk.sha256(source / path) != identity["files"][name]:
+            raise ValueError(f"Runtime file differs from the SDK inventory: {path}")
+        copy(source / path, target)
+    if not (destination / ("horizon-engine" + Path(sdk.EXECUTABLE).suffix)).is_file():
+        raise ValueError("Missing engine program in server SDK")
+    libdir = Path(sdk.run(["rustc", "--print", "target-libdir"]).strip())
+    std, = [p for p in libdir.glob("*std-*") if p.suffix in {".dylib", ".so", ".dll"}
+            and p.name.startswith(("libstd-", "std-"))]
+    copy(std, destination / std.name)
+
+
+def package(root: Path, name: str, build: str, rustc: str, output: Path, sdk_path: Path) -> dict:
+    product = root / "target/horizon-mod"
+    archive = product / f"{name}.hmod"
+    instance = output / "instance"
+    engine = output / "runtime"
+    with zipfile.ZipFile(archive) as files:
+        manifest = tomllib.loads(files.read("horizon-mod.toml").decode())
+        cargo = tomllib.loads(files.read("Cargo.toml").decode())
+        if manifest["id"] != name or manifest["side"] != "server":
+            raise ValueError(f"Unexpected package identity in {archive}")
+        version = manifest["version"]
+        if version != cargo["package"]["version"]:
+            raise ValueError(f"Version mismatch in {archive}")
+        if name == "slimefun":
+            if cargo["package"]["metadata"]["horizon"]["sdk"] != build or "wasm" not in manifest:
+                raise ValueError("Slimefun and the server must be built from the same commit")
+            copy(archive, instance / "horizon-mods" / archive.name)
+            copy(product / "horizon-wasm-std.wasm", engine / "horizon-wasm-std.wasm")
+            (instance / "horizon-mods.txt").write_text("mod.slimefun:true\n")
+        else:
+            if manifest["native"]["horizon"] != build:
+                raise ValueError("PurtmarsArea and the server must be built from the same commit")
+            # Copy only source files present in the trusted checkout, byte-for-byte.
+            wanted = {"Cargo.toml", "Cargo.lock", "horizon-mod.toml"}
+            for folder in ("src", "data"):
+                wanted.update(p.relative_to(root).as_posix() for p in (root / folder).rglob("*") if p.is_file())
+            if sorted(wanted) != sorted(files.namelist()):
+                raise ValueError(f"Unexpected source package contents in {archive}")
+            for item in sorted(wanted):
+                if (root / item).read_bytes() != files.read(item):
+                    raise ValueError(f"Source changed since packaging: {item}")
+                copy(root / item, engine / "horizon-native-mods" / name / item)
+            copy(archive, output / "packages" / archive.name)
+            native = product / "native" / build[:12] / "server"
+            library, = [p for p in native.iterdir() if p.suffix in {".dylib", ".so", ".dll"}]
+            proof = json.loads((native / "build.json").read_text())
+            if (proof["horizon"] != build or proof["library"] != library.name
+                    or proof["sdk_sha256"] != sdk.sha256(sdk_path / sdk.IDENTITY)
+                    or proof["library_sha256"] != sdk.sha256(library)
+                    or proof["package_sha256"] != sdk.sha256(archive)):
+                raise ValueError("The native library, package and SDK must come from one build")
+            copy(library, engine / library.name)
+            record = {
+                "target": "server", "base": f"developer-{build}", "horizon": build,
+                "mods": [{"id": name, "version": version, "sha256": sdk.sha256(archive)}],
+                "libraries": [{"file": library.name, "sha256": sdk.sha256(library), "kind": "mod", "mod": name,
+                               "identity": f"{build} {name} {version} {rustc}"}],
+            }
+            (engine / "native-mods.json").write_text(json.dumps(record, indent=2) + "\n")
+    card = Path("panel-plugins") / f"{name}.toml"
+    copy(root / card, instance / card)
+    return {"id": name, "version": version, "sha256": sdk.sha256(archive)}
+
+
+def probe(source: Path, identity: dict, output: Path) -> None:
+    root = output / "runtime"
+    program = root / ("pigeon_plugins_test.exe" if os.name == "nt" else "pigeon_plugins_test")
+    deps = source / "deps"
+    args = ["rustc", "--edition", "2024", "-C", "prefer-dynamic", "-L", f"dependency={deps}",
+            "-L", f"dependency={source / 'host'}", "-L", f"native={source / sdk.NATIVE}"]
+    origin = {"darwin": "@executable_path", "linux": "$ORIGIN"}.get(sys.platform)
+    if origin:
+        args.extend(["-C", f"link-arg=-Wl,-rpath,{origin}"])
+    for name in ("mod_api", "horizon_guest_stack", "horizon_client", "horizon_mod_host", "horizon_mod_package",
+                 "horizon_mod_wasm", "libloading", "serde", "serde_json", "sha2"):
+        args.extend(sdk.extern_args(deps, name))
+    env = os.environ.copy()
+    env["HORIZON_GAME_BUILD_ID"] = identity["commit"]
+    env["HORIZON_RUSTC_VERSION"] = toolchain_info(source)["release"]
+    args.extend(["-o", str(program), str(sdk.ROOT / "tools/pigeonmoe/installed_plugins.rs")])
+    subprocess.run(args, check=True, env=env)
+    # The executable-adjacent libraries must suffice without any help from the build environment.
+    for key in ("DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "LD_LIBRARY_PATH"):
+        env.pop(key, None)
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
+        home = Path(tmp)
+        for key in ("HORIZON_HOME", "HORIZON_LAUNCHER_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "PURTMARSAREA_DATA_DIR"):
+            env[key] = str(home / key)
+        env.update(HORIZON_LAUNCHER_NO_SELF_UPDATE="1", HORIZON_NO_AUDIO="1")
+        game = home / "game"
+        shutil.copytree(output / "instance", game)
+        subprocess.run([program, "--with-area"], check=True, cwd=game, env=env)
+
+        # Ship with Slimefun only. Keep the matching native files outside both
+        # discovery roots and verify the resulting default in a fresh process.
+        optional = output / "optional/purtmarsarea"
+        library, = json.loads((root / "native-mods.json").read_text())["libraries"]
+        for item in ("runtime/native-mods.json", "runtime/horizon-native-mods",
+                     f"runtime/{library['file']}", "instance/panel-plugins/purtmarsarea.toml"):
+            dest = optional / item
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            (output / item).rename(dest)
+        standalone = home / "slimefun-only"
+        shutil.copytree(output / "instance", standalone)
+        subprocess.run([program, "--slimefun-only"], check=True, cwd=standalone, env=env)
+    program.unlink()
+
+
+def build(args: argparse.Namespace, output: Path) -> None:
+    source = args.sdk.resolve()
+    sdk.check(source)
+    identity = json.loads((source / sdk.IDENTITY).read_text())
+    build = sdk.head()
+    if identity["side"] != "server" or identity["commit"] != build:
+        raise ValueError(f"Expected a dedicated server SDK built from {build}")
+    if sdk.run(["rustc", "-vV"]).strip() != identity["rustc"]:
+        raise ValueError("Rust compiler differs from the server SDK")
+    release = toolchain_info(source)["release"]
+    runtime(source, identity, output / "runtime")
+    if args.supervisor:
+        binary = "horizon-server.exe" if os.name == "nt" else "horizon-server"
+        copy(args.supervisor, output / "runtime" / binary)
+    plugins = [package(args.slimefun, "slimefun", build, release, output, source),
+               package(args.purtmarsarea, "purtmarsarea", build, release, output, source)]
+    probe(source, identity, output)
+    evidence = {
+        "horizon": build, "rustc": release, "target": identity["target"], "plugins": plugins,
+        "enabled_by_default": ["slimefun"], "optional": ["purtmarsarea"],
+        "installed_package_probe": {"slimefun_only": "passed", "with_purtmarsarea": "passed"}, "server_started": False, "client_started": False,
+        "player_acceptance": "not_run", "game_resources_included": False,
+    }
+    (output / "verification.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    hashes = [f"{sdk.sha256(p)}  {p.relative_to(output).as_posix()}\n" for p in sorted(output.rglob("*")) if p.is_file()]
+    (output / "SHA256SUMS").write_text("".join(hashes))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sdk", type=Path, required=True, help="Local dedicated server SDK folder")
+    parser.add_argument("--slimefun", type=Path, required=True, help="Slimefun horizon/ folder after build")
+    parser.add_argument("--purtmarsarea", type=Path, required=True, help="Trusted PurtmarsArea horizon/ after --server-sdk")
+    parser.add_argument("--supervisor", type=Path, help="Optional matching horizon-server binary")
+    parser.add_argument("out", type=Path, help="New output folder, never an existing installation")
+    args = parser.parse_args()
+    out = args.out.absolute()
+    if out.exists() or out.is_symlink():
+        parser.error(f"Please choose a new output folder: {out}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent) as temp:
+        staged = Path(temp) / "bundle"
+        build(args, staged)
+        staged.rename(out)
+    print(out)
+
+
+if __name__ == "__main__":
+    main()
