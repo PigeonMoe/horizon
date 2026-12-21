@@ -574,7 +574,7 @@ fn saved_block_native_uses_current_status_and_separates_absence_from_failed_read
         backend.clone(),
     );
     let pos = ChunkPos::new(-1, 3);
-    let seed = |status: &str| {
+    let seed = |status: &str, starts: Tag| {
         backend.seed_tag(
             "region",
             (-1, 3),
@@ -586,16 +586,20 @@ fn saved_block_native_uses_current_status_and_separates_absence_from_failed_read
                     ("zPos", Tag::Int(3)),
                     ("status", string(status)),
                     ("sections", Tag::List(Vec::new())),
+                    ("structures", Tag::compound([("starts", starts)])),
                 ]),
             },
         )
     };
     assert!(save.read_saved_block_column(pos).unwrap().is_none());
-    seed("minecraft:features");
+    // Native records validate structure metadata even for proto chunks.
+    seed("minecraft:features", Tag::List(Vec::new()));
+    assert!(save.read_saved_block_column(pos).is_err());
+    seed("minecraft:features", Tag::Compound(Default::default()));
     assert!(save.read_saved_block_column(pos).unwrap().is_none());
-    seed("minecraft:full");
+    seed("minecraft:full", Tag::Compound(Default::default()));
     assert!(save.read_saved_block_column(pos).unwrap().is_some());
-    seed("minecraft:unknown");
+    seed("minecraft:unknown", Tag::Compound(Default::default()));
     assert!(save.read_saved_block_column(pos).is_err());
     assert!(save.read_saved_block_column(ChunkPos::new(2, 3)).is_err());
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);

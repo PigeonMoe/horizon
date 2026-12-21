@@ -4,6 +4,7 @@
 //! comparator signals (`AbstractContainerMenu.getRedstoneSignalFromContainer`).
 mod loot_access;
 use super::{Game, composter::is_composter, spill, storage::is_shulker_box};
+use crate::game::api_values::TryIntoApi;
 use horizon_core::nbt::Tag;
 use mod_api::__private::game::*;
 
@@ -11,6 +12,8 @@ pub(in crate::game) mod cauldron_contents;
 #[cfg(test)]
 mod contents_changed_tests;
 mod crafter;
+#[cfg(test)]
+mod faces_follow_facing_tests;
 pub(in crate::game) mod native_energy;
 pub(in crate::game) mod native_fluids;
 pub(in crate::game) mod native_items;
@@ -19,8 +22,6 @@ mod prepare_block_craft_tests;
 mod screen;
 #[cfg(test)]
 mod tank_reopen_tests;
-#[cfg(test)]
-mod faces_follow_facing_tests;
 use horizon_client::{
     Result,
     block_contact::sweep_movement_segments,
@@ -1471,13 +1472,12 @@ impl Game<'_> {
         let mut taken = false;
         if !self.hopper_is_stacked(&view) && !self.quarantine_holds(&self.dropped[i].stack) {
             let stack = self.dropped[i].stack.clone();
-            let allowed = self.with_level(|_, level, _| {
-                level.allow_hopper_pickup_item(
-                    BlockPos::new(pos.0, pos.1, pos.2),
-                    &stack.item,
-                    stack.count,
-                )
-            });
+            let allowed = self.hopper_may_collect(
+                BlockPos::new(pos.0, pos.1, pos.2),
+                self.dropped[i].position,
+                &stack,
+                true,
+            );
             match allowed
                 .then(|| self.add_item(None, &view, stack, None))
                 .flatten()
@@ -1545,12 +1545,34 @@ impl Game<'_> {
         })
         .unwrap_or(0)
     }
-    /// `InventoryMoveItemEvent` for `item` going from `source` to `destination`, where one end
-    /// is a capability part: whether a mod canceled the move.
-    fn part_move_canceled(&mut self, source: [i32; 3], destination: [i32; 3], item: &str) -> bool {
+    /// `InventoryMoveItemEvent` before the selected stack leaves `source`.
+    pub(in crate::game) fn container_move_canceled(
+        &self,
+        source: [i32; 3],
+        destination: [i32; 3],
+        stack: &ItemStack,
+    ) -> bool {
+        use super::api_values::TryIntoApi;
         let mut cancel = false;
-        self.native_inventory_move_item(source, destination, item, &mut cancel);
+        self.native_inventory_move_item(source, destination, &stack.item, &mut cancel);
+        if !cancel && mod_api::__private::listened(mod_api::HookId::InventoryStackMove) {
+            let Ok(stack) = stack.try_into_api() else {
+                return true;
+            };
+            self.native_inventory_stack_move(mod_api::__private::InventoryStackMoveCall {
+                dimension: self.dim.id(),
+                source,
+                destination,
+                stack: &stack,
+                cancel: &mut cancel,
+            });
+        }
         cancel
+    }
+
+    fn listens_to_inventory_moves() -> bool {
+        mod_api::__private::listened(mod_api::HookId::InventoryMoveItem)
+            || mod_api::__private::listened(mod_api::HookId::InventoryStackMove)
     }
     /// `HopperBlockEntity.ejectItems`: one root attempt across source slots, restoring each
     /// refused slot directly. Only the caller's final cooldown mark changes the hopper.
@@ -1577,11 +1599,10 @@ impl Game<'_> {
                 let Ok(snapshot) = original.try_into_api() else {
                     continue;
                 };
-                let resource = ItemResource::of(&snapshot);
-                let item = mod_api::__private::item_key_id(snapshot.item()).unwrap();
-                if game.part_move_canceled(from, at, item) {
+                if game.container_move_canceled(from, at, &original) {
                     continue;
                 }
+                let resource = ItemResource::of(&snapshot);
                 let (source, index) = hopper.locate(slot).ok_or(())?;
                 game.journal_block_entity_slot(source, index);
                 if game.take_one(hopper, slot).is_none() {
@@ -1606,11 +1627,11 @@ impl Game<'_> {
         part: &Capability<dyn ResourceHandler<ItemResource>>,
         at: [i32; 3],
         hopper: &View,
+        destination: [i32; 3],
     ) -> bool {
         if self.hopper_is_stacked(hopper) {
             return false;
         }
-        let into = self.container_world_pos(hopper);
         for slot in 0..part.size(self) {
             let Some(resource) = part.resource(self, slot) else {
                 continue;
@@ -1619,7 +1640,7 @@ impl Game<'_> {
             let Ok(one) = resource.as_stack().try_into_engine(self.items()) else {
                 continue;
             };
-            if part.amount(self, slot) == 0 || self.part_move_canceled(at, into, &one.item) {
+            if part.amount(self, slot) == 0 || self.container_move_canceled(at, destination, &one) {
                 continue;
             }
             let moved = mod_api::run_transaction(self, |game, tx| {
@@ -1691,10 +1712,14 @@ impl Game<'_> {
             }
         }
     }
-    /// Where a container is in the world for the mods: its block, or the block a chest
-    /// boat or minecart is in (its view sits under a placeholder key).
+    /// The inventory's location in a transfer event. A double chest uses the
+    /// floored midpoint of its two adjacent block coordinates, independent of
+    /// the slot order. A vehicle's view sits under a placeholder key.
     fn container_world_pos(&self, view: &View) -> [i32; 3] {
         let (x, y, z) = view.parts[0].0;
+        if let Some(&((other_x, other_y, other_z), _)) = view.parts.get(1) {
+            return [x.min(other_x), y.min(other_y), z.min(other_z)];
+        }
         if x == i32::MAX - 15 && y == super::minecarts::CART_KEY_Y {
             let id = z as u32;
             let at = self
@@ -1718,21 +1743,18 @@ impl Game<'_> {
         source: &View,
         destination: &View,
     ) -> bool {
-        if !mod_api::__private::listened(mod_api::HookId::InventoryMoveItem) {
+        if !Self::listens_to_inventory_moves() {
             return false;
         }
         let containers = self.containers();
         let Some(stack) = containers.get(holder, slot) else {
             return false;
         };
-        let mut cancel = false;
-        self.native_inventory_move_item(
+        self.container_move_canceled(
             self.container_world_pos(source),
             self.container_world_pos(destination),
-            &stack.item,
-            &mut cancel,
-        );
-        cancel
+            stack,
+        )
     }
     /// The rest of `HopperBlockEntity.ejectItems`: one item into `target`.
     fn eject_into(&mut self, pos: Pos, hopper: &View, target: &View, face: Direction) -> bool {
@@ -1765,7 +1787,7 @@ impl Game<'_> {
             f64::from(pos.1) + 1.5,
             f64::from(pos.2) + 0.5,
         ];
-        if let Some(took) = self.suck_from_container(above, at, hopper) {
+        if let Some(took) = self.suck_from_container(above, at, hopper, [pos.0, pos.1, pos.2]) {
             return took;
         }
         let above_state = self.world.block(above.0, above.1, above.2);
@@ -1799,29 +1821,34 @@ impl Game<'_> {
         {
             return false;
         }
-        self.suck_item_entities(Some(pos), hopper, min, max)
+        self.suck_item_entities(BlockPos::new(pos.0, pos.1, pos.2), hopper, min, max, true)
     }
     /// The container half of `HopperBlockEntity.suckInItems`: one item from the
     /// container at `above`, through its bottom face; with no block container
     /// there, from a container entity whose box meets the one around `at`
     /// (`getSourceContainerOrHandler`). `None` when there is no container. A capability part
     /// above takes the container's place.
-    fn suck_from_container(&mut self, above: Pos, at: [f64; 3], hopper: &View) -> Option<bool> {
-        let (x, y, z) = hopper.parts[0].0;
+    fn suck_from_container(
+        &mut self,
+        above: Pos,
+        at: [f64; 3],
+        hopper: &View,
+        destination: [i32; 3],
+    ) -> Option<bool> {
         if let Some(part) = self.item_part_at(above, Direction::Down) {
             let above = [above.0, above.1, above.2];
-            self.native_hopper_inventory_search([x, y, z], Some(above), None);
-            return Some(self.suck_from_part(&part, above, hopper));
+            self.native_hopper_inventory_search(destination, Some(above), None);
+            return Some(self.suck_from_part(&part, above, hopper, destination));
         }
         let c = self.containers();
         let Some(source) = c.hopper_insertion_view(above) else {
             let found = self.automation_entity_at(at, Direction::Down)?;
             return match found {
                 AutomationEntity::Container(id) => {
-                    self.native_hopper_inventory_search([x, y, z], None, Some(id));
+                    self.native_hopper_inventory_search(destination, None, Some(id));
                     self.with_entity_container(id, |g, source| {
                         let before = g.provenance_slots(&[source, hopper]);
-                        let took = g.suck_from_slots(None, source, hopper);
+                        let took = g.suck_from_slots(None, source, hopper, destination);
                         if took {
                             g.record_provenance_take_from_vehicle(&before, source, hopper);
                         }
@@ -1829,12 +1856,13 @@ impl Game<'_> {
                     })
                 }
                 AutomationEntity::Part(entity, part) => {
-                    self.native_hopper_inventory_search([x, y, z], None, Some(entity.id()));
-                    Some(self.suck_from_part(&part, [above.0, above.1, above.2], hopper))
+                    self.native_hopper_inventory_search(destination, None, Some(entity.id()));
+                    let source = entity.block_position(self)?;
+                    Some(self.suck_from_part(&part, source, hopper, destination))
                 }
             };
         };
-        self.native_hopper_inventory_search([x, y, z], Some([above.0, above.1, above.2]), None);
+        self.native_hopper_inventory_search(destination, Some([above.0, above.1, above.2]), None);
         if let Kind::Composter(level) = source.kind {
             if level != 8 {
                 return Some(false);
@@ -1845,17 +1873,14 @@ impl Game<'_> {
             // room, the setItem putting the bone meal back into the detached
             // container (whose bone meal is lost with it).
             let bone_meal = bone_meal_stack().clone();
-            if mod_api::__private::listened(mod_api::HookId::InventoryMoveItem) {
-                let mut cancel = false;
-                self.native_inventory_move_item(
+            if Self::listens_to_inventory_moves()
+                && self.container_move_canceled(
                     [above.0, above.1, above.2],
-                    self.container_world_pos(hopper),
-                    &bone_meal.item,
-                    &mut cancel,
-                );
-                if cancel {
-                    return Some(false);
-                }
+                    destination,
+                    &bone_meal,
+                )
+            {
+                return Some(false);
             }
             let at = BlockPos::new(above.0, above.1, above.2);
             self.with_level(|b, level, ticks| b.composter_empty(level, ticks, at));
@@ -1865,7 +1890,7 @@ impl Game<'_> {
             return Some(moved);
         }
         let source_hopper = (source.kind == Kind::Hopper).then_some(above);
-        Some(self.suck_from_slots(source_hopper, &source, hopper))
+        Some(self.suck_from_slots(source_hopper, &source, hopper, destination))
     }
     /// `HopperBlockEntity.tryTakeInItemFromSlot` over the `DOWN` face of `source`.
     fn suck_from_slots(
@@ -1873,11 +1898,14 @@ impl Game<'_> {
         source_hopper: Option<Pos>,
         source: &View,
         hopper: &View,
+        destination: [i32; 3],
     ) -> bool {
         let mut prepared = None;
+        let policy = Self::listens_to_inventory_moves();
+        let source_position = policy.then(|| self.container_world_pos(source));
         for slot in source.slots_for_face_iter(Some(Direction::Down)) {
             self.unpack_next_inventory_part(source, slot, &mut prepared);
-            {
+            let stack = {
                 let c = self.containers();
                 let Some(stack) = c.insertion_item(source, slot).map(Cow::into_owned) else {
                     continue;
@@ -1885,8 +1913,11 @@ impl Game<'_> {
                 if !c.can_take_into(source, slot, &stack, Direction::Down, hopper) {
                     continue;
                 }
-            }
-            if self.hopper_move_canceled(source, slot, source, hopper) {
+                stack
+            };
+            if source_position
+                .is_some_and(|pos| self.container_move_canceled(pos, destination, &stack))
+            {
                 continue;
             }
             let Some(one) = self.take_one(source, slot) else {
@@ -2174,16 +2205,39 @@ impl Game<'_> {
                 .after(&is),
         );
     }
+
+    fn hopper_may_collect(
+        &mut self,
+        hopper: BlockPos,
+        source: Vec3,
+        stack: &ItemStack,
+        block_hopper: bool,
+    ) -> bool {
+        if !block_hopper && !mod_api::__private::listened(mod_api::HookId::HopperPickupItemPre) {
+            return true;
+        }
+        self.with_level(|_, level, _| {
+            (!block_hopper || level.allow_hopper_pickup_item(hopper, &stack.item, stack.count))
+                && level.hopper_may_pick_up_item(
+                    hopper,
+                    [source.x, source.y, source.z],
+                    &stack.item,
+                    stack.count,
+                )
+        })
+    }
+
     /// The item half of `HopperBlockEntity.suckInItems` (`getItemsAtAndAbove`):
     /// adds the item entities that meet the box, until one is taken whole, in
     /// `getEntitiesOfClass` order: the sections in their walk order, and each
     /// section's items in the order they entered it.
     fn suck_item_entities(
         &mut self,
-        hopper_pos: Option<Pos>,
+        hopper_pos: BlockPos,
         hopper: &View,
         min: [f64; 3],
         max: [f64; 3],
+        block_hopper: bool,
     ) -> bool {
         let mut meeting: Vec<usize> = (0..self.dropped.len())
             .filter(|&i| {
@@ -2208,15 +2262,8 @@ impl Game<'_> {
         // A whole take ends the walk, so the indices stay valid until then.
         for i in meeting {
             let stack = self.dropped[i].stack.clone();
-            let allowed = hopper_pos.is_none_or(|pos| {
-                self.with_level(|_, level, _| {
-                    level.allow_hopper_pickup_item(
-                        BlockPos::new(pos.0, pos.1, pos.2),
-                        &stack.item,
-                        stack.count,
-                    )
-                })
-            });
+            let allowed =
+                self.hopper_may_collect(hopper_pos, self.dropped[i].position, &stack, block_hopper);
             if !allowed {
                 continue;
             }
@@ -2235,7 +2282,13 @@ impl Game<'_> {
     /// that meets it reaches one of them. The columns follow the item list's
     /// stamp, so any write since they were built (an item's move, an
     /// explosion's push, a command, a pickup) makes them scan, then rebuild.
-    fn cart_suck_items(&mut self, hopper: &View, min: [f64; 3], max: [f64; 3]) -> bool {
+    fn cart_suck_items(
+        &mut self,
+        pos: BlockPos,
+        hopper: &View,
+        min: [f64; 3],
+        max: [f64; 3],
+    ) -> bool {
         if !self
             .pickup_columns
             .get_or_insert_with(Default::default)
@@ -2247,31 +2300,39 @@ impl Game<'_> {
         {
             return false;
         }
-        self.suck_item_entities(None, hopper, min, max)
+        self.suck_item_entities(pos, hopper, min, max, false)
     }
-    /// `MinecartHopper.tick`'s `tryConsumeItems` for whichever path ticks the
-    /// cart. `ServerLevel.tickNonPassenger` ticks the vehicle, then its
-    /// passengers, so a ridden cart pulls too; Horizon ticks that one in its
-    /// rider's turn (`tick_cart_riding`). `alive` is `isAlive` after the move.
-    pub(super) fn hopper_cart_tick(&mut self, cart: &mut super::minecarts::Minecart, alive: bool) {
-        if alive && cart.kind == super::minecarts::CartKind::Hopper && cart.enabled {
-            self.hopper_cart_suck(cart);
-        }
+    /// `MinecartHopper.tryConsumeItems`: recheck the cart at the position of
+    /// this attempt. Both a track substep and the end of the tick can call it.
+    pub(super) fn hopper_cart_tick(
+        &mut self,
+        cart: &mut super::minecarts::Minecart,
+        alive: bool,
+    ) -> bool {
+        let at = BlockPos::containing(cart.position);
+        self.native_authoritative()
+            && alive
+            && cart.kind == super::minecarts::CartKind::Hopper
+            && cart.enabled
+            && self.world.loaded(at.x, at.z)
+            && self.hopper_cart_suck(cart)
     }
     /// `MinecartHopper.tick`'s `tryConsumeItems` (`suckInItems`) for an enabled
     /// hopper minecart: one item from the container above, else the item
     /// entities over it or touching it, each tick without a cooldown.
-    /// `consumedItemThisFrame` in 26.3 caps a tick at one item: the tick tries
-    /// once, and `makeStepAlongTrack` may try again, but only one succeeds.
-    pub(super) fn hopper_cart_suck(&mut self, cart: &mut super::minecarts::Minecart) {
+    /// `consumedItemThisFrame` in 26.3 limits a tick to one successful attempt.
+    pub(super) fn hopper_cart_suck(&mut self, cart: &mut super::minecarts::Minecart) -> bool {
         if !self.unpack_ticked_cart_loot(cart) {
-            return;
+            return false;
         }
         // The cart's slots are edited as a container under the placeholder key
         // its menu uses; when that menu is open the placeholder is the live copy.
         let key = (i32::MAX - 15, super::minecarts::CART_KEY_Y, cart.id as i32);
         let (view, open) = self.lend_items(key, &mut cart.items);
         let p = cart.position;
+        // The tick holds a moving copy of the cart. The resident cart may
+        // still be across a protection boundary from the position we reached.
+        let destination = BlockPos::containing(p);
         // getLevelY is the cart's y + 0.5, so the container is the block at
         // y + 1.5, and Hopper.SUCK_AABB (moved by getLevel - 0.5) starts 11/16
         // above the cart.
@@ -2281,28 +2342,65 @@ impl Game<'_> {
             p.z.floor() as i32,
         );
         let at = [p.x, p.y + 1.5, p.z];
-        let took = match self.suck_from_container(above, at, &view) {
+        let took = match self.suck_from_container(
+            above,
+            at,
+            &view,
+            [destination.x, destination.y, destination.z],
+        ) {
             Some(took) => took,
             None => self.cart_suck_items(
+                destination,
                 &view,
                 [p.x - 0.5, p.y + 11.0 / 16.0, p.z - 0.5],
                 [p.x + 0.5, p.y + 2.0, p.z + 0.5],
             ),
         };
-        if !took {
+        let collected = took || {
             // The cart's own box, inflated by 0.25 sideways.
             let b = cart.bounds();
             let (lo, hi) = (b.min_position(), b.max_position());
             self.cart_suck_items(
+                destination,
                 &view,
                 [lo.x - 0.25, lo.y, lo.z - 0.25],
                 [hi.x + 0.25, hi.y, hi.z + 0.25],
-            );
-        }
+            )
+        };
         self.reclaim_items(key, open, &mut cart.items);
+        collected
     }
 
     // ---- dispensers and droppers ----
+
+    fn block_dispense_allowed(&self, pos: BlockPos, target: Pos, item: &str) -> bool {
+        let mut cancel = false;
+        if self.native_authoritative() {
+            self.native_block_dispense_pre(
+                self.dim.id(),
+                [pos.x, pos.y, pos.z],
+                [target.0, target.1, target.2],
+                item,
+                &mut cancel,
+            );
+        }
+        !cancel
+    }
+
+    fn dispenser_viewed(&self, key: Pos) -> bool {
+        use horizon_client::lan::menu::Slots;
+        self.lan.as_ref().is_some_and(|host| {
+            host.hub.online_players().any(|guest| {
+                guest.dimension == self.dim.id()
+                    && guest
+                        .menu
+                        .as_ref()
+                        .is_some_and(|menu| menu.slots == Slots::Block(key))
+            })
+        }) || (!self.lan_acting_fake
+            && self.container == Some(key)
+            && self.native_acting_player().is_some())
+    }
 
     /// `DispenserBlock.dispenseFrom` / `DropperBlock.dispenseFrom`.
     pub(super) fn dispense_from(&mut self, pos: BlockPos, state: BlockStateId) -> Result<()> {
@@ -2359,19 +2457,28 @@ impl Game<'_> {
         let target = offset(key, facing);
         let remaining = if dropper {
             let side = facing.opposite();
-            let inserted = self.with_container_at(target, side, |game, into| match into {
-                ContainerTarget::View(into) => {
-                    let one = Self::one_of(&stack);
-                    let inserted = game.add_item(None, into, one, Some(side)).is_none();
-                    if inserted {
-                        game.view_changed(into);
-                    }
-                    ControlFlow::Continue(inserted)
+            let inserted = self.with_container_at(target, side, |game, into| {
+                if game.container_move_canceled(
+                    [pos.x, pos.y, pos.z],
+                    [target.0, target.1, target.2],
+                    &stack,
+                ) {
+                    return ControlFlow::Break(());
                 }
-                ContainerTarget::Part(part) => {
-                    let at = [target.0, target.1, target.2];
-                    game.dropper_into_part(&part, &stack, at, &view, slot);
-                    ControlFlow::Break(())
+                match into {
+                    ContainerTarget::View(into) => {
+                        let one = Self::one_of(&stack);
+                        let inserted = game.add_item(None, into, one, Some(side)).is_none();
+                        if inserted {
+                            game.view_changed(into);
+                        }
+                        ControlFlow::Continue(inserted)
+                    }
+                    ContainerTarget::Part(part) => {
+                        let at = [target.0, target.1, target.2];
+                        game.dropper_into_part(&part, &stack, at, &view, slot);
+                        ControlFlow::Break(())
+                    }
                 }
             });
             match inserted {
@@ -2384,7 +2491,12 @@ impl Game<'_> {
                     ..stack
                 })
                 .filter(|s| s.count > 0),
-                None => self.dispense_default_in_level(key, facing, stack),
+                None => {
+                    if !self.block_dispense_allowed(pos, target, &stack.item) {
+                        return Ok(());
+                    }
+                    self.dispense_default_in_level(key, facing, stack)
+                }
             }
         } else if self
             .lan
@@ -2393,6 +2505,33 @@ impl Game<'_> {
         {
             self.dispense_item_from(key, facing, stack, Some(slot as u16))?
         } else {
+            if self.native_authoritative()
+                && mod_api::__private::listened(mod_api::HookId::DispenserSelected)
+                && let Ok(snapshot) = stack.try_into_api()
+            {
+                let generation = self.world.block_entities.generation(&key);
+                let mut cancel = false;
+                let viewed = self.dispenser_viewed(key);
+                self.native_dispenser_selected(mod_api::__private::DispenserSelectedCall {
+                    dimension: self.dim.id(),
+                    pos: [pos.x, pos.y, pos.z],
+                    target: [target.0, target.1, target.2],
+                    slot: slot as u32,
+                    stack: &snapshot,
+                    viewed,
+                    cancel: &mut cancel,
+                });
+                if cancel
+                    || self.world.block(pos.x, pos.y, pos.z) != state
+                    || self.world.block_entities.generation(&key) != generation
+                    || self.containers().get(&view, slot) != Some(&stack)
+                {
+                    return Ok(());
+                }
+            }
+            if !self.block_dispense_allowed(pos, target, &stack.item) {
+                return Ok(());
+            }
             self.dispense_item(key, facing, stack)?
         };
         if let Some(entry) = self.slot_mut_at(&view, slot) {
@@ -3799,6 +3938,375 @@ mod part_front_tests {
 mod hopper_cart_rider_tests;
 
 #[cfg(test)]
+mod dispenser_selection_tests {
+    use super::super::{Hit, native_guest_turn_tests::with_guests};
+    use horizon_client::{containers::BlockEntity, items::ItemStack};
+    use horizon_core::nbt::Tag;
+
+    #[test]
+    #[ignore = "daily"]
+    fn dispenser_selection_reports_the_slot_and_stack_before_ordinary_dispense() {
+        use horizon_core::position::BlockPos;
+        use mod_api::{
+            BlockDispensePreEvent, DispenserSelectedEvent, Flow, Hand, Hooks, Host, ModEntry,
+            ServerHost,
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        const DISPENSER: [i32; 3] = [3, 64, 4];
+        const DROPPER: [i32; 3] = [5, 64, 4];
+        const SLOT: usize = 7;
+        type Calls = Arc<Mutex<Vec<(&'static str, [i32; 3])>>>;
+
+        struct Listen {
+            cancel: Arc<AtomicBool>,
+            calls: Calls,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for Listen {
+            fn dispenser_selected(
+                &self,
+                host: &mut dyn ServerHost,
+                event: &mut DispenserSelectedEvent<'_>,
+            ) -> Flow {
+                assert_eq!(event.dimension, "minecraft:overworld");
+                assert_eq!(event.pos, DISPENSER);
+                assert_eq!(event.target, [4, 64, 4]);
+                assert_eq!(event.slot, SLOT as u32);
+                assert_eq!(event.stack.item().id(host), "minecraft:stone");
+                assert_eq!(event.stack.count(), 3);
+                let cancel = self.cancel.load(Ordering::Relaxed);
+                assert_eq!(event.viewed, !cancel);
+                assert_eq!(
+                    event
+                        .stack
+                        .components()
+                        .unwrap()
+                        .as_nbt()
+                        .get(&"minecraft:custom_name".into()),
+                    Some(&Tag::String("Selected".into())),
+                );
+                self.calls.lock().unwrap().push(("selected", event.pos));
+                if cancel { Flow::Cancel } else { Flow::Continue }
+            }
+
+            fn block_dispense_pre(
+                &self,
+                _: &dyn Host,
+                event: &mut BlockDispensePreEvent<'_>,
+            ) -> Flow {
+                self.calls.lock().unwrap().push(("ordinary", event.pos));
+                Flow::Continue
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        let calls = Calls::default();
+        let mods: mod_api::Mods = vec![ModEntry::new(
+            "dispenser-selection-fixture",
+            Box::new(Listen {
+                cancel: cancel.clone(),
+                calls: calls.clone(),
+            }),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_guests(|game| {
+                game.options.dedicated = Some(Vec::new());
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+                let mut stack = ItemStack::new("minecraft:stone", 3);
+                stack.data_mut().custom_name = Some(Tag::String("Selected".into()));
+                let mut place_carrier = |[x, y, z]: [i32; 3], id: &str| {
+                    let registry = game.pack.assets.registry;
+                    let state = crate::game::native_hooks::with_property(
+                        registry,
+                        registry.default_state(id).unwrap(),
+                        "facing",
+                        "east",
+                    )
+                    .unwrap();
+                    game.world.set(x, y, z, state).unwrap();
+                    let mut items = vec![None; 9];
+                    items[SLOT] = Some(stack.clone());
+                    game.world
+                        .block_entities
+                        .insert((x, y, z), BlockEntity::Chest(items));
+                    (BlockPos::new(x, y, z), state)
+                };
+                let (dispenser, dispenser_state) = place_carrier(DISPENSER, "minecraft:dispenser");
+                let (dropper, dropper_state) = place_carrier(DROPPER, "minecraft:dropper");
+                game.dispense_from(dispenser, dispenser_state).unwrap();
+                assert_eq!(*calls.lock().unwrap(), [("selected", DISPENSER)]);
+                assert!(game.dropped.is_empty());
+                let view = game
+                    .containers()
+                    .view((dispenser.x, dispenser.y, dispenser.z), false)
+                    .unwrap();
+                assert_eq!(game.containers().get(&view, SLOT), Some(&stack));
+
+                game.lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(12, |guest| guest.game_mode = 3);
+                let index = game.guest_index(12).unwrap();
+                game.guest_use_item_on(
+                    12,
+                    index,
+                    Hit {
+                        pos: DISPENSER,
+                        face: [0, 0, 1],
+                        point: [3.5, 64.5, 5.0],
+                        inside: false,
+                    },
+                    Hand::Main,
+                )
+                .unwrap();
+                assert!(
+                    game.lan
+                        .as_ref()
+                        .unwrap()
+                        .hub
+                        .guest(12)
+                        .unwrap()
+                        .menu
+                        .is_some()
+                );
+                cancel.store(false, Ordering::Relaxed);
+                game.dispense_from(dispenser, dispenser_state).unwrap();
+                game.dispense_from(dropper, dropper_state).unwrap();
+                assert_eq!(
+                    *calls.lock().unwrap(),
+                    [
+                        ("selected", DISPENSER),
+                        ("selected", DISPENSER),
+                        ("ordinary", DISPENSER),
+                        ("ordinary", DROPPER),
+                    ]
+                );
+                assert_eq!(game.dropped.len(), 2);
+                assert_eq!(game.containers().get(&view, SLOT).unwrap().count, 2);
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+mod double_chest_transfer_tests {
+    use super::*;
+    use mod_api::{Flow, Hooks, Host, InventoryMoveItemEvent, InventoryStackMoveEvent, ModEntry};
+    use std::sync::{Arc, Mutex};
+
+    type Endpoints = ([i32; 3], [i32; 3]);
+
+    struct Boundary(Arc<Mutex<Vec<Endpoints>>>);
+
+    #[mod_api::__subscriptions]
+    impl Hooks for Boundary {
+        fn inventory_move_item(
+            &self,
+            _: &dyn Host,
+            event: &mut InventoryMoveItemEvent<'_>,
+        ) -> Flow {
+            self.0
+                .lock()
+                .unwrap()
+                .push((event.source, event.destination));
+            if (event.source[0] >= -1) != (event.destination[0] >= -1) {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn hopper_inventory_stack_move_keeps_marked_bottles_in_the_source() {
+        struct Guard(Arc<Mutex<Vec<(i32, bool)>>>);
+
+        #[mod_api::__subscriptions]
+        impl Hooks for Guard {
+            fn inventory_move_item(
+                &self,
+                _: &dyn Host,
+                event: &mut InventoryMoveItemEvent<'_>,
+            ) -> Flow {
+                if event.destination[0] == 8 {
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                }
+            }
+
+            fn inventory_stack_move(
+                &self,
+                _: &dyn Host,
+                event: &mut InventoryStackMoveEvent<'_>,
+            ) -> Flow {
+                let marked = event.stack.components().is_some_and(|components| {
+                    components
+                        .as_nbt()
+                        .get(&"minecraft:custom_data".into())
+                        .is_some()
+                });
+                self.0.lock().unwrap().push((event.destination[0], marked));
+                if marked { Flow::Cancel } else { Flow::Continue }
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let guard = ModEntry::new("stack_move_guard", Box::new(Guard(seen.clone())));
+        mod_platform::testing::with_mods(vec![guard].into(), || {
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+                let registry = game.pack.assets.registry;
+                let brew_state = registry.default_state("minecraft:brewing_stand").unwrap();
+                let hopper_state = crate::game::native_hooks::with_property(
+                    registry,
+                    registry.default_state("minecraft:hopper").unwrap(),
+                    "facing",
+                    "east",
+                )
+                .unwrap();
+                for (x, marked, moves) in [(4, true, false), (6, false, true), (8, false, false)] {
+                    let hopper = x - 1;
+                    game.world.set(x, 64, 4, brew_state).unwrap();
+                    game.world.set(hopper, 64, 4, hopper_state).unwrap();
+                    let stand = BlockEntity::for_block("minecraft:brewing_stand").unwrap();
+                    game.world.block_entities.insert((x, 64, 4), stand);
+                    let bottle = if marked {
+                        horizon_items::item_data::parse_stack(
+                            r#"{id:"minecraft:glass_bottle",count:1,components:{"minecraft:custom_data":{test_marker:1b}}}"#,
+                        )
+                        .unwrap()
+                        .unwrap()
+                    } else {
+                        ItemStack::new("minecraft:glass_bottle", 1)
+                    };
+                    let mut slots = vec![None; 5];
+                    slots[0] = Some(bottle);
+                    game.world
+                        .block_entities
+                        .insert((hopper, 64, 4), BlockEntity::Chest(slots));
+                    game.tick_hopper((hopper, 64, 4));
+                    let slots = |pos| game.world.block_entities.get(&pos).unwrap().slots();
+                    assert_eq!(slots((hopper, 64, 4))[0].is_none(), moves);
+                    assert_eq!(slots((x, 64, 4))[0].is_some(), moves);
+                }
+            });
+        });
+        assert_eq!(*seen.lock().unwrap(), [(4, true), (6, false)]);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn hopper_push_and_pull_use_the_double_chest_midpoint_across_a_boundary() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let guard = ModEntry::new("double_chest_boundary", Box::new(Boundary(seen.clone())));
+        mod_platform::testing::with_mods(vec![guard].into(), || {
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                game.world.chunks.insert(
+                    (-1, 0),
+                    Arc::new(horizon_client::chunk::Chunk::empty(-1, 0)),
+                );
+                let put = |game: &mut Game<'_>,
+                           (x, y, z),
+                           block,
+                           properties: &[(&str, &str)],
+                           size,
+                           stack| {
+                    let registry = game.pack.assets.registry;
+                    let mut state = registry.default_state(block).unwrap();
+                    for &(property, value) in properties {
+                        state = crate::game::native_hooks::with_property(
+                            registry, state, property, value,
+                        )
+                        .unwrap();
+                    }
+                    game.world.set(x, y, z, state).unwrap();
+                    let mut slots = vec![None; size];
+                    slots[0] = stack;
+                    game.world
+                        .block_entities
+                        .insert((x, y, z), BlockEntity::Chest(slots));
+                };
+                let left = (-2, 65, 8);
+                let right = (-1, 65, 8);
+                let pull_inside = (-1, 64, 8);
+                let pull_outside = (-2, 64, 8);
+                let push_inside = (-1, 65, 7);
+                let push_outside = (-2, 65, 7);
+                let stone = |count| Some(ItemStack::new("minecraft:stone", count));
+                put(
+                    game,
+                    left,
+                    "minecraft:chest",
+                    &[("facing", "north"), ("type", "left")],
+                    27,
+                    None,
+                );
+                put(
+                    game,
+                    right,
+                    "minecraft:chest",
+                    &[("facing", "north"), ("type", "right")],
+                    27,
+                    stone(2),
+                );
+                for (pos, facing, stack) in [
+                    (pull_inside, "down", None),
+                    (pull_outside, "down", None),
+                    (push_inside, "south", stone(2)),
+                    (push_outside, "south", stone(2)),
+                ] {
+                    put(
+                        game,
+                        pos,
+                        "minecraft:hopper",
+                        &[("facing", facing), ("enabled", "true")],
+                        5,
+                        stack,
+                    );
+                }
+                let slot = |game: &Game<'_>, pos| {
+                    game.world.block_entities.get(&pos).unwrap().slots()[0].clone()
+                };
+                game.tick_hopper(pull_inside);
+                assert_eq!(slot(game, right), stone(2));
+                assert_eq!(slot(game, pull_inside), None);
+                game.tick_hopper(pull_outside);
+                assert_eq!(slot(game, right), stone(1));
+                assert_eq!(slot(game, pull_outside), stone(1));
+                game.tick_hopper(push_inside);
+                assert_eq!(slot(game, right), stone(1));
+                assert_eq!(slot(game, push_inside), stone(2));
+                game.tick_hopper(push_outside);
+                assert_eq!(slot(game, right), stone(2));
+                assert_eq!(slot(game, push_outside), stone(1));
+                assert_eq!(slot(game, left), None);
+                assert_eq!(
+                    *seen.lock().unwrap(),
+                    [
+                        ([-2, 65, 8], [-1, 64, 8]),
+                        ([-2, 65, 8], [-2, 64, 8]),
+                        ([-1, 65, 7], [-2, 65, 8]),
+                        ([-2, 65, 7], [-2, 65, 8]),
+                    ]
+                );
+            });
+        });
+    }
+}
+
+#[cfg(test)]
 mod hopper_cart_transfer_tests {
     use super::super::{
         boats::Boat,
@@ -3809,6 +4317,239 @@ mod hopper_cart_transfer_tests {
     use horizon_client::{containers::BlockEntity, items::ItemStack};
     use horizon_core::geometry::Vec3;
     use horizon_core::nbt::Tag;
+
+    #[test]
+    #[ignore = "daily"]
+    fn hopper_cart_tries_each_rail_step_until_an_inventory_transfer_succeeds() {
+        use mod_api::{Flow, Hooks, Host, InventoryMoveItemEvent, ModEntry, Mods};
+        use std::sync::{Arc, Mutex};
+
+        type Endpoints = ([i32; 3], [i32; 3]);
+        struct Guard {
+            deny_first: bool,
+            seen: Arc<Mutex<Vec<Endpoints>>>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for Guard {
+            fn inventory_move_item(
+                &self,
+                _: &dyn Host,
+                event: &mut InventoryMoveItemEvent<'_>,
+            ) -> Flow {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((event.source, event.destination));
+                if self.deny_first && event.destination[0] == 8 {
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                }
+            }
+        }
+
+        for deny_first in [false, true] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let guard = Guard {
+                deny_first,
+                seen: seen.clone(),
+            };
+            let mods: Mods = vec![ModEntry::new("cart-step-guard", Box::new(guard))].into();
+            mod_platform::testing::with_mods(mods, || {
+                with_game(|game| {
+                    game.options.dedicated = Some(Vec::new());
+                    game.world
+                        .chunks
+                        .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+                    game.streaming.forced.insert((0, 0));
+                    let mut features = game.level.enabled_features.to_vec();
+                    features.push("minecraft:minecart_improvements".into());
+                    game.level.enabled_features = features.into();
+                    game.ui.rules = horizon_client::gamerules::GameRules::with_features(
+                        &game.level.enabled_features,
+                    );
+                    assert!(game.ui.rules.set_string("max_minecart_speed", "60"));
+                    let registry = game.pack.assets.registry;
+                    let floor = registry.default_state("minecraft:stone").unwrap();
+                    let rail = registry.default_state("minecraft:rail").unwrap();
+                    let rail = crate::game::native_hooks::with_property(
+                        registry,
+                        rail,
+                        "shape",
+                        "east_west",
+                    )
+                    .unwrap();
+                    let chest = registry.default_state("minecraft:chest").unwrap();
+                    for x in 6..=12 {
+                        game.world.set(x, 63, 8, floor).unwrap();
+                        game.world.set(x, 64, 8, rail).unwrap();
+                    }
+                    for (x, item) in [
+                        (8, "minecraft:diamond"),
+                        (9, "minecraft:emerald"),
+                        (10, "minecraft:gold_ingot"),
+                    ] {
+                        game.world.set(x, 65, 8, chest).unwrap();
+                        let mut slots = vec![None; 27];
+                        slots[0] = Some(ItemStack::new(item, 2));
+                        game.world
+                            .block_entities
+                            .insert((x, 65, 8), BlockEntity::Chest(slots));
+                    }
+                    let mut cart = Minecart::new(900, CartKind::Hopper, Vec3::new(7.75, 64.1, 8.5));
+                    cart.velocity.x = 3.0;
+                    game.carts.push(cart);
+
+                    game.tick_carts();
+
+                    let cart = &game.carts[0];
+                    assert_eq!(
+                        cart.position.x.floor() as i32,
+                        10,
+                        "the cart finished past both substep inventories"
+                    );
+                    let first = ([8, 65, 8], [8, 64, 8]);
+                    let second = ([9, 65, 8], [9, 64, 8]);
+                    let (seen_steps, item, counts) = if deny_first {
+                        (vec![first, second], "minecraft:emerald", [2, 1, 2])
+                    } else {
+                        (vec![first], "minecraft:diamond", [1, 2, 2])
+                    };
+                    assert_eq!(*seen.lock().unwrap(), seen_steps);
+                    assert_eq!(
+                        cart.items.iter().flatten().cloned().collect::<Vec<_>>(),
+                        [ItemStack::new(item, 1)]
+                    );
+                    for (x, count) in (8..=10).zip(counts) {
+                        let slots = game.world.block_entities.get(&(x, 65, 8)).unwrap().slots();
+                        assert_eq!(slots[0].as_ref().unwrap().count, count);
+                    }
+                });
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn hopper_cart_transfer_policy_uses_its_new_position_and_preserves_denied_items() {
+        use mod_api::{
+            Flow, Hooks, HopperPickupItemPreEvent, Host, InventoryMoveItemEvent, LevelHost,
+            ModEntry, Mods,
+        };
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Heard {
+            moves: Vec<([i32; 3], [i32; 3])>,
+            pickups: Vec<([f64; 3], [i32; 3])>,
+            deny: bool,
+        }
+        struct Guard(Arc<Mutex<Heard>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Guard {
+            fn inventory_move_item(
+                &self,
+                _: &dyn Host,
+                event: &mut InventoryMoveItemEvent<'_>,
+            ) -> Flow {
+                let mut state = self.0.lock().unwrap();
+                state.moves.push((event.source, event.destination));
+                if state.deny {
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                }
+            }
+            fn hopper_pickup_item_pre(
+                &self,
+                _: &dyn LevelHost,
+                event: &mut HopperPickupItemPreEvent<'_>,
+            ) -> Flow {
+                let mut state = self.0.lock().unwrap();
+                state
+                    .pickups
+                    .push((event.source, [event.pos.x, event.pos.y, event.pos.z]));
+                if state.deny {
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                }
+            }
+        }
+
+        let heard = Arc::new(Mutex::new(Heard {
+            deny: true,
+            ..Heard::default()
+        }));
+        let mods: Mods = vec![ModEntry::new("cart-guard", Box::new(Guard(heard.clone())))].into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+                let registry = game.pack.assets.registry;
+                game.world
+                    .set(8, 65, 8, registry.default_state("minecraft:chest").unwrap())
+                    .unwrap();
+                let chest = (8, 65, 8);
+                let diamond = ItemStack::new("minecraft:diamond", 2);
+                let p = ItemStack::new("minecraft:emerald", 3);
+                let mut slots = vec![None; 27];
+                slots[0] = Some(diamond.clone());
+                game.world
+                    .block_entities
+                    .insert(chest, BlockEntity::Chest(slots));
+                game.carts.push(Minecart::new(
+                    900,
+                    CartKind::Hopper,
+                    Vec3::new(7.5, 64.0, 8.5),
+                ));
+                let mut moving = game.carts[0].clone();
+                moving.position = Vec3::new(8.25, 64.0, 8.5);
+                let loose = [7.95, 64.2, 8.5];
+                game.spawn_item(p.clone(), loose, [0.0; 3], 0);
+                let in_chest = |game: &Game<'_>| {
+                    game.world.block_entities.get(&chest).unwrap().slots()[0].clone()
+                };
+
+                moving.enabled = false;
+                game.hopper_cart_tick(&mut moving, true);
+                moving.enabled = true;
+                game.hopper_cart_tick(&mut moving, false);
+                moving.position = Vec3::new(512.5, 64.0, 8.5);
+                game.hopper_cart_tick(&mut moving, true);
+                assert!(heard.lock().unwrap().moves.is_empty());
+                assert!(heard.lock().unwrap().pickups.is_empty());
+
+                moving.position = Vec3::new(8.25, 64.0, 8.5);
+                game.hopper_cart_tick(&mut moving, true);
+                assert_eq!(in_chest(game), Some(diamond));
+                assert_eq!(game.dropped[0].stack, p);
+                assert!(moving.items.iter().all(Option::is_none));
+                {
+                    let mut state = heard.lock().unwrap();
+                    assert_eq!(state.moves, [([8, 65, 8], [8, 64, 8])]);
+                    assert_eq!(state.pickups, [(loose, [8, 64, 8])]);
+                    state.deny = false;
+                }
+                game.hopper_cart_tick(&mut moving, true);
+                assert_eq!(in_chest(game), Some(ItemStack::new("minecraft:diamond", 1)));
+                assert_eq!(
+                    moving.items[0],
+                    Some(ItemStack::new("minecraft:diamond", 1))
+                );
+                assert_eq!(game.dropped[0].stack, p);
+
+                game.world
+                    .set(8, 65, 8, registry.default_state("minecraft:air").unwrap())
+                    .unwrap();
+                game.world.block_entities.remove(&chest);
+                game.hopper_cart_tick(&mut moving, true);
+                assert_eq!(moving.items[1], Some(p));
+                assert!(game.dropped.is_empty());
+            });
+        });
+    }
 
     #[test]
     #[ignore = "daily"]
@@ -4823,7 +5564,7 @@ mod can_take_tests {
             .view(hopper_pos, false)
             .expect("hopper view");
         assert!(
-            game.suck_from_container(sign_pos, [2.5, 5.5, 3.5], &hopper_view)
+            game.suck_from_container(sign_pos, [2.5, 5.5, 3.5], &hopper_view, [2, 4, 3])
                 .is_none(),
             "suck_from_container returns None so hopper falls through to suck_item_entities"
         );

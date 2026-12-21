@@ -476,6 +476,18 @@ pub trait Players {
         )
     }
     /// Side: server.
+    /// The UUID associated with an account name, case-insensitively. A placed
+    /// network player takes precedence over the dedicated server's unexpired,
+    /// current cached profile. No profile service lookup, offline UUID
+    /// generation, or cache update is performed.
+    fn known_player_uuid(&self, name: &str) -> Option<u128> {
+        crate::world::phase::unprovided(
+            "Players::known_player_uuid",
+            "known_player_uuid",
+            crate::world::phase::LoadAccess::WorldOnly,
+        )
+    }
+    /// Side: server.
     /// Find a connected player by their account name, case-insensitively.
     fn player_by_name(&self, name: &str) -> Option<PlayerRef> {
         crate::world::phase::unprovided(

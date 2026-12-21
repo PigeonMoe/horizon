@@ -923,6 +923,16 @@ fn modified_utf8(bytes: &[u8]) -> Option<JavaString> {
 
 /// Read a file root (type, modified-UTF name, payload), returning bytes consumed.
 pub fn read_named(bytes: &[u8], limits: Limits) -> Result<(NamedTag, usize), Error> {
+    read_named_with(bytes, limits, false)
+}
+
+/// Like [`read_named`], but reject duplicate keys anywhere in the compound.
+/// Use at import boundaries where a later value cannot silently replace a marker.
+pub fn read_named_strict(bytes: &[u8], limits: Limits) -> Result<(NamedTag, usize), Error> {
+    read_named_with(bytes, limits, true)
+}
+
+fn read_named_with(bytes: &[u8], limits: Limits, strict: bool) -> Result<(NamedTag, usize), Error> {
     let mut reader = Reader {
         bytes,
         offset: 0,
@@ -931,7 +941,7 @@ pub fn read_named(bytes: &[u8], limits: Limits) -> Result<(NamedTag, usize), Err
         heap: None,
         stream: None,
         bounded: None,
-        strict: false,
+        strict,
         entering: 0,
         rejected: 0,
     };
@@ -1272,9 +1282,17 @@ pub fn write_named(root: &NamedTag, limits: Limits) -> Result<Vec<u8>, Error> {
     write_named_parts(&root.name, &root.tag, limits)
 }
 
+/// Encode a named disk compound, refusing overlong modified UTF-8 instead of
+/// replacing it with an empty string. Ordinary vanilla writes keep their fallback.
+pub fn write_named_strict(root: &NamedTag, limits: Limits) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    write_into(Some(&root.name), &root.tag, limits, &mut out, false)?;
+    Ok(out)
+}
+
 fn write_named_parts(name: &JavaString, tag: &Tag, limits: Limits) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
-    write_into(Some(name), tag, limits, &mut out)?;
+    write_into(Some(name), tag, limits, &mut out, true)?;
     Ok(out)
 }
 
@@ -1287,13 +1305,13 @@ pub fn write_network(tag: &Tag, limits: Limits) -> Result<Vec<u8>, Error> {
 /// Append a file root with the same encoding as [`write_named`].
 /// Limits and error offsets are relative to the root; on error, `out`'s contents are unchanged.
 pub fn write_named_into(root: &NamedTag, limits: Limits, out: &mut Vec<u8>) -> Result<(), Error> {
-    write_into(Some(&root.name), &root.tag, limits, out)
+    write_into(Some(&root.name), &root.tag, limits, out, true)
 }
 
 /// Append network NBT with the same encoding as [`write_network`].
 /// Limits and error offsets are relative to the tag; on error, `out`'s contents are unchanged.
 pub fn write_network_into(tag: &Tag, limits: Limits, out: &mut Vec<u8>) -> Result<(), Error> {
-    write_into(None, tag, limits, out)
+    write_into(None, tag, limits, out, false)
 }
 
 /// A string's lower-bound encoded size (length prefix plus one byte per unit, capped):
@@ -1375,6 +1393,7 @@ fn write_into(
     tag: &Tag,
     limits: Limits,
     out: &mut Vec<u8>,
+    empty_long_strings: bool,
 ) -> Result<(), Error> {
     let start = out.len();
     // Reserve the encoded size up front (bounded by the byte limit) so a fresh or
@@ -1399,7 +1418,7 @@ fn write_into(
         max_nodes: limits.max_nodes,
         max_depth: limits.max_depth,
         nodes: 0,
-        empty_long_strings: name.is_some(),
+        empty_long_strings,
         canonical_nan: name.is_some(),
     }
     .root(name, tag);
@@ -1651,6 +1670,18 @@ impl<'a> Cursor<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn strict_saved_nbt_rejects_duplicate_markers_and_truncated_names() {
+        let duplicate = [10, 0, 0, 1, 0, 1, b'a', 1, 1, 0, 1, b'a', 2, 0];
+        assert!(super::read_named(&duplicate, super::Limits::default()).is_ok());
+        assert!(super::read_named_strict(&duplicate, super::Limits::default()).is_err());
+        let tag = super::NamedTag {
+            name: Default::default(),
+            tag: super::Tag::String(super::JavaString(vec![0; 32768])),
+        };
+        assert!(super::write_named(&tag, super::Limits::default()).is_ok());
+        assert!(super::write_named_strict(&tag, super::Limits::default()).is_err());
+    }
     use super::*;
     /// SnbtGrammar: a compound, list or typed array may end with one comma; a
     /// comma alone or two in a row are errors.

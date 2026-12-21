@@ -152,6 +152,26 @@ pub enum NodeDefault {
     Nobody,
 }
 
+/// A serializable declaration from a server mod. It enters the same registry
+/// as nodes added through [`PermissionNodes`], including duplicate checks.
+#[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+pub struct PermissionDeclaration {
+    /// The exact typed name of the question.
+    pub node: PermissionNode,
+    /// How the built-in policy answers it.
+    pub default: NodeDefault,
+}
+
+/// An answer with the policy that supplied it. A mod may apply local defaults
+/// to the built-in policy only. Errors and custom decisions never fall back.
+#[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+pub struct PermissionRead {
+    /// The selected handler's typed answer.
+    pub value: PermissionValue,
+    /// True if this server selected the built-in operator level policy.
+    pub builtin: bool,
+}
+
 /// The collector `permission_gather_nodes` passes: it declares one typed node with its default.
 /// Declarations are refused, never partly kept, when they break a rule.
 pub trait PermissionNodes {

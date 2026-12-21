@@ -2,8 +2,9 @@
 //! (`player_give_stack`), and one read from SNBT as a saved item is (`item_from_snbt`) or
 //! written back to it (`item_to_snbt`).
 use super::Game;
+use horizon_client::save::paper_items;
 use horizon_client::{items::ItemStack, lan::playerdata};
-use horizon_core::nbt::Tag;
+use horizon_core::nbt::{Compound, Tag};
 use mod_api::{PlayerDataRefusal, PlayerRef};
 
 /// The most SNBT text `item_from_snbt` reads: `NbtAccounter`'s default quota, 2 MiB.
@@ -178,5 +179,87 @@ fn map_item_json_error(err: horizon_items::item_nbt::ItemJsonCodecError) -> mod_
         horizon_items::item_nbt::ItemJsonCodecError::InvalidValue { reason } => {
             mod_api::ItemJsonError::InvalidValue { reason }
         }
+    }
+}
+
+impl Game<'_> {
+    pub(super) fn item_from_saved_components(
+        &self,
+        data_version: i32,
+        item: &str,
+        count: u32,
+        components: Vec<(String, String)>,
+    ) -> Option<ItemStack> {
+        use horizon_world::datafix;
+        if !(0..=datafix::CURRENT).contains(&data_version)
+            || !(1..=99).contains(&count)
+            || mod_api::Identifier::parse(item).is_err()
+        {
+            return None;
+        }
+        let mut available = MAX_SNBT_BYTES.checked_sub(item.len())?;
+        let mut patch = Compound::new();
+        for (id, value) in components {
+            let name = id.strip_prefix('!').unwrap_or(&id);
+            if mod_api::Identifier::parse(name).is_err() {
+                return None;
+            }
+            available = available.checked_sub(id.len())?.checked_sub(value.len())?;
+            let (tag, end) = horizon_core::nbt::parse_snbt(&value).ok()?;
+            if !value.as_bytes()[end..].iter().all(u8::is_ascii_whitespace)
+                || patch.insert(id.as_str().into(), tag).is_some()
+            {
+                return None;
+            }
+        }
+        let mut input = Compound::from([
+            ("id".into(), Tag::String(item.into())),
+            ("count".into(), Tag::Int(count as i32)),
+        ]);
+        if !patch.is_empty() {
+            input.insert("components".into(), Tag::Compound(patch));
+        }
+        self.upgraded_saved_stack(data_version, input, count)
+    }
+
+    pub(super) fn item_from_saved_gzip_nbt(&self, bytes: Vec<u8>) -> Option<ItemStack> {
+        let (data_version, input, count) = paper_items::decode(&bytes)?;
+        self.upgraded_saved_stack(data_version, input, count)
+    }
+
+    pub(super) fn item_to_saved_gzip_nbt(&self, stack: &ItemStack) -> Option<Vec<u8>> {
+        if !(1..=99).contains(&stack.count)
+            || stack.item.as_ref() == "minecraft:air"
+            || self.items().get(&stack.item).is_none()
+        {
+            return None;
+        }
+        let Tag::Compound(item) =
+            horizon_items::item_nbt::item_to_nbt_with_items(stack, self.items())
+        else {
+            return None;
+        };
+        paper_items::encode(item)
+    }
+
+    fn upgraded_saved_stack(
+        &self,
+        data_version: i32,
+        input: Compound,
+        count: u32,
+    ) -> Option<ItemStack> {
+        let fixed = horizon_world::datafix::upgrade_item_stack(data_version, input).ok()?;
+        if fixed
+            .get(&"components".into())
+            .is_some_and(|tag| !matches!(tag, Tag::Compound(_)))
+        {
+            return None;
+        }
+        let fixed = Tag::Compound(fixed);
+        let stack = horizon_items::item_nbt::item_from_nbt(&fixed)?;
+        (stack.count == count
+            && stack.item.as_ref() != "minecraft:air"
+            && self.items().get(&stack.item).is_some())
+        .then_some(stack)
     }
 }

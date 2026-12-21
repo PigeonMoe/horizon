@@ -627,6 +627,16 @@ pub(super) fn clear_user_cache() {
     *USER_CACHE.lock().unwrap() = None;
 }
 
+/// The UUID of a current cached account name, without updating the cache.
+pub(super) fn cached_user_uuid_by_name(name: &str) -> Option<u128> {
+    USER_CACHE
+        .lock()
+        .unwrap()
+        .as_ref()?
+        .find_by_name(name)
+        .map(|user| user.id)
+}
+
 /// A player in the user cache by id, on a dedicated server.
 pub(super) fn cached_user_by_id(id: u128) -> Option<NameAndId> {
     USER_CACHE.lock().unwrap().as_mut()?.get_by_id(id)

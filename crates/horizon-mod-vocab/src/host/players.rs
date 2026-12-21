@@ -278,6 +278,19 @@ pub trait PlayersServerHost {
     #[access(WorldOnly)]
     fn player_resend_command_tree(&mut self, player: PlayerRef) -> Result<(), PlayerWorldRefusal>;
 
+    /// Side: server.
+    /// Query a registered node from a read-only hook. A custom policy must answer
+    /// `permission_handler_query_read` or the query is refused. The built-in
+    /// policy uses the actual player's operator level, including offline UUIDs.
+    /// As with `permission_query`, a nested query refuses both answers.
+    #[access(WorldOnly)]
+    fn permission_query_read(
+        &self,
+        node: &PermissionNode,
+        uuid: u128,
+        contexts: &[PermissionContext],
+    ) -> Result<PermissionRead, PermissionError>;
+
     /// Answers the permission node `node` for the player `uuid` through the one selected handler.
     /// The built-in handler answers from the node's default, a custom one from its own policy.
     /// Online and offline UUIDs are both accepted. Refuses with `Unregistered` for a node that is
@@ -877,6 +890,11 @@ pub trait PlayersBackend {
     /// is none. None for a stale or unavailable player and on a client.
     #[access(WorldOnly)]
     fn player_persistent_data(&self, player: PlayerRef) -> Option<Compound>;
+    /// Read one top-level key of a converted Paper player's `BukkitValues`
+    /// persistent data container. The complete saved player is never lent.
+    /// None on the client, for an unavailable player or when the key is absent.
+    #[access(WorldOnly)]
+    fn player_paper_persistent_value(&self, player: PlayerRef, key: &Identifier) -> Option<Tag>;
     /// Side: both.
     /// `ServerPlayerGameMode.getGameModeForPlayer`; Paper `HumanEntity#getGameMode`.
     /// None for stale, offline or unavailable players (including displaced outer players).

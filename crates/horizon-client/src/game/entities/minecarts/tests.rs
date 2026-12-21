@@ -84,7 +84,7 @@ fn an_unpowered_rail_stops_a_cart_just_below_the_speed_threshold() {
             cart.on_rails = true;
             cart.first_tick = false;
             cart.velocity = Vec3::new(x, 0.0, z);
-            game.move_along_track_new(&mut cart, [0.0; 2]);
+            game.move_along_track_new(&mut cart, [0.0; 2], &mut false);
             assert_eq!(cart.position.z == at.z, stops);
         }
     });

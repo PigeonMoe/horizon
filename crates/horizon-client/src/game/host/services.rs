@@ -204,6 +204,13 @@ impl Players for Game<'_> {
         );
         self.native_server_players()
     }
+    fn known_player_uuid(&self, name: &str) -> Option<u128> {
+        mod_api::__private::check_access(
+            "known_player_uuid",
+            mod_api::__private::LoadAccess::WorldOnly,
+        );
+        self.native_known_player_uuid(name)
+    }
     fn player_by_name(&self, name: &str) -> Option<PlayerRef> {
         mod_api::__private::check_access(
             "player_by_name",

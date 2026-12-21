@@ -52,6 +52,14 @@ pub trait ItemsHost {
     /// world's enchantment definitions. API @API:item_components@.
     #[access(WorldOnly)]
     fn enchantments_compatible(&self, a: &str, b: &str) -> bool;
+    /// Side: both. Whether enchantment `id` can go on `item` (`Enchantment.isSupportedItem`),
+    /// using this game's enchantment definitions and item tags.
+    #[access(ClientSetup)]
+    fn enchantment_supports(&self, id: &str, item: ItemKey) -> bool;
+    /// Side: both. The registered enchantment's maximum level (`Enchantment.getMaxLevel`),
+    /// including data-pack overrides, or none for an unknown identifier.
+    #[access(ClientSetup)]
+    fn enchantment_max_level(&self, id: &str) -> Option<u32>;
     /// Side: both.
     /// `EntityType.is(TagKey)`: whether `entity_type` (`minecraft:player`) is in the entity
     /// type tag `tag` (`minecraft:cannot_be_pushed_onto_boats`).
@@ -166,6 +174,42 @@ pub trait ItemsHost {
 #[horizon_mod_api_macros::host_area]
 pub trait ItemsServerHost {
     /// Side: server.
+    /// Plain default English name (`Item.getName(stack).getString()`), including
+    /// the stack's effective item name, potion contents or player head profile.
+    /// Returns none when the item prototype or English resource table is unavailable.
+    #[access(WorldOnly)]
+    fn item_default_english_name(&self, stack: &ItemStack) -> Option<String>;
+
+    /// Side: server.
+    /// Decode a saved component-based item stack, applying the vanilla item-stack datafixes
+    /// from `data_version`. Each entry is a component id and one complete SNBT value.
+    /// Returns None for invalid versions, ids, counts, duplicate components, invalid SNBT,
+    /// unknown items, air, or a component payload larger than 2 MiB. Reads no chunks.
+    #[access(WorldOnly)]
+    fn item_from_saved_components(
+        &self,
+        data_version: i32,
+        item: &str,
+        count: u32,
+        components: Vec<(String, String)>,
+    ) -> Option<ItemStack>;
+
+    /// Decode the versioned gzip NBT produced by Paper's `ItemStack.serializeAsBytes`.
+    /// The item compound must contain `DataVersion`. Apply the same vanilla item
+    /// datafixes used by `item_from_saved_components`, preserving component types.
+    /// Refuses malformed, trailing or oversized data (1 MiB compressed, 16 MiB
+    /// decompressed), future versions, unknown items, air and invalid counts.
+    #[access(WorldOnly)]
+    fn item_from_saved_gzip_nbt(&self, bytes: Vec<u8>) -> Option<ItemStack>;
+
+    /// Encode an item with its saved components and this world's `DataVersion` as
+    /// named gzip NBT in the same format as Paper's `ItemStack.serializeAsBytes`.
+    /// The reader must support this game version. Returns None for unknown or air
+    /// items, counts outside 1 to 99, or data that cannot fit the decoder's bounds.
+    #[access(WorldOnly)]
+    fn item_to_saved_gzip_nbt(&self, stack: &ItemStack) -> Option<Vec<u8>>;
+
+    /// Side: server.
     /// Drop one item as DefaultDispenseItemBehavior does. For a dispenser hook:
     /// return this remainder in its answer with `CLICK`; the caller plays the
     /// answer's event and smoke once. A client, another dimension or an unloaded
@@ -266,10 +310,6 @@ pub trait ItemsClientHost {
     /// `Enchantment.getMinCost(level)`: the enchanting power needed, or None for an unknown id.
     #[access(ClientSetup)]
     fn enchantment_min_cost(&self, id: &str, level: u32) -> Option<i32>;
-    /// Side: client.
-    /// Whether enchantment `id` can go on `item` (`Enchantment.isSupportedItem`).
-    #[access(ClientSetup)]
-    fn enchantment_supports(&self, id: &str, item: ItemKey) -> bool;
     /// Side: client.
     /// The unfiltered Search tab stacks, in the same order as the built creative catalog.
     /// Empty if no creative catalog has been published.

@@ -23,6 +23,22 @@ pub trait LevelsHost {
 #[doc(hidden)]
 #[horizon_mod_api_macros::host_area]
 pub trait LevelsBackend {
+    /// Side: server. Ask the regular inventory transfer policy for two verified
+    /// mod-owned endpoints in this active level, including nonresident Full columns.
+    /// The engine checks the current carrier and exact caller-owned marker at both
+    /// positions before dispatch. Valid live markers take precedence over disk.
+    /// Returns false for a missing or mismatched installation or a policy veto.
+    /// This call neither moves items nor loads a chunk. Policy callbacks cannot
+    /// recursively authorize another move. Use the answer immediately for the same
+    /// move and keep both inventory writes in one transaction.
+    #[access(WorldOnly)]
+    fn level_allow_verified_inventory_transfer(
+        &self,
+        level: LevelRef,
+        source: &InventoryTransferEndpoint,
+        destination: &InventoryTransferEndpoint,
+        stack: &ItemStack,
+    ) -> Result<bool, SavedBlockReadError>;
     /// Side: server. A nonresident block's id and named attachment from a single saved
     /// chunk record, including an authoritative pending save. Reads only the calling mod's
     /// namespace and does not load or generate a chunk, add tickets or run attachment codecs.
@@ -1071,6 +1087,32 @@ pub trait LevelsBackend {
     #[access(WorldOnly)]
     fn level_capability_generation(&self, level: LevelRef, pos: [i32; 3]) -> Option<u64>;
     /// Side: server.
+    /// Ask whether a device's saved `owner` may build at this loaded position without
+    /// loading a chunk, simulating a player, or writing a block. This also works for
+    /// an offline owner. Checks the world boundary, spawn protection and the
+    /// `device_placement_pre` policy. False for a stale or inactive level.
+    #[access(WorldOnly)]
+    fn level_allow_device_placement(&self, level: LevelRef, owner: u128, pos: [i32; 3]) -> bool;
+    /// Side: server.
+    /// Ask whether a device's saved `owner` may break a block at this loaded position.
+    /// Works for offline owners and enforces build height, the world's hard coordinate limits,
+    /// spawn protection and `device_break_pre`. False for a stale or inactive level.
+    /// Does not load chunks, inspect the block's breakability, or change the world.
+    #[access(WorldOnly)]
+    fn level_allow_device_breaking(&self, level: LevelRef, owner: u128, pos: [i32; 3]) -> bool;
+    /// Side: server.
+    /// Ask whether an online `player` in this active level may target `pos` with a PvP
+    /// ability. Checks the PvP game rule and `player_attack_at_pre` at the loaded target
+    /// position. False for stale handles, a player outside this level, or an unloaded target.
+    /// Does not require a victim, load chunks, deal damage, or check the player's origin.
+    #[access(WorldOnly)]
+    fn level_allow_player_attack_at(
+        &self,
+        level: LevelRef,
+        player: PlayerRef,
+        pos: [i32; 3],
+    ) -> bool;
+    /// Side: server.
     /// `BlockState.isRedstoneConductor(level, pos)` for the block at `pos`: whether it passes
     /// strong power on to its neighbours (stone and soul sand do; glass, single slabs and
     /// leaves don't), answered by the game's redstone engine. The engine reads the state
@@ -1138,6 +1180,19 @@ pub trait LevelsBackend {
 #[doc(hidden)]
 #[horizon_mod_api_macros::host_area]
 pub trait LevelsBackendMut {
+    /// Side: server.
+    /// Ask `inventory_move_item` before a mod moves a stack between or within block inventories.
+    /// The caller must preserve both inventories on refusal. This call neither moves items
+    /// nor loads chunks. Returns false for stale or inactive levels, nonresident positions,
+    /// an unknown item or a veto from a listener.
+    #[access(WorldOnly)]
+    fn level_allow_inventory_transfer(
+        &mut self,
+        level: LevelRef,
+        source: [i32; 3],
+        destination: [i32; 3],
+        stack: &ItemStack,
+    ) -> bool;
     /// Side: server.
     /// Mark the half-open box `min <= pos < max` as watered (`FarmlandWaterManager.addAABBTicket`).
     /// For 5x1x5 farmland starting at [0, 64, 0], use min [0, 64, 0], max [5, 65, 5].
@@ -1419,6 +1474,24 @@ pub trait LevelsBackendMut {
         pos: [i32; 3],
         state: BlockState,
     ) -> Result<(), LevelWriteError>;
+    /// Side: server.
+    /// A block change made by a device on behalf of a live player in this level.
+    /// Applies dedicated spawn protection and the cancellable `entity_change_block_pre`
+    /// hook with the player's UUID. The target must equal `expected` before and after
+    /// the hook. Returns `Ok(false)` for a stale player, placement refusal, protection
+    /// denial or changed target. If `expected == replacement`, an allowed call returns
+    /// `Ok(true)` without writing. Like `set_block`, a successful write acts immediately.
+    /// Make it the last operation when an item transaction also pays for the change.
+    #[access(WorldOnly)]
+    fn level_replace_block_for_player(
+        &mut self,
+        level: LevelRef,
+        player: PlayerRef,
+        pos: [i32; 3],
+        expected: BlockState,
+        replacement: BlockState,
+        flags: BlockUpdateFlags,
+    ) -> Result<bool, LevelWriteError>;
     /// Side: server.
     /// Remove a block in place (`Level.removeBlock`), preserving its fluid.
     #[access(WorldOnly)]

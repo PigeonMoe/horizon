@@ -4,7 +4,8 @@ use super::{Game, native_server::PlayerRead};
 use horizon_core::position::BlockPos;
 use horizon_world::registry::BlockStateId;
 use mod_api::{
-    BlockUpdateFlags, LevelRef, LevelWriteError, PlayerRef, PlayerWorldRefusal as Refusal,
+    BlockStateError, BlockUpdateFlags, LevelRef, LevelWriteError, PlayerRef,
+    PlayerWorldRefusal as Refusal,
 };
 
 fn placement_flags(update_neighbour_shapes: bool) -> BlockUpdateFlags {
@@ -16,6 +17,132 @@ fn placement_flags(update_neighbour_shapes: bool) -> BlockUpdateFlags {
 }
 
 impl Game<'_> {
+    pub(super) fn level_allow_device_placement(
+        &self,
+        level: LevelRef,
+        owner: u128,
+        pos: [i32; 3],
+    ) -> bool {
+        if !self.device_can_access_position(level, owner, pos) {
+            return false;
+        }
+        if !mod_api::__private::listened(mod_api::HookId::DevicePlacementPre) {
+            return true;
+        }
+        let mut cancel = false;
+        self.native_device_placement_pre(mod_api::__private::DevicePlacementPreCall {
+            owner,
+            operator: self.device_owner_is_operator(owner),
+            dimension: self.dim.id(),
+            pos,
+            cancel: &mut cancel,
+        });
+        !cancel
+    }
+
+    pub(super) fn level_allow_device_breaking(
+        &self,
+        level: LevelRef,
+        owner: u128,
+        pos: [i32; 3],
+    ) -> bool {
+        if !self.device_can_access_position(level, owner, pos) {
+            return false;
+        }
+        if !mod_api::__private::listened(mod_api::HookId::DeviceBreakPre) {
+            return true;
+        }
+        let mut cancel = false;
+        self.native_device_break_pre(mod_api::__private::DeviceBreakPreCall {
+            owner,
+            operator: self.device_owner_is_operator(owner),
+            dimension: self.dim.id(),
+            pos,
+            cancel: &mut cancel,
+        });
+        !cancel
+    }
+
+    fn device_can_access_position(&self, level: LevelRef, owner: u128, pos: [i32; 3]) -> bool {
+        let [x, _, z] = pos;
+        self.dim.key() == level.dimension()
+            && (-30_000_000..30_000_000).contains(&x)
+            && (-30_000_000..30_000_000).contains(&z)
+            && self.native_level_write_allowed(level, pos)
+            && !self.lan.as_ref().is_some_and(|host| {
+                self.spawn_protection_for(host, owner)
+                    .is_some_and(|radius| self.spawn_protects(radius, self.dim.id(), pos))
+            })
+    }
+
+    fn device_owner_is_operator(&self, owner: u128) -> bool {
+        self.lan
+            .as_ref()
+            .is_some_and(|host| host.hub.ops.contains_key(&owner))
+            || self
+                .player(owner)
+                .and_then(|player| self.player_permission_level(player))
+                .is_some_and(|level| level > 0)
+    }
+
+    pub(super) fn level_replace_block_for_player(
+        &mut self,
+        level: LevelRef,
+        player: PlayerRef,
+        pos: [i32; 3],
+        expected: BlockStateId,
+        replacement: BlockStateId,
+        flags: BlockUpdateFlags,
+    ) -> Result<bool, LevelWriteError> {
+        self.native_level_world_result(level)?;
+        if self.dim.key() != level.dimension() {
+            return Err(LevelWriteError::Unavailable);
+        }
+        let registry = &self.pack.assets.registry;
+        if registry.state(expected).is_none() || registry.state(replacement).is_none() {
+            return Err(BlockStateError::UnknownState.into());
+        }
+        let [x, y, z] = pos;
+        let current = |game: &Self| {
+            game.native_level_write_allowed(level, pos) && game.world.block(x, y, z) == expected
+        };
+        let allowed_player = |game: &Self| {
+            let in_level = match game.player_handle_read(player) {
+                Some(PlayerRead::Acting { mode, body, .. }) => {
+                    mode != 3 && body.is_some_and(|body| body.health.health() > 0.0)
+                }
+                Some(PlayerRead::Guest(guest)) => {
+                    !guest.dead && guest.game_mode != 3 && guest.dimension == game.dim.id()
+                }
+                None => false,
+            };
+            in_level
+                && !game.lan.as_ref().is_some_and(|host| {
+                    game.spawn_protection_for(host, player.uuid())
+                        .is_some_and(|radius| game.spawn_protects(radius, game.dim.id(), pos))
+                })
+        };
+        if !(-30_000_000..30_000_000).contains(&x)
+            || !(-30_000_000..30_000_000).contains(&z)
+            || !current(self)
+            || !allowed_player(self)
+            || self.landing_change_cancelled(
+                Some(player.uuid()),
+                BlockPos::new(x, y, z),
+                expected,
+                replacement,
+            )
+            || !current(self)
+            || !allowed_player(self)
+        {
+            return Ok(false);
+        }
+        if expected == replacement {
+            return Ok(true);
+        }
+        self.level_set_block(level, pos, replacement, flags)
+    }
+
     /// Runs vanilla `Block.setPlacedBy`; the caller processes the level events it queued
     /// after the `BlockPart::set_placed_by` hook, as the hand placement path does.
     fn run_set_placed_by(&mut self, at: BlockPos, state: BlockStateId) {

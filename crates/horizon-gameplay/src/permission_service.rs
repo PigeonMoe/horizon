@@ -247,7 +247,8 @@ impl PermissionService {
                     .nodes
                     .iter()
                     .map(|(key, (_, default))| (key.clone(), default.clone()))
-                    .collect(),
+                    .collect::<BTreeMap<_, _>>()
+                    .into(),
                 levels: self.levels.clone(),
             }),
         };
@@ -290,6 +291,69 @@ impl PermissionService {
         let Some(handler) = self.handler.as_mut() else {
             return Err(self.unanswered());
         };
+        Self::answer(
+            handler.as_mut(),
+            node,
+            default,
+            online,
+            uuid,
+            contexts,
+            answers,
+        )
+    }
+
+    /// Resolve the same live registry from a shared server hook. A regional
+    /// handler borrows no game state and gets only the checked operator level
+    /// of this query. A handler that cannot provide an isolated instance fails
+    /// closed. No node registrations or setup callbacks run on this path.
+    pub fn query_read(
+        &self,
+        node: &PermissionNode,
+        online: Option<u128>,
+        uuid: u128,
+        contexts: &[PermissionContext],
+        level: PermissionLevel,
+        answers: &mut dyn ModAnswers,
+    ) -> Result<mod_api::PermissionRead, PermissionError> {
+        let selected = self.handler.as_ref().ok_or_else(|| self.unanswered())?;
+        check_contexts(contexts)?;
+        let (_, default) = self
+            .nodes
+            .get(&(node.name.clone(), node.value_type))
+            .ok_or(PermissionError::Unregistered)?;
+        let mut handler = catch_unwind(AssertUnwindSafe(|| {
+            selected.for_region(Arc::new(move |_, _| level))
+        }))
+        .ok()
+        .flatten()
+        .ok_or(PermissionError::HandlerFailed)?;
+        if handler.id() != selected.id() {
+            return Err(PermissionError::HandlerFailed);
+        }
+        let value = Self::answer(
+            handler.as_mut(),
+            node,
+            default,
+            online,
+            uuid,
+            contexts,
+            answers,
+        )?;
+        Ok(mod_api::PermissionRead {
+            value,
+            builtin: selected.id() == DEFAULT_HANDLER_ID,
+        })
+    }
+
+    fn answer(
+        handler: &mut dyn PermissionHandler,
+        node: &PermissionNode,
+        default: &NodeDefault,
+        online: Option<u128>,
+        uuid: u128,
+        contexts: &[PermissionContext],
+        answers: &mut dyn ModAnswers,
+    ) -> Result<PermissionValue, PermissionError> {
         let answer = catch_unwind(AssertUnwindSafe(|| {
             handler.query(node, default, online, uuid, contexts, answers)
         }))
@@ -396,7 +460,7 @@ fn check_default(
 /// The built-in handler: a Boolean node is granted when the player's operator level is at least
 /// its default level, and a `Nobody` node is never granted; any other node answers its default value. Nothing here reads the world.
 struct DefaultHandler {
-    defaults: BTreeMap<NodeKey, NodeDefault>,
+    defaults: Arc<BTreeMap<NodeKey, NodeDefault>>,
     levels: Option<LevelSource>,
 }
 

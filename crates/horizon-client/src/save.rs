@@ -96,6 +96,7 @@ mod compression_bench;
 mod compression_pool;
 #[cfg(test)]
 mod compression_tests;
+pub mod paper_items;
 mod saved_blocks;
 mod gateway;
 #[cfg(test)]

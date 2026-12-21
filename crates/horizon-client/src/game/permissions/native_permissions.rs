@@ -23,32 +23,32 @@ type LiveLevels = Arc<Mutex<HashMap<u128, u8>>>;
 /// Side: server.
 #[derive(Default)]
 pub(crate) struct QueryState {
-    active: bool,
-    tripped: bool,
+    active: std::cell::Cell<bool>,
+    tripped: std::cell::Cell<bool>,
     live_levels: LiveLevels,
 }
 
 impl QueryState {
     /// Starts a query. Refused with `Recursive` while another is being answered, and the
     /// enclosing query is then refused too when it ends (`leave`).
-    fn enter(&mut self) -> Result<(), PermissionError> {
-        if self.active {
-            self.tripped = true;
+    fn enter(&self) -> Result<(), PermissionError> {
+        if self.active.get() {
+            self.tripped.set(true);
             return Err(PermissionError::Recursive);
         }
-        self.active = true;
+        self.active.set(true);
         Ok(())
     }
 
     /// Whether a query is being answered.
     pub(crate) fn is_active(&self) -> bool {
-        self.active
+        self.active.get()
     }
 
     /// Ends the query `enter` started; a query asked again while it was answered fails it too.
-    fn leave<T>(&mut self, result: Result<T, PermissionError>) -> Result<T, PermissionError> {
-        self.active = false;
-        if std::mem::take(&mut self.tripped) {
+    fn leave<T>(&self, result: Result<T, PermissionError>) -> Result<T, PermissionError> {
+        self.active.set(false);
+        if self.tripped.take() {
             return Err(PermissionError::Recursive);
         }
         result
@@ -222,6 +222,39 @@ impl ModAnswers for Game<'_> {
     }
 }
 
+struct ReadAnswers<'a, 'g>(&'a Game<'g>);
+
+impl ModAnswers for ReadAnswers<'_, '_> {
+    fn answer(
+        &mut self,
+        handler: &str,
+        provider: &str,
+        node: &PermissionNode,
+        default: &NodeDefault,
+        online: Option<u128>,
+        uuid: u128,
+        contexts: &[PermissionContext],
+    ) -> Option<ModAnswer> {
+        let mut answer = None;
+        self.0.native_permission_handler_query_read(
+            mod_api::__private::PermissionHandlerQueryReadCall {
+                handler,
+                provider,
+                node,
+                default,
+                online: online.is_some(),
+                uuid,
+                contexts,
+                answer: &mut answer,
+            },
+        );
+        answer.map(|answered| ModAnswer {
+            mod_id: answered.mod_id.to_owned(),
+            answer: answered.answer,
+        })
+    }
+}
+
 impl PermissionHost for Game<'_> {
     fn permission_parts(&mut self) -> (&mut PermissionService, &mut QueryState) {
         (
@@ -288,7 +321,21 @@ impl Game<'_> {
             .level_source(move |uuid| listed_level(lists.as_ref(), uuid));
         let mut service = PermissionService::new();
         service.set_level_source(levels);
-        let mut service = match gathered_nodes(service, Self::native_permission_gather_nodes) {
+        let mut invalid_declaration = None;
+        let mut service = match gathered_nodes(service, |collector| {
+            Self::native_permission_gather_nodes(collector);
+            let mut nodes = Vec::new();
+            self.native_permission_gather_server_nodes(&mut nodes);
+            for declaration in nodes {
+                // Both gather forms use the one collector and its duplicate guard.
+                if let Err(error) = collector.add(declaration.node, declaration.default) {
+                    invalid_declaration = Some(error);
+                    break;
+                }
+            }
+        })
+        .and_then(|service| invalid_declaration.map_or(Ok(service), Err))
+        {
             Ok(service) => service,
             Err(error) => {
                 // Two mods declared the same node, or one panicked: the gather failed as a whole,
@@ -340,6 +387,32 @@ impl Game<'_> {
         }
     }
 
+    /// Read-only server access to the selected policy. Never dispatch a
+    /// mutable handler or a tree resend while the game is shared.
+    pub(super) fn permission_query_read(
+        &self,
+        node: &PermissionNode,
+        uuid: u128,
+        contexts: &[PermissionContext],
+    ) -> Result<mod_api::PermissionRead, PermissionError> {
+        if !self.is_logical_server() {
+            return Err(PermissionError::NotInitialized);
+        }
+        let online = self.online_level(uuid).map(|_| uuid);
+        let level = PermissionLevel::from_level(self.operator_level_of(uuid).unwrap_or(0).into());
+        let state = &self.permission_query_state;
+        state.enter()?;
+        let answer = self.permission_service.query_read(
+            node,
+            online,
+            uuid,
+            contexts,
+            level,
+            &mut ReadAnswers(self),
+        );
+        state.leave(answer)
+    }
+
     /// Answers `node` for `uuid` through this server's selected handler. Online and offline UUIDs
     /// are answered. Side: server.
     pub(super) fn permission_query(
@@ -375,4 +448,19 @@ impl Game<'_> {
         self.run_deferred_tree_resends();
         answer
     }
+}
+
+#[cfg(test)]
+#[test]
+fn read_only_permission_recursion_also_refuses_the_outer_query() {
+    let state = QueryState::default();
+    let shared = &state;
+    assert_eq!(shared.enter(), Ok(()));
+    assert_eq!(shared.enter(), Err(mod_api::PermissionError::Recursive));
+    assert_eq!(
+        shared.leave(Ok(true)),
+        Err(mod_api::PermissionError::Recursive)
+    );
+    assert_eq!(shared.enter(), Ok(()));
+    assert_eq!(shared.leave(Ok(false)), Ok(false));
 }

@@ -770,6 +770,7 @@ pub struct Resources {
 }
 
 struct WorldCore {
+    server_language: Option<horizon_protocol::text::Language>,
     item_data: Arc<horizon_world::item_defaults::ItemData>,
     facts: BlockFacts,
     biomes: Arc<Biomes>,

@@ -307,6 +307,15 @@ fn fallback(
     reason: Option<&str>,
     isolate: bool,
 ) -> String {
+    // A guest trap cannot be allowed to leave a partially gathered policy.
+    if m.owner == "Hooks" && m.name == "permission_gather_server_nodes" {
+        return match reason {
+            Some(reason) => {
+                format!(r#"panic!("server permission gather refused: {{}}", {reason})"#)
+            }
+            None => r#"panic!("server permission gather refused")"#.into(),
+        };
+    }
     if m.owner == "IPayloadHandler" && m.name == "handle" {
         return match reason {
             Some(reason) => format!("Err(mod_api::PayloadHandleError::Failed(format!(\"wasm call refused or trapped: {{}}\", {reason})))"),

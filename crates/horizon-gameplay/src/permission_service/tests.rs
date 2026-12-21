@@ -82,6 +82,64 @@ fn ready(nodes: Vec<(PermissionNode, NodeDefault)>) -> PermissionService {
 }
 
 #[test]
+fn read_only_permission_preserves_registration_levels_and_handler_refusals() {
+    let node = boolean("slimefun.cheat.items");
+    let rule = NodeDefault::Level(PermissionLevel::Moderators);
+    let ask = |service: &PermissionService, level, contexts: &[PermissionContext]| {
+        service.query_read(
+            &node,
+            Some(ALICE),
+            ALICE,
+            contexts,
+            level,
+            &mut super::NoMods,
+        )
+    };
+    assert_eq!(
+        ask(&PermissionService::new(), PermissionLevel::Owners, &[]),
+        Err(PermissionError::NotInitialized)
+    );
+    assert_eq!(
+        ask(&PermissionService::failed(), PermissionLevel::Owners, &[]),
+        Err(PermissionError::HandlerFailed)
+    );
+    assert_eq!(
+        ask(&ready(vec![]), PermissionLevel::Owners, &[]),
+        Err(PermissionError::Unregistered)
+    );
+    let service = ready(vec![(node.clone(), rule.clone())]);
+    for (level, expected) in [
+        (PermissionLevel::All, false),
+        (PermissionLevel::Moderators, true),
+    ] {
+        let answer = ask(&service, level, &[]).unwrap();
+        assert!(answer.builtin);
+        assert_eq!(answer.value, PermissionValue::Boolean(expected));
+    }
+    let invalid = [PermissionContext::new("", PermissionValue::Integer(1))];
+    assert_eq!(
+        ask(&service, PermissionLevel::Owners, &invalid),
+        Err(PermissionError::InvalidInput)
+    );
+    let mut unavailable = PermissionService::new();
+    unavailable.register_node(node.clone(), rule).unwrap();
+    unavailable
+        .register_handler_factory(
+            "not_shared",
+            fixed(
+                Ok(PermissionValue::Boolean(true)),
+                Arc::new(AtomicU32::new(0)),
+            ),
+        )
+        .unwrap();
+    unavailable.finish_gathering(Some("not_shared"));
+    assert_eq!(
+        ask(&unavailable, PermissionLevel::Owners, &[]),
+        Err(PermissionError::HandlerFailed)
+    );
+}
+
+#[test]
 fn each_value_type_answers_its_declared_type() {
     let mut service = PermissionService::new();
     service
