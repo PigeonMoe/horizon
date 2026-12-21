@@ -2821,7 +2821,7 @@ impl Game<'_> {
                         }
                         host.hub.former_names.insert(uuid, old.name);
                     }
-                    self.lan_guest_joined(conn, entities, spawn);
+                    let first_join = self.lan_guest_joined(conn, entities, spawn);
                     // PlayerList.placeNewPlayer: the joined player is added
                     // to the nameToIdCache (and the file saved), on an
                     // integrated server's joins as on a dedicated one's, so
@@ -2842,7 +2842,7 @@ impl Game<'_> {
                     if let Some(p) = self.pending_spawns.iter_mut().find(|p| p.0 == conn) {
                         p.4 = renamed.clone();
                     }
-                    self.announce_guest_joined(conn, renamed);
+                    self.announce_guest_joined(conn, renamed, first_join);
                     // With regions out, the player goes on to the region that owns where they stand.
                     self.hand_joined_to_region(conn);
                 }
@@ -3623,13 +3623,13 @@ impl Game<'_> {
         conn: u32,
         entities: &[EntityState],
         spawn: [f64; 3],
-    ) {
+    ) -> bool {
         // The player's stacks are built against this world's item prototypes.
         let prototypes = self.items().component_defaults.clone();
         let recipe_index = world_stations!(self).recipe_index.clone();
         let max_stack = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
         let Some(host) = self.lan.as_mut() else {
-            return;
+            return false;
         };
         let default_mode = host.hub.config.default_game_mode;
         let force = host.hub.config.force_game_mode;
@@ -3666,12 +3666,12 @@ impl Game<'_> {
             // the player not yet placed.
             (known, g.uuid, g.name.clone())
         }) else {
-            return;
+            return false;
         };
         self.initialize_server_player(uuid, conn);
         self.native_player_load_from_file(uuid, &name, &playerdata::directory(&root));
         let Some(host) = self.lan.as_mut() else {
-            return;
+            return false;
         };
         if host
             .hub
@@ -3687,7 +3687,7 @@ impl Game<'_> {
             })
             .is_none()
         {
-            return;
+            return false;
         }
         if !known {
             // ServerPlayer.adjustSpawnLocation: a player new to the world
@@ -3716,7 +3716,7 @@ impl Game<'_> {
                                 Some(feet),
                                 false,
                             ));
-                            return;
+                            return false;
                         }
                         feet
                     }
@@ -3731,14 +3731,14 @@ impl Game<'_> {
                             None,
                             false,
                         ));
-                        return;
+                        return false;
                     }
                 }
             } else {
                 spawn
             };
             if !self.place_new_guest_at(conn, feet) {
-                return;
+                return false;
             }
         } else if self.dim == super::Dim::Overworld {
             // A returning login takes the same post-selection wait in
@@ -3766,10 +3766,11 @@ impl Game<'_> {
                     Some(feet),
                     true,
                 ));
-                return;
+                return false;
             }
         }
         self.finish_guest_joined(conn, entities, spawn);
+        !known
     }
 
     /// A new player's feet and facing at the world spawn: false when the
@@ -3798,7 +3799,7 @@ impl Game<'_> {
     /// (not placed, not held) hears none of it yet;
     /// `resume_pending_spawns` calls this when their placement lands, so
     /// each announcement fires exactly once either way.
-    fn announce_guest_joined(&mut self, conn: u32, renamed: Option<String>) {
+    fn announce_guest_joined(&mut self, conn: u32, renamed: Option<String>, first_join: bool) {
         let Some((uuid, name, held, placed)) = self
             .lan
             .as_ref()
@@ -3871,7 +3872,7 @@ impl Game<'_> {
             self.system_message(joined.with_color(horizon_client::text::YELLOW));
         }
         if placed {
-            self.announce_login(uuid, &name);
+            self.announce_login(uuid, &name, first_join);
         }
     }
 
@@ -3923,7 +3924,7 @@ impl Game<'_> {
                 self.finish_guest_joined(conn, &entities, spawn);
                 // The join announcements the Joined arm held back
                 // while this spawn waited, now the player is in.
-                self.announce_guest_joined(conn, renamed);
+                self.announce_guest_joined(conn, renamed, !returning);
                 // With regions out, the player goes on to the region
                 // that owns where they stand, as in the Joined arm.
                 self.hand_joined_to_region(conn);
@@ -4178,6 +4179,7 @@ impl Game<'_> {
     pub(super) fn player_equipment_broke(
         &mut self,
         slot: horizon_core::equipment_slot::EquipmentSlot,
+        inventory_slot: usize,
         stack: &horizon_client::items::ItemStack,
     ) {
         use horizon_core::equipment_slot::EquipmentSlot;
@@ -4221,6 +4223,18 @@ impl Game<'_> {
             && let (Some(uuid), Some(name)) = (self.lan_acting_uuid, self.lan_acting_name.clone())
         {
             self.native_player_destroy_item(uuid, &name, &stack.item, equipment_slot_name(slot));
+            if stack.count == 1
+                && mod_api::__private::listened(mod_api::HookId::PlayerItemBreakSnapshot)
+                && let Ok(stack) = stack.try_into_api()
+            {
+                self.native_player_item_break_snapshot(
+                    mod_api::__private::PlayerItemBreakSnapshotCall {
+                        player: uuid,
+                        inventory_slot: inventory_slot as u32,
+                        stack: &stack,
+                    },
+                );
+            }
         }
         let Some(at) = self
             .player

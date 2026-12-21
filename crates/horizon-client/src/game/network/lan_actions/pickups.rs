@@ -276,12 +276,9 @@ impl Game<'_> {
                 Touch::Ignore => false,
                 Touch::Take => true,
                 // Inventory.add: a creative player takes what does not fit.
-                Touch::Give(stack) => {
-                    self.as_guest(conn, |g| g.add_stack_to_inventory(stack))
-                        .flatten()
-                        .is_none()
-                        || creative
-                }
+                Touch::Give(stack) => self
+                    .as_guest(conn, |game| game.collect_arrow_item(stack, [p.x, p.y, p.z]))
+                    .unwrap_or(false),
             };
             if taken {
                 picked.push(shot.clone());
@@ -455,9 +452,7 @@ impl Game<'_> {
         let value = orb.points();
         self.as_guest_here(conn, |game| {
             let rest = if value > 0 { game.mending(value) } else { 0 };
-            if rest > 0 {
-                game.give_experience_points(rest.min(i32::MAX as u32) as i32);
-            }
+            game.give_orb_experience_points(rest);
         });
         if let Some(at_idx) = self.orbs.iter().position(|o| o.id == orb_id) {
             if self.orbs[at_idx].count <= 1 {

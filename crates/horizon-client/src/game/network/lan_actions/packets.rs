@@ -901,16 +901,40 @@ impl Game<'_> {
                     }
                 });
             }
-            // START_SPRINTING and STOP_SPRINTING: the hub has set the sprint
-            // and sends the packet on when it changed it.
+            // With a pre-listener, the hub paused before applying this packet.
+            // Otherwise the hub already changed the sprint state and this is the post notification.
             S::PlayerCommand(p) if matches!(p.action, 1 | 2) => {
                 let Some(host) = self.lan.as_ref() else {
                     return;
                 };
                 let guest = &host.hub.guests[gi];
                 let (uuid, name) = (guest.uuid, guest.name.clone());
+                let sprinting = p.action == 1;
+                if host.hub.sprint_attempts_listened {
+                    let mut cancel = true;
+                    self.as_guest(conn, |game| {
+                        if let Some(player) = game.native_acting_player() {
+                            cancel = false;
+                            game.native_player_sprint_pre(
+                                mod_api::__private::PlayerSprintPreCall {
+                                    player,
+                                    sprinting,
+                                    cancel: &mut cancel,
+                                },
+                            );
+                        }
+                    });
+                    if cancel
+                        || !self
+                            .lan
+                            .as_mut()
+                            .is_some_and(|host| host.hub.accept_sprint_command(conn, sprinting))
+                    {
+                        return;
+                    }
+                }
                 self.as_guest(conn, |g| {
-                    g.native_player_sprint(uuid, &name, p.action == 1);
+                    g.native_player_sprint(uuid, &name, sprinting);
                 });
             }
             S::ContainerButtonClick(p) => {
@@ -972,6 +996,9 @@ impl Game<'_> {
                     return;
                 }
                 if self.quarantine_click(conn, gi, &p) {
+                    return;
+                }
+                if self.lan_manual_drop_vetoed(conn, gi, &p) {
                     return;
                 }
                 if self.lan_mod_quick_move(conn, &p)
@@ -1353,6 +1380,12 @@ impl Game<'_> {
                     // The block's item, a part's in its place, then the block
                     // entity's data on whichever won (addBlockDataToItem).
                     let include_data = g.creative && p.include_data;
+                    let [x, y, z] = p.pos;
+                    let state = g.world.block(x, y, z);
+                    if let Some(stack) = g.creative_block_pick_override(p.pos, state, include_data)
+                    {
+                        return Some(stack);
+                    }
                     let mut stack = g.acting_clone_stack(p.pos, include_data)?;
                     if include_data {
                         g.add_block_data(p.pos, &mut stack);

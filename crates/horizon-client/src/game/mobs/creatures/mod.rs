@@ -5331,7 +5331,7 @@ impl Game<'_> {
                 Touch::Ignore => false,
                 Touch::Take => true,
                 // Inventory.add: a creative player takes what does not fit.
-                Touch::Give(stack) => self.add_stack_to_inventory(stack).is_none() || creative,
+                Touch::Give(stack) => self.collect_arrow_item(stack, [at.x, at.y, at.z]),
             };
             if taken {
                 let r = &mut self.world.random;

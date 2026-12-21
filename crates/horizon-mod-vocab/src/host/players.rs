@@ -2034,6 +2034,35 @@ pub trait PlayersBackendMut {
         into_inventory: bool,
     ) -> bool;
     /// Side: server.
+    /// Remove exactly the expected block after the player's ordinary protection checks
+    /// and `break_block` veto. This is the scripted removal path for a tool that
+    /// generates its own rewards: there are no vanilla item drops, experience, tool
+    /// wear or mined statistics. Refuses unloaded blocks, stale players, restricted
+    /// game modes and blocks replaced by a listener during the check.
+    #[access(WorldOnly)]
+    fn player_remove_block_without_drops(
+        &mut self,
+        player: PlayerRef,
+        pos: [i32; 3],
+        expected: BlockState,
+    ) -> bool;
+    /// Side: server.
+    /// Break exactly the expected block after this player's normal protection checks
+    /// and `break_block` veto. Drop its natural loot with the supplied tool (None is
+    /// an empty hand), which must be suitable when the block requires one. The old
+    /// block entity is lent to `block_drops` after successful removal, even on a
+    /// creative break or when the loot roll returned no stacks. No experience, tool
+    /// wear, exhaustion or mined statistics are added. Refuses unloaded blocks,
+    /// stale players, restricted game modes and states a listener replaced.
+    #[access(WorldOnly)]
+    fn player_break_block_naturally(
+        &mut self,
+        player: PlayerRef,
+        pos: [i32; 3],
+        expected: BlockState,
+        tool: Option<&ItemStack>,
+    ) -> bool;
+    /// Side: server.
     /// Whether breaking the block at `pos` as this player would be stopped without changing the
     /// level (`CommonHooks.fireBlockBreak`, asked where `ServerPlayerGameMode.destroyBlock` asks
     /// it). Runs the player's break checks (a held item's `can_destroy_block`,

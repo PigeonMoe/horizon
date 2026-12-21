@@ -1323,6 +1323,9 @@ impl Game<'_> {
         let Some(boat) = self.boat_to_place(stack) else {
             return false;
         };
+        if self.entity_item_place_cancelled(&boat.entity_type(), boat.position, Some(stack)) {
+            return true;
+        }
         self.next_entity += 1;
         let key = (
             boat.position.x.floor() as i32 >> 4,

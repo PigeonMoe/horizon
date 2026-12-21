@@ -7,6 +7,51 @@ use super::*;
 use crate::game::native_menus::open_menu_of;
 
 impl Game<'_> {
+    /// Ask before a manual toss, while the guest still owns the slot or
+    /// cursor. All window implementations read their state after the veto.
+    pub(super) fn lan_manual_drop_vetoed(
+        &mut self,
+        conn: u32,
+        gi: usize,
+        p: &play::ContainerClick,
+    ) -> bool {
+        use horizon_client::lan::menu::{Slots, input};
+        let from_cursor = p.input == input::PICKUP && p.slot == -999;
+        let from_slot = p.input == input::THROW && p.slot >= 0;
+        if !(from_cursor || from_slot)
+            || !matches!(p.button, 0 | 1)
+            || !self.native_authoritative()
+            || !mod_api::__private::listened(mod_api::HookId::PlayerDropPre)
+        {
+            return false;
+        }
+        let Some(host) = self.lan.as_ref() else {
+            return true;
+        };
+        let Some(guest) = host.hub.guest(conn) else {
+            return true;
+        };
+        if guest.dead || guest.spectator() || from_cursor != guest.carried.is_some() {
+            return false;
+        }
+        if let Some(menu) = &guest.menu {
+            if menu.window != p.container || menu.slots == Slots::Native {
+                return false;
+            }
+        }
+        if self.player_drop_allowed(Some(conn)) {
+            return false;
+        }
+        if self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.connection_index(conn))
+            == Some(gi)
+        {
+            self.resync_quarantine_click(conn, gi, p.container);
+        }
+        true
+    }
     /// Run `f` with the LAN host taken out of `self.lan`, then put it back. `f` is given the whole
     /// game (`self.lan` is `None` while it runs) and the host. The host is restored on every
     /// path, including a panic in `f`, which is then propagated: no borrow of the host outlives

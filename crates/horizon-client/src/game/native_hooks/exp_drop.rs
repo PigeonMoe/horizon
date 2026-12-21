@@ -192,6 +192,21 @@ impl Game<'_> {
         })
     }
 
+    pub(in crate::game) fn creative_player_block_dropped(
+        &mut self,
+        [x, y, z]: [i32; 3],
+        state: BlockStateId,
+        tool: Option<&ItemStack>,
+        live: Option<LiveBlockEntity>,
+    ) -> crate::game::spill::BlockDrops {
+        let breaker = self.native_acting_id();
+        self.with_broken_block_entity(live, |game| {
+            game.with_level(|_, level, _| {
+                level.creative_block_dropped(BlockPos::new(x, y, z), state, breaker, tool)
+            })
+        })
+    }
+
     fn with_broken_block_entity<T>(
         &mut self,
         live: Option<LiveBlockEntity>,

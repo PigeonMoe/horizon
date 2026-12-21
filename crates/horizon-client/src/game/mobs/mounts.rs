@@ -322,7 +322,7 @@ impl Game<'_> {
                             horizon_core::equipment_slot::EquipmentSlot::OffHand
                         }
                     };
-                    self.player_equipment_broke(slot, &broken);
+                    self.player_equipment_broke(slot, self.held_slot(), &broken);
                     self.award_stat("broken", &broken.item, 1);
                     // hurtAndConvertOnBreak keeps the broken stick's components.
                     let mut rod = stack.transmute("minecraft:fishing_rod", 1);

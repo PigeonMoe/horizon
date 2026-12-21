@@ -1009,13 +1009,45 @@ impl Game<'_> {
             .rules
             .bool_at(horizon_client::gamerules::vanilla::KEEP_INVENTORY)
         {
+            let mut keep = [false; 41];
+            if let Some(player) = dying.player
+                && mod_api::__private::listened(mod_api::HookId::PlayerKeepDeathItem)
+            {
+                use crate::game::api_values::TryIntoApi;
+                let slots = self
+                    .inventory
+                    .iter()
+                    .chain(self.armor.iter().rev())
+                    .chain(std::iter::once(&self.offhand));
+                for (slot, (value, keep)) in slots.zip(&mut keep).enumerate() {
+                    if let Some(value) = value
+                        && !world_stations!(self)
+                            .enchantments
+                            .has_component(value, "minecraft:prevent_equipment_drop")
+                        && let Ok(stack) = value.try_into_api()
+                    {
+                        self.native_player_keep_death_item(
+                            mod_api::__private::PlayerKeepDeathItemCall {
+                                player,
+                                slot: slot as u32,
+                                stack: &stack,
+                                keep,
+                            },
+                        );
+                    }
+                }
+            }
             // Quarantine keeps a held stack with its holder through the death, as it refuses
             // the drop key: on the ground it would be anyone's to take, or nobody's.
             {
                 let standing = (self.lan.as_ref()).and_then(|host| host.hub.provenance_host());
                 let standing = standing.as_deref();
+                let mut retained = keep.into_iter();
                 let mut drop = |slot: &mut Option<ItemStack>| {
-                    slot.take_if(|stack| !standing.is_some_and(|standing| standing.holds(stack)))
+                    let keep = retained.next().unwrap_or(false);
+                    slot.take_if(|stack| {
+                        !keep && !standing.is_some_and(|standing| standing.holds(stack))
+                    })
                 };
                 stacks.extend(self.inventory.iter_mut().filter_map(&mut drop));
                 stacks.extend(self.armor.iter_mut().rev().filter_map(&mut drop));
@@ -1036,6 +1068,10 @@ impl Game<'_> {
                 true,
             ))
         });
+    }
+
+    pub(in crate::game) fn player_drop_origin(eye: [f64; 3]) -> [f64; 3] {
+        [eye[0], eye[1] - f64::from(0.3f32), eye[2]]
     }
 
     /// Item entity `i` leaves the level (`Entity.discard`); mods hear it.
@@ -1244,6 +1280,18 @@ impl Game<'_> {
         if !spectator && self.native_dropped_by_player_event(all) {
             return true;
         }
+        if !spectator
+            && self.native_authoritative()
+            && mod_api::__private::listened(mod_api::HookId::PlayerDropPre)
+            && self.inventory[self.selected]
+                .as_ref()
+                .is_some_and(|stack| stack.count > 0)
+        {
+            let slot = self.selected;
+            if !self.player_drop_allowed(self.lan_acting) || self.selected != slot {
+                return true;
+            }
+        }
         let Some(thrown) = horizon_client::items::take_held_drop(
             &mut self.inventory[self.selected],
             all,
@@ -1360,7 +1408,7 @@ impl Game<'_> {
                 randomly,
             ),
         };
-        let at = [eye[0], eye[1] - f64::from(0.3f32), eye[2]];
+        let at = Self::player_drop_origin(eye);
         let uuid = thrown_from_hand.then(|| self.acting_player_uuid());
         // Only `drop(.., false)` tosses ask `item_toss`: a death's scatter (`randomly`) does not.
         let id = if randomly {

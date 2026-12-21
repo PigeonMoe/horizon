@@ -467,6 +467,10 @@ impl Game<'_> {
             [start, end],
             &mut suggestions,
         );
+        if let Some(host) = self.lan.as_ref() {
+            host.hub
+                .filter_command_suggestions(conn, command, &mut suggestions);
+        }
         // The packet carries one range: a mod's suggestion for a narrower range (the last word of a
         // greedy argument) is widened to it as brigadier's Suggestions.create does, or the client
         // replaced the words in front of it.

@@ -12,6 +12,9 @@ mod fall_reset;
 #[path = "tests/travel_marks_saved.rs"]
 mod travel_marks_saved;
 
+#[path = "tests/sprint_attempt.rs"]
+mod sprint_attempt;
+
 fn guest(entity_id: i32) -> Guest {
     let (sender, _) = mpsc::channel();
     Guest::new(

@@ -782,6 +782,8 @@ pub struct Guest {
     /// Root command names the mods took out of this player's command tree
     /// (`native_player_commands_sent`); their tree is sent without them.
     pub hidden_commands: Vec<String>,
+    /// Paths of literal branches that mods hid from this player's completions.
+    pub hidden_command_literals: Vec<String>,
     /// Command paths a permission node refuses this player (`native_player_commands_sent`'s
     /// gated usages): the path's executable end is left out of their tree, and a branch with
     /// nothing else under it with it. Each path is the node names from the root.
@@ -1261,6 +1263,7 @@ impl Guest {
             released: false,
             transfer_unresolved: Vec::new(),
             hidden_commands: Vec::new(),
+            hidden_command_literals: Vec::new(),
             hidden_command_paths: Vec::new(),
             abilities: Default::default(),
             dimension: "minecraft:overworld".into(),

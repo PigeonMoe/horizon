@@ -329,9 +329,7 @@ impl Game<'_> {
         if gained > 0 {
             gained = self.mending(gained);
         }
-        if gained > 0 {
-            self.give_experience_points(gained as i32);
-        }
+        self.give_orb_experience_points(gained);
         if let Some(at) = self.orbs.iter().position(|o| o.id == orb_id) {
             if self.orbs[at].count <= 1 {
                 self.remove_orb(at);

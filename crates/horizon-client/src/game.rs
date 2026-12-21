@@ -4912,7 +4912,14 @@ impl Game<'_> {
         // The block's parts first, then playerWillDestroy and Level.removeBlock.
         let (removed, state, harvest) =
             self.player_destroy_block_removal(pos, state, &facts, held.as_ref(), filled_hive);
-        if !creative {
+        if creative
+            && removed
+            && self.native_authoritative()
+            && mod_api::__private::listened(mod_api::HookId::CreativeBlockDrops)
+        {
+            let dropped = self.creative_player_block_dropped(pos, state, held.as_ref(), live);
+            self.deliver_player_block_drops(pos, dropped);
+        } else if !creative {
             // The stack as the removal left it: a listener may have swapped it.
             let held = self.held().cloned();
             if removed {
@@ -4944,15 +4951,9 @@ impl Game<'_> {
                     (breaker, held.as_ref(), live),
                     (stacks, exp_to_drop),
                 );
+                self.observe_player_block_drops(pos, state, &dropped);
                 let canceled = dropped.canceled;
-                if let Some(kept) = self.break_collect.as_mut() {
-                    kept.extend(dropped.items.into_iter().map(|item| item.stack));
-                    if dropped.experience > 0 {
-                        self.spawn_orbs(pos.map(|v| f64::from(v) + 0.5), dropped.experience);
-                    }
-                } else {
-                    self.spawn_block_drops(pos, dropped);
-                }
+                self.deliver_player_block_drops(pos, dropped);
                 // BeehiveBlock.playerDestroy: a preventing enchantment keeps
                 // the bees in, so the trigger counts them; otherwise they
                 // are out already.
@@ -7706,6 +7707,25 @@ impl Game<'_> {
         }
         self.tracked_special_box(id as i32)
     }
+    /// Award the part of one collected orb left by Mending.
+    fn give_orb_experience_points(&mut self, remainder: u32) {
+        if remainder == 0 {
+            return;
+        }
+        let mut points = remainder.min(i32::MAX as u32) as i32;
+        if mod_api::__private::listened(mod_api::HookId::PlayerOrbXpPre)
+            && let Some(player) = self.native_acting_player()
+        {
+            self.native_player_orb_xp_pre(mod_api::__private::PlayerOrbXpPreCall {
+                player,
+                points: &mut points,
+            });
+        }
+        if points > 0 {
+            self.give_experience_points(points);
+        }
+    }
+
     /// `Player.giveExperiencePoints`: `add_experience_levels` runs once for each
     /// level gained or lost, and the mods hear of the level change once.
     pub(super) fn give_experience_points(&mut self, points: i32) {

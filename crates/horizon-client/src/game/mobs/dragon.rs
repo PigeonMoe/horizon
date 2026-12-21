@@ -4783,6 +4783,9 @@ impl Game<'_> {
             f64::from(above[2]),
         );
         let at = Vec3::new(x + 0.5, y, z + 0.5);
+        if self.entity_item_place_cancelled("minecraft:end_crystal", at, None) {
+            return true;
+        }
         let time = Crystal::initial_time(at, self.clock.still());
         // EndCrystal's constructor takes an id from the entity counter, so
         // the crystal is an entity a command can name (`@e[type=end_crystal]`).

@@ -759,11 +759,7 @@ impl Game<'_> {
         };
         let g = &host.hub.guests[gi];
         let conn = g.conn;
-        let eye = [
-            g.position[0],
-            g.position[1] + g.eye_height() - f64::from(0.3f32),
-            g.position[2],
-        ];
+        let eye = Self::player_drop_origin(g.eye());
         let (yaw, pitch) = (g.yaw, g.pitch);
         for stack in stacks {
             let kept = stack.clone();

@@ -149,7 +149,12 @@ impl Game<'_> {
                 _ => WorldSlot::OffHand,
             };
             self.award_stat("broken", &broken_stack.item, 1);
-            self.player_equipment_broke(world_slot, &broken_stack);
+            let inventory_slot = match slot {
+                0..=3 => 39 - slot,
+                4 => self.selected,
+                _ => shield::OFFHAND_SLOT,
+            };
+            self.player_equipment_broke(world_slot, inventory_slot, &broken_stack);
             if slot < 4 {
                 self.apply_equipment();
             }
@@ -188,6 +193,58 @@ impl Game<'_> {
         let out = f(self);
         self.hand = prior;
         out
+    }
+
+    /// `AbstractArrow.playerTouch` when a normally collectible arrow holds an item.
+    pub(in crate::game) fn collect_arrow_item(
+        &mut self,
+        stack: ItemStack,
+        position: [f64; 3],
+    ) -> bool {
+        if self.native_authoritative()
+            && mod_api::__private::listened(mod_api::HookId::PlayerPickupArrowPre)
+            && self.inventory_can_hold_item(&stack)
+        {
+            let Some(body) = self.player.as_ref() else {
+                return false;
+            };
+            let identity = (body.entity_id, body.position);
+            let uuid = self.acting_uuid();
+            let level = self.dim;
+            let mut cancel = false;
+            self.native_player_pickup_arrow_pre(
+                horizon_client::lan::playerdata::ints_uuid(uuid),
+                level.id(),
+                position,
+                &stack.item,
+                &mut cancel,
+            );
+            if cancel
+                || self.dim != level
+                || self.acting_uuid() != uuid
+                || self.player.as_ref().is_none_or(|body| {
+                    (body.entity_id, body.position) != identity || body.health.dead_or_dying()
+                })
+            {
+                return false;
+            }
+        }
+        self.add_stack_to_inventory(stack).is_none() || self.creative
+    }
+
+    /// Whether the main inventory or off hand can receive any part of this stack.
+    fn inventory_can_hold_item(&self, stack: &ItemStack) -> bool {
+        let max = stack.max_stack_size(world_items!(self));
+        stack.count > 0
+            && max > 0
+            && (self.inventory.iter().take(36).any(Option::is_none)
+                || self
+                    .inventory
+                    .iter()
+                    .take(36)
+                    .chain(std::iter::once(&self.offhand))
+                    .flatten()
+                    .any(|slot| slot.count < max && slot.same_item_same_components(stack)))
     }
 
     /// Inventory.add: returns the stack that did not fit.
