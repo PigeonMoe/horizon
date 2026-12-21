@@ -187,6 +187,7 @@ impl Game<'_> {
             origin,
             // Taken along by the entity it watched: it used no portal itself.
             cause: None,
+            gate: None,
             gateway_warned: false,
         });
         // setCamera(null): the view back to the spectator, where it now is.

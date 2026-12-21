@@ -787,3 +787,63 @@ fn waiting_packets_from_before_a_level_change_are_dropped() {
     assert!(packets(&drain(&mut hub)).is_empty());
     assert!(hub.guests[0].move_packet_queue.is_empty());
 }
+
+#[test]
+fn only_accepted_moves_report_a_displacement_and_advance_the_pose() {
+    for accept in [false, true] {
+        let mut hub = standing(true, vec![at(0.5)]);
+        hub.mods_loaded = true;
+        let conn = hub.guests[0].conn;
+        let start = hub.guests[0].position;
+        let end = [0.5, 64.0, 0.0];
+        hub.guests
+            .update(0, |guest| guest.reset_paper_move_pose(start, [0.0; 2]));
+        assert_eq!(moves(&drain(&mut hub)), [conn]);
+        assert_eq!(hub.guests[0].position, start);
+        assert_eq!(
+            hub.resolve_move_and_report(conn, accept),
+            accept.then_some((start, end))
+        );
+        assert_eq!(hub.resolve_move_and_report(conn, true), None);
+        let expected = if accept { end } else { start };
+        assert_eq!(hub.guests[0].position, expected);
+        hub.guests.update(0, |guest| {
+            assert_eq!(
+                guest.record_paper_move(end, [0.0; 2]),
+                (!accept).then_some((start, [0.0; 2]))
+            );
+        });
+    }
+}
+
+#[test]
+fn sprint_admission_precedes_the_state_change_and_post_notification() {
+    for listened in [false, true] {
+        let mut hub = standing(
+            false,
+            vec![S::PlayerCommand(play::PlayerCommand {
+                id: 1,
+                action: 1,
+                data: 0,
+            })],
+        );
+        hub.mods_loaded = true;
+        hub.sprint_attempts_listened = listened;
+        let conn = hub.guests[0].conn;
+        let events = drain(&mut hub);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, HostEvent::Packet(who, packet)
+            if *who == conn && matches!(packet.as_ref(), S::PlayerCommand(p) if p.action == 1)))
+        );
+        assert_eq!(hub.guests[0].sprinting, !listened);
+        if listened {
+            assert!(hub.accept_sprint_command(conn, true));
+            assert!(!hub.accept_sprint_command(conn, true));
+            assert!(hub.guests[0].sprinting);
+        }
+        assert!(hub.accept_sprint_command(conn, false));
+        assert!(!hub.guests[0].sprinting);
+    }
+}

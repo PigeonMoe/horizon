@@ -54,9 +54,38 @@ impl TravelCause {
     }
 }
 
-/// A trip under way: the player is in the destination's level, whose
-/// chunks are loading around `target`.
+/// A player stays in the source until a subscribed teleport hook approves
+/// the resolved destination. Preserve that source while destination chunks load.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct PlayerTravelOrigin {
+    pub uuid: u128,
+    pub position: [f64; 3],
+    pub vehicle: Option<u32>,
+}
+
+impl PlayerTravelOrigin {
+    fn capture(guest: &horizon_client::lan::guest::Guest) -> Self {
+        Self {
+            uuid: guest.uuid,
+            position: guest.position,
+            vehicle: guest.vehicle,
+        }
+    }
+
+    fn matches(self, guest: &horizon_client::lan::guest::Guest, dim: Dim) -> bool {
+        guest.uuid == self.uuid
+            && guest.dimension == dim.id()
+            && guest.position == self.position
+            && guest.vehicle == self.vehicle
+            && !guest.dead
+            && guest.health > 0.0
+    }
+}
+
+/// Destination chunks are loading around `target`. A vetoable portal
+/// traveller's body only changes level after the exit is found.
 pub(super) struct Trip {
+    gate: Option<PlayerTravelOrigin>,
     conn: u32,
     dim: Dim,
     /// The level the player came from: the vehicle it rides waits there
@@ -274,17 +303,57 @@ impl Trip {
     /// yet: a command arrival's, or a gateway jump waiting at its tentative destination
     /// for the exit to be found or built.
     fn holds_movement(&self) -> bool {
-        self.hold || self.respawn.is_some() || self.world_spawn
+        self.gate.is_some() || self.hold || self.respawn.is_some() || self.world_spawn
     }
 
     /// A trip carrying a parked vehicle from another level needs the server thread's level table
     /// (`arrive_vehicle`) and stays on the server until it lands.
     fn needs_server(&self) -> bool {
-        self.vehicle.is_some()
+        self.gate.is_some() || self.vehicle.is_some()
     }
 }
 
 impl Game<'_> {
+    fn subscribed_portal_teleport(&self) -> bool {
+        self.native_authoritative()
+            && mod_api::__private::listened(mod_api::HookId::PlayerTeleportPre)
+    }
+
+    fn still_at_portal_origin(&self, conn: u32, origin: PlayerTravelOrigin, source: Dim) -> bool {
+        !self.on_server_trip(conn)
+            && self
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guest(conn))
+                .is_some_and(|guest| origin.matches(guest, source))
+    }
+
+    fn admit_portal_destination(
+        &mut self,
+        conn: u32,
+        origin: PlayerTravelOrigin,
+        source: Dim,
+        position: Vec3,
+        cause: TravelCause,
+    ) -> bool {
+        let destination = self.dim;
+        self.still_at_portal_origin(conn, origin, source)
+            && self.player_teleport_allowed(
+                origin.uuid,
+                (source, origin.position),
+                (destination, [position.x, position.y, position.z]),
+                cause.id(),
+            )
+            && self.dim == destination
+            && self.still_at_portal_origin(conn, origin, source)
+    }
+
+    pub(super) fn awaits_portal_exit_in(&self, level: Dim) -> bool {
+        self.server_trips
+            .iter()
+            .any(|trip| trip.dim == level && trip.gate.is_some())
+    }
+
     pub(super) fn gateway_source_chunks(&self) -> Vec<(i32, i32)> {
         self.server_trips
             .iter()
@@ -347,6 +416,7 @@ impl Game<'_> {
             origin: self.guest_position_or(conn, [target.x, target.y, target.z]),
             cause: None,
             with: None,
+            gate: None,
             gateway_warned: false,
         });
     }
@@ -1307,16 +1377,18 @@ impl Game<'_> {
         if target != self.dim && self.hand_portal_trip(conn, target, plan, credits_respawn) {
             return;
         }
+        let wait_for_exit = !credits_respawn && self.subscribed_portal_teleport();
         let Some(host) = self.lan.as_mut() else {
             return;
         };
         let Some(i) = host.hub.guests.iter().position(|g| g.conn == conn) else {
             return;
         };
-        if target != self.dim {
+        if target != self.dim && !wait_for_exit {
             drop_hook(host, conn);
         }
         let g = &host.hub.guests[i];
+        let gate = wait_for_exit.then(|| PlayerTravelOrigin::capture(g));
         let from = Vec3::new(g.position[0], g.position[1], g.position[2]);
         let yaw = g.yaw;
         let entity_id = g.entity_id;
@@ -1362,7 +1434,16 @@ impl Game<'_> {
             None => scaled,
         };
         let at = [destination.x, destination.y, destination.z];
-        if credits_respawn {
+        if let Some(origin) = gate {
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.update_guest(conn, |guest| {
+                    if origin.matches(guest, source) {
+                        guest.landing = true;
+                        guest.tp_held = true;
+                    }
+                });
+            }
+        } else if credits_respawn {
             if let Some(host) = self.lan.as_mut() {
                 host.hub.begin_credits_respawn(i, at);
                 host.hub.guests.update(i, |g| {
@@ -1388,6 +1469,7 @@ impl Game<'_> {
                 return;
             }
         }
+        if gate.is_none() {
         self.bind_player_attachments(conn, false);
         self.as_guest(conn, |g| {
             if credits_respawn {
@@ -1405,6 +1487,7 @@ impl Game<'_> {
                 }
             }
         });
+        }
         self.server_trips.retain(|t| !t.is(conn));
         self.server_trips.push(Trip {
             conn,
@@ -1433,6 +1516,7 @@ impl Game<'_> {
                 Some("nether_portal")
             },
             with: None,
+            gate,
             gateway_warned: false,
         });
         if let Err(e) = self.enter_level(source) {
@@ -1443,7 +1527,7 @@ impl Game<'_> {
         // vehicle it carries along or that vehicle's passengers, go through the same portal
         // and land where it lands. The credits are no teleport (`PlayerList.respawn` makes a
         // new player).
-        if !credits_respawn {
+        if !credits_respawn && gate.is_none() {
             let along = Along {
                 to: target,
                 at: Some(at),
@@ -1488,6 +1572,7 @@ impl Game<'_> {
             origin: self.guest_position_or(conn, [x as f64 + 0.5, y as f64, z as f64 + 0.5]),
             cause: None,
             with: None,
+            gate: None,
             gateway_warned: false,
         });
     }
@@ -1564,6 +1649,7 @@ impl Game<'_> {
             origin: self.guest_position_or(conn, [x as f64 + 0.5, y as f64, z as f64 + 0.5]),
             cause: None,
             with: None,
+            gate: None,
             gateway_warned: false,
         });
     }
@@ -1631,6 +1717,24 @@ impl Game<'_> {
         }
         let at = [destination.x, destination.y, destination.z];
         let origin = self.guest_position_or(conn, at);
+        let gate = self
+            .lan
+            .as_ref()
+            .filter(|_| self.subscribed_portal_teleport())
+            .and_then(|host| host.hub.guest(conn))
+            .map(PlayerTravelOrigin::capture);
+        if let Some(origin) = gate
+            && matches!(job, GatewayJob::Known { exact: true, .. })
+            && !self.admit_portal_destination(
+                conn,
+                origin,
+                self.dim,
+                destination,
+                TravelCause::EndGateway,
+            )
+        {
+            return;
+        }
         // A region's game holds its own ground alone: a jump to an exit outside it is the player's hand-off to
         // the place it lands, with no landing; the game that holds them there makes the trip.
         if let Some(link) = self.regions.link.clone() {
@@ -1687,10 +1791,23 @@ impl Game<'_> {
             }
         }
         // Relative.union(DELTA, ROTATION).
-        if let Some(host) = self.lan.as_mut() {
+        if (gate.is_none() || matches!(job, GatewayJob::Known { exact: true, .. }))
+            && let Some(host) = self.lan.as_mut()
+        {
             host.hub.teleport_keeping_motion(i, at);
         }
         if let GatewayJob::Known { exact: true, .. } = job {
+            if self.player_position_listened() {
+                self.as_guest(conn, |game| {
+                    if let Some(player) = game.native_acting_player() {
+                        game.notify_player_position(
+                            player.uuid(),
+                            (game.dim, origin),
+                            (game.dim, at),
+                        );
+                    }
+                });
+            }
             return;
         }
         // Hold the player from this moment, not from the trip's first arrival
@@ -1727,6 +1844,7 @@ impl Game<'_> {
             origin,
             cause: Some("end_gateway"),
             with: None,
+            gate,
             gateway_warned: false,
         });
     }
@@ -1788,6 +1906,7 @@ impl Game<'_> {
                 origin: note.origin,
                 cause: Some("end_gateway"),
                 with: None,
+                gate: None,
                 gateway_warned: false,
             });
         }
@@ -1810,6 +1929,13 @@ impl Game<'_> {
                 self.server_trips.remove(k);
                 continue;
             };
+            if trip
+                .gate
+                .is_some_and(|origin| !origin.matches(&host.hub.guests[i], trip.source))
+            {
+                self.server_trips.remove(k);
+                continue;
+            }
             let (cx, cz) = (
                 (trip.target.x.floor() as i32) >> 4,
                 (trip.target.z.floor() as i32) >> 4,
@@ -2028,6 +2154,73 @@ impl Game<'_> {
             // The vehicle the player rode comes with it, and waits for it
             // where it arrives (`Entity.teleportCrossDimension` carries the
             // passengers).
+            if let Some(gate) = trip.gate {
+                let cause = if trip.gateway.is_some() {
+                    TravelCause::EndGateway
+                } else if trip.end {
+                    TravelCause::EndPortal
+                } else {
+                    TravelCause::NetherPortal
+                };
+                if !self.admit_portal_destination(trip.conn, gate, trip.source, position, cause) {
+                    if let Some(host) = self.lan.as_mut() {
+                        host.play.entry(trip.conn).or_default().portal.cooldown = 10;
+                    }
+                    continue;
+                }
+                if self
+                    .lan
+                    .as_ref()
+                    .and_then(|h| h.hub.guests.connection_index(trip.conn))
+                    != Some(i)
+                {
+                    continue;
+                }
+                if portal {
+                    let defer = self.defers_command_tree();
+                    let ctx = server_ctx!(self);
+                    let Some(host) = self.lan.as_mut() else {
+                        return;
+                    };
+                    let entity = host.hub.guests[i].entity_id;
+                    drop_hook(host, trip.conn);
+                    let at = [position.x, position.y, position.z];
+                    host.hub
+                        .change_level_with(i, at, yaw, pitch, true, PLAYER_DELAY, &ctx, !defer);
+                    if defer {
+                        self.send_tree_with_fresh_nodes(trip.conn);
+                    }
+                    self.bind_player_attachments(trip.conn, false);
+                    self.as_guest(trip.conn, |game| {
+                        game.trigger_dimension(trip.source, trip.dim, gate.position);
+                        if trip.source != trip.dim {
+                            game.stop_active_item_use();
+                        }
+                    });
+                    let along = Along {
+                        to: trip.dim,
+                        at: Some(at),
+                        rotation: None,
+                        portal: Some(spectators::Portal {
+                            leader: spectators::With::Player(trip.conn),
+                            end: trip.end,
+                            plan: trip.plan,
+                        }),
+                    };
+                    self.teleport_spectators(entity, &along);
+                    if let Some(vehicle) = trip.vehicle {
+                        self.teleport_spectators_of(&self.passenger_tree(vehicle), &along);
+                    }
+                    if self
+                        .lan
+                        .as_ref()
+                        .and_then(|h| h.hub.guests.connection_index(trip.conn))
+                        != Some(i)
+                    {
+                        continue;
+                    }
+                }
+            }
             if let Some(vehicle) = trip.vehicle {
                 self.arrive_vehicle(trip.source, vehicle, position, yaw);
             }
@@ -2083,6 +2276,11 @@ impl Game<'_> {
                     to: at,
                     dimension: trip.dim.id(),
                     cause,
+                });
+            }
+            if trip.cause.is_some() && self.player_position_listened() {
+                self.as_guest(trip.conn, |game| {
+                    game.notify_player_position(uuid, (trip.source, origin), (trip.dim, at));
                 });
             }
             self.tell_mods_changed_dimension(trip.conn, trip.left, trip.dim);
@@ -2182,9 +2380,13 @@ impl Game<'_> {
             // In place when it is their turn already (as_guest finds them swapped in).
             if self.lan_acting == Some(conn) {
                 self.teleported_because(uuid, &name, from, to, &dimension, "command");
+                let level = Dim::from_id(&dimension);
+                self.notify_player_position(uuid, (level, from), (level, to));
             } else {
                 self.as_guest(conn, |g| {
                     g.teleported_because(uuid, &name, from, to, &dimension, "command");
+                    let level = Dim::from_id(&dimension);
+                    g.notify_player_position(uuid, (level, from), (level, to));
                 });
             }
         }
@@ -2375,6 +2577,7 @@ impl Game<'_> {
                     "command"
                 };
                 g.teleported_because(uuid, &name, origin, t.at, t.dim.id(), cause);
+                g.notify_player_position(uuid, (source, origin), (t.dim, t.at));
                 // A pearl hurts its owner after the move, in the level arrived
                 // in (`ThrownEnderpearl.onHit` hurts the returned player).
                 if let Some((damage_type, amount)) = t.hurt {
@@ -2406,6 +2609,7 @@ impl Game<'_> {
                 origin,
                 cause: None,
                 with: None,
+                gate: None,
                 gateway_warned: false,
             });
             if let Err(e) = self.enter_level(place) {

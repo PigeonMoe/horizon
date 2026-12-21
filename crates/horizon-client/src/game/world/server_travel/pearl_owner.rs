@@ -31,6 +31,34 @@ impl Game<'_> {
     pub(in super::super) fn pearl_takes_owner(&mut self, to: Vec3, damage: f32) {
         let owner = OWNER_LEVEL.with(Cell::get);
         let away = owner.filter(|level| *level != self.dim);
+        if let Some(level) = away {
+            if self.native_authoritative()
+                && mod_api::__private::listened(mod_api::HookId::PlayerTeleportPre)
+            {
+                let Some(player) = self.player.as_ref() else {
+                    return;
+                };
+                let (from, id) = (player.position, player.entity_id);
+                let uuid = self.acting_uuid();
+                let destination = self.dim;
+                if !self.player_teleport_allowed(
+                    horizon_client::lan::playerdata::ints_uuid(uuid),
+                    (level, [from.x, from.y, from.z]),
+                    (destination, [to.x, to.y, to.z]),
+                    "ender_pearl",
+                ) || self.dim != destination
+                    || self.acting_uuid() != uuid
+                    || self
+                        .player
+                        .as_ref()
+                        .is_none_or(|body| body.entity_id != id || body.position != from)
+                {
+                    return;
+                }
+            }
+        } else if !self.current_player_teleport_allowed(to, "ender_pearl") {
+            return;
+        }
         if let (Some(conn), Some(owner)) = (self.lan_acting, away) {
             // Into the pearl's level: a new body there, out of its vehicle and
             // with no fall distance or motion (`run_level_teleports`); the
@@ -52,7 +80,9 @@ impl Game<'_> {
                 .player
                 .as_ref()
                 .map(|pl| [pl.position.x, pl.position.y, pl.position.z]);
+            let committed = self.active_teleport_origin();
             crate::game::creatures::section_steps::teleport_player(self, to);
+            self.notify_active_teleport(committed);
             if let Some(origin) = origin {
                 self.acting_teleport_cause(origin, "ender_pearl");
             }

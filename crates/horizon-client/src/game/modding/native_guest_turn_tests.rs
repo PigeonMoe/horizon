@@ -22,18 +22,27 @@ pub(in crate::game) fn with_guests_at(
     root: std::path::PathBuf,
     test: impl FnOnce(&mut super::Game<'_>),
 ) {
+    with_guests_configured(root, |_| (), test);
+}
+
+pub(in crate::game) fn with_guests_configured(
+    root: std::path::PathBuf,
+    configure: impl FnOnce(&mut NetConfig),
+    test: impl FnOnce(&mut super::Game<'_>),
+) {
     super::native_entity_refs::tests::with_game_at(root, |game| {
         let settings = LanSettings {
             port: 0,
             guest_commands: false,
             force_game_mode: false,
         };
-        let net = NetConfig {
+        let mut net = NetConfig {
             listen: false,
             announce: false,
             lod_distance: 0,
             ..NetConfig::lan(0, String::new(), 2)
         };
+        configure(&mut net);
         let config = HubConfig {
             default_game_mode: 0,
             guest_commands: false,
@@ -73,6 +82,26 @@ pub(in crate::game) fn with_guests_at(
             game.lan.as_mut().unwrap().hub.guests.push(guest);
         }
         test(game);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_guest_turn_reports_the_latest_secondary_use_key_before_motion_ticks() {
+    with_guests(|game| {
+        let entity = game.player(12).unwrap().entity();
+        for pressed in [true, false] {
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(12, |guest| guest.sneaking = pressed);
+            assert_eq!(entity.is_shift_key_down(game), Some(pressed));
+            game.as_guest(12, |game| {
+                assert_eq!(entity.is_shift_key_down(game), Some(pressed));
+            })
+            .unwrap();
+        }
     });
 }
 

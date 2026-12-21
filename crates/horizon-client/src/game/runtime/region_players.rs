@@ -153,6 +153,20 @@ impl Game<'_> {
             return false;
         };
         let dim = super::Dim::from_id(&place.dimension);
+        let from = me.position;
+        if !self.player_teleport_allowed(my_uuid, (my_dim, from), (dim, place.position), "spectate")
+            || self
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guest(own))
+                .is_none_or(|guest| {
+                    guest.uuid != my_uuid
+                        || guest.position != from
+                        || guest.dimension != my_dim.id()
+                })
+        {
+            return true;
+        }
         if dim != my_dim
             && !self.server_player_travel_allowed(
                 own,

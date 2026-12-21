@@ -1592,7 +1592,26 @@ impl Game<'_> {
             self.spectate_remote(own, uuid);
             return;
         };
-        if Dim::from_name(host.hub.guests[gi].dimension) != dim {
+        let player = &host.hub.guests[gi];
+        let (player_id, from_dim, from) = (
+            player.uuid,
+            Dim::from_name(player.dimension),
+            player.position,
+        );
+        if !self.player_teleport_allowed(player_id, (from_dim, from), (dim, at), "spectate") {
+            return;
+        }
+        let Some(host) = self.lan.as_mut() else {
+            return;
+        };
+        if host.hub.guests.connection_index(own) != Some(gi)
+            || host.hub.guests[gi].uuid != player_id
+            || host.hub.guests[gi].position != from
+            || Dim::from_name(host.hub.guests[gi].dimension) != from_dim
+        {
+            return;
+        }
+        if from_dim != dim {
             if !self.server_player_travel_allowed(
                 own,
                 dim,
@@ -1631,6 +1650,11 @@ impl Game<'_> {
             dimension: &dimension,
             cause: "spectate",
         });
+        if self.player_position_listened() {
+            self.as_guest(own, |game| {
+                game.notify_player_position(player_id, (from_dim, from), (dim, at));
+            });
+        }
     }
 }
 

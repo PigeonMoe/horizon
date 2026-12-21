@@ -2063,6 +2063,19 @@ pub trait PlayersBackendMut {
         tool: Option<&ItemStack>,
     ) -> bool;
     /// Side: server.
+    /// Teleports a real player to the given coordinates after `player_teleport_pre` (cause
+    /// `mod`) agrees. A cross-level request also checks `entity_travel_to_dimension` and
+    /// queues the regular player level switch. Observe its `player_teleported` event before
+    /// treating an accepted queue entry as an arrival. `rotation` is yaw and pitch in degrees.
+    #[access(WorldOnly)]
+    fn player_teleport_checked(
+        &mut self,
+        player: PlayerRef,
+        dimension: &str,
+        pos: [f64; 3],
+        rotation: Option<[f32; 2]>,
+    ) -> Result<PlayerTeleportStatus, PlayerTeleportError>;
+    /// Side: server.
     /// Whether breaking the block at `pos` as this player would be stopped without changing the
     /// level (`CommonHooks.fireBlockBreak`, asked where `ServerPlayerGameMode.destroyBlock` asks
     /// it). Runs the player's break checks (a held item's `can_destroy_block`,

@@ -2063,6 +2063,7 @@ impl Game<'_> {
         };
         guests.iter().any(|g| g.dimension == dim.id() && g.participates_in_player_simulation())
             || self.has_saved_full_work(dim)
+            || self.awaits_portal_exit_in(dim)
             || self.level_has_residents(dim)
             // A viewer count not yet told to 0 (`tick_mod_container_viewers`).
             || self.mod_container_viewers.keys().any(|(k, _)| *k == dim.id())

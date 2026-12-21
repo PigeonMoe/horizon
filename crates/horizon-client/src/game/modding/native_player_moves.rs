@@ -1,5 +1,5 @@
 //! `player_move`: the game's half of a movement report the hub holds for the mods.
-use super::Game;
+use super::{Dim, Game};
 use horizon_client::lan::hub::Hub;
 
 impl Game<'_> {
@@ -7,7 +7,8 @@ impl Game<'_> {
     pub(in crate::game) fn sync_hub_mod_flags(hub: &mut Hub) {
         hub.mods_loaded = !mod_api::__private::mods().is_empty();
         hub.pong_listened = mod_api::__private::listened(mod_api::HookId::PlayerPong);
-        hub.moves_listened = mod_api::__private::listened(mod_api::HookId::PlayerMove);
+        hub.moves_listened = mod_api::__private::listened(mod_api::HookId::PlayerMove)
+            || mod_api::__private::listened(mod_api::HookId::PlayerPositionCommitted);
         hub.sprint_attempts_listened =
             mod_api::__private::listened(mod_api::HookId::PlayerSprintPre);
         Self::sync_block_change_causes();
@@ -60,7 +61,56 @@ impl Game<'_> {
                     self.border.geometry(),
                 );
             }
-            host.hub.resolve_move(conn, !cancel);
+            let Some((from, to)) = host.hub.resolve_move_and_report(conn, !cancel) else {
+                return;
+            };
+            if self.player_position_listened() && from != to {
+                self.as_guest(conn, |game| {
+                    game.notify_player_position(report.player, (game.dim, from), (game.dim, to));
+                });
+            }
+        }
+    }
+
+    pub(in crate::game) fn player_position_listened(&self) -> bool {
+        self.native_authoritative()
+            && mod_api::__private::listened(mod_api::HookId::PlayerPositionCommitted)
+    }
+
+    pub(in crate::game) fn active_teleport_origin(&self) -> Option<(u128, Dim, [f64; 3])> {
+        if !self.player_position_listened() {
+            return None;
+        }
+        let uuid = self.native_acting_player()?.uuid();
+        let at = self.player.as_ref()?.position;
+        Some((uuid, self.dim, [at.x, at.y, at.z]))
+    }
+
+    pub(in crate::game) fn notify_active_teleport(
+        &mut self,
+        origin: Option<(u128, Dim, [f64; 3])>,
+    ) {
+        let (Some((uuid, dim, from)), Some(player)) = (origin, self.player.as_ref()) else {
+            return;
+        };
+        let at = player.position;
+        self.notify_player_position(uuid, (dim, from), (self.dim, [at.x, at.y, at.z]));
+    }
+
+    pub(in crate::game) fn notify_player_position(
+        &mut self,
+        player: u128,
+        origin: (Dim, [f64; 3]),
+        destination: (Dim, [f64; 3]),
+    ) {
+        if origin != destination && self.player_position_listened() {
+            self.native_player_position_committed(
+                player,
+                origin.0.id(),
+                origin.1,
+                destination.0.id(),
+                destination.1,
+            );
         }
     }
 }

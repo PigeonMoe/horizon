@@ -246,7 +246,11 @@ impl Hub {
             glide_support,
             ..
         } = m;
+        let track = hearing == Hearing::Heard && self.mods_loaded;
         self.guests.update_nameless(i, |g| {
+            if track {
+                let _ = g.record_paper_move(to, [yaw, pitch.clamp(-90.0, 90.0)]);
+            }
             if g.moves.is_empty() {
                 g.moves_from_ground = g.on_ground;
                 g.moves_origin = MoveOrigin {
@@ -387,22 +391,34 @@ impl Hub {
     /// ruling is past [`MOVE_PENDING_TICKS`]) it is dropped and the client corrected. Nothing happens if the player is gone or has no pending
     /// report any more (a disconnect, a teleport or a level change dropped it).
     pub fn resolve_move(&mut self, conn: u32, commit: bool) {
+        let _ = self.resolve_move_and_report(conn, commit);
+    }
+
+    /// Actual displacement of a committed report, including any collision
+    /// correction or concurrent displacement of the guest during the hook.
+    pub fn resolve_move_and_report(
+        &mut self,
+        conn: u32,
+        commit: bool,
+    ) -> Option<([f64; 3], [f64; 3])> {
         let Some(i) = self.guests.iter().position(|g| g.conn == conn) else {
-            return;
+            return None;
         };
         let Some(p) = self.guests.update(i, |g| g.pending_move.take()) else {
-            return;
+            return None;
         };
         if !self.pending_is_current(i, &p) {
-            return;
+            return None;
         }
         // A ruling that comes too late is no ruling: out of time, the report is dropped.
         if !commit || self.move_expired(&p) {
             self.correct_move(i);
-            return;
+            return None;
         }
         let mut events = Vec::new();
+        let before = self.guests[i].position;
         self.commit_move(i, p.report, Hearing::Heard, &mut events);
         self.pending_kicks.extend(events);
+        Some((before, self.guests[i].position))
     }
 }
