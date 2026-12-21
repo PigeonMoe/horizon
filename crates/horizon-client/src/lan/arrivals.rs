@@ -1434,7 +1434,7 @@ mod hub_tests {
         forwarded.string(name);
         forwarded.varint(0);
         let port = hub.lan.port;
-        let login = |mut payload: Option<Vec<u8>>| -> Result<Connection, String> {
+        let login = |mut payload: Option<Vec<u8>>| -> Result<_, String> {
             let mut client =
                 Connection::connect("127.0.0.1", port, Duration::from_secs(5)).unwrap();
             client
@@ -1461,6 +1461,7 @@ mod hub_tests {
                     .encode(),
                 )
                 .unwrap();
+            let mut threshold = None;
             loop {
                 let (id, body) = client.recv().unwrap();
                 match login::Clientbound::decode(id, &body).unwrap() {
@@ -1477,11 +1478,11 @@ mod hub_tests {
                             .unwrap();
                     }
                     login::Clientbound::SetupCompression(packet) => {
-                        client.set_compression(packet.threshold)
+                        threshold = Some(packet.threshold)
                     }
                     login::Clientbound::LoginFinished(packet) => {
                         assert_eq!(packet.profile.uuid, owner);
-                        return Ok(client);
+                        return Ok((client, packet.options, threshold));
                     }
                     login::Clientbound::Disconnect(reason) => return Err(reason.reason_json),
                     _ => panic!("unexpected fixture login packet"),
@@ -1489,7 +1490,7 @@ mod hub_tests {
             }
         };
         assert!(login(None).err().unwrap().contains("behind a proxy"));
-        let mut client = login(Some(forwarded.data.clone())).unwrap();
+        let (mut client, options, threshold) = login(Some(forwarded.data.clone())).unwrap();
         // A renewed expectation during configuration cannot evict the first
         // connection with the same forwarded UUID.
         assert_eq!(
@@ -1502,9 +1503,14 @@ mod hub_tests {
                 .unwrap()
                 .contains("duplicate_login")
         );
-        client
-            .send(&login::Serverbound::LoginAcknowledged(Empty).encode())
-            .unwrap();
+        horizon_protocol::login_client::apply_connection_options(
+            &mut client,
+            options,
+            threshold,
+            None,
+            &login::Serverbound::LoginAcknowledged(Empty).encode(),
+        )
+        .unwrap();
         loop {
             let (id, body) = client.recv().unwrap();
             match cfg::Clientbound::decode(id, &body).unwrap() {

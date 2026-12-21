@@ -27,7 +27,9 @@ impl Hub {
             conns: self
                 .guests
                 .iter()
-                .filter(|g| self.here(g) || (g.held && self.watches(g)))
+                .filter(|g| {
+                    self.here(g) || ((g.held || g.profile_source_parked()) && self.watches(g))
+                })
                 .map(|g| g.conn)
                 .collect(),
             next: 0,
@@ -63,14 +65,19 @@ impl Hub {
                 continue;
             }
             if !self.here(&self.guests[i])
-                && !(self.guests[i].held && self.watches(&self.guests[i]))
+                && !((self.guests[i].held || self.guests[i].profile_source_parked())
+                    && self.watches(&self.guests[i]))
             {
                 pass.next += 1;
                 pass.started = false;
                 pass.movement_held = false;
                 continue;
             }
-            let frozen = self.guests[i].handover.is_some() || self.guests[i].held;
+            // A parked source only watches this level. Drain its transport acknowledgements
+            // and release ingress credits without replaying actions into the frozen profile.
+            let frozen = self.guests[i].handover.is_some()
+                || self.guests[i].held
+                || self.guests[i].profile_source_parked();
             if frozen {
                 self.keep_acknowledgements(i, &mut events);
             }

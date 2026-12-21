@@ -310,7 +310,7 @@ impl Journal {
     /// hand-over. The caller must first settle all mutable state on the game
     /// thread; this does not park a player or perform plugin capture.
     pub fn prepare(&self, handover: &Handover) -> io::Result<Phase> {
-        self.prepare_at(handover, None)
+        self.prepare_at(handover, None, Self::publish)
     }
 
     /// Prepare a new hand-over bound to the coordinator's ownership CAS
@@ -320,13 +320,14 @@ impl Journal {
         handover: &Handover,
         revision: AuthorityRevision,
     ) -> io::Result<Phase> {
-        self.prepare_at(handover, Some(revision))
+        self.prepare_at(handover, Some(revision), Self::publish)
     }
 
     fn prepare_at(
         &self,
         handover: &Handover,
         revision: Option<AuthorityRevision>,
+        publish: impl FnOnce(&Self, &Path, &[u8]) -> io::Result<()>,
     ) -> io::Result<Phase> {
         let bytes = handover.encode(Phase::Pending, revision)?;
         let next = fence(handover.id, &bytes);
@@ -410,7 +411,7 @@ impl Journal {
         } else {
             handover.encode(phase, revision)?
         };
-        if let Err(error) = self.publish(&path, &bytes) {
+        if let Err(error) = publish(self, &path, &bytes) {
             if active.phase.is_none() && active.unpublished.is_none() {
                 active.unpublished = Some(handover.clone());
             }
@@ -895,17 +896,17 @@ mod tests {
         let revision = AuthorityRevision::try_from(u64::from(grant.revision) + 1).unwrap();
         assert!(journal.prepare_versioned(&next, grant.revision).is_err());
         assert_eq!(journal.fenced_handover(owner), None);
-        let temporary = world
-            .path()
-            .join(DIRECTORY)
-            .join(format!(".{owner:032x}.{EXTENSION}.durable-new"));
         let old = fs::read(journal.path(owner)).unwrap();
-        fs::create_dir(&temporary).unwrap();
-        assert!(journal.prepare_versioned(&next, revision).is_err());
+        assert_eq!(
+            journal
+                .prepare_at(&next, Some(revision), fail_publication)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
         assert_eq!(journal.fenced_handover(owner), Some(next.id));
         assert_eq!(fs::read(journal.path(owner)).unwrap(), old);
         assert!(journal.activate_return(&grant.destination, &grant).is_err());
-        fs::remove_dir(temporary).unwrap();
         assert_eq!(
             journal.recover(owner, next.id).unwrap(),
             (Phase::Pending, next.clone())
@@ -980,18 +981,25 @@ mod tests {
         );
     }
 
+    // Inject the failure at publication, after the fence has been installed. The
+    // durable writer now uses a unique temporary sibling for every save.
+    fn fail_publication(_: &Journal, _: &Path, _: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
+
     #[test]
     fn source_handover_failed_publication_stays_fenced_and_can_retry() {
         let world = tempfile::tempdir().unwrap();
         let transfer = handover();
         let revision = AuthorityRevision::try_from(9).unwrap();
         let journal = Journal::open(world.path()).unwrap();
-        // Block the durable writer's temporary sibling before the rename.
-        let directory = world.path().join(DIRECTORY);
-        fs::create_dir(&directory).unwrap();
-        let temporary = directory.join(format!(".{:032x}.{EXTENSION}.durable-new", transfer.owner));
-        fs::create_dir(&temporary).unwrap();
-        assert!(journal.prepare_versioned(&transfer, revision).is_err());
+        assert_eq!(
+            journal
+                .prepare_at(&transfer, Some(revision), fail_publication)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
         assert_eq!(journal.fenced_handover(transfer.owner), Some(transfer.id));
         let other = Handover {
             owner: transfer.owner + 1,
@@ -1005,7 +1013,6 @@ mod tests {
                 .fenced_handover(transfer.owner),
             None
         );
-        fs::remove_dir(temporary).unwrap();
         assert!(journal.recover(transfer.owner, transfer.id + 1).is_err());
         assert_eq!(
             journal.recover(transfer.owner, transfer.id).unwrap(),
