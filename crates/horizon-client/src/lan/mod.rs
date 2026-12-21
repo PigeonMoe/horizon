@@ -52,7 +52,6 @@ pub mod outgoing_watch;
 pub mod packet_counts;
 #[cfg(test)]
 mod payload_bounds_tests;
-pub mod pm_sync_paper;
 pub mod ping_ledger;
 pub mod player_shown;
 pub mod playerdata;

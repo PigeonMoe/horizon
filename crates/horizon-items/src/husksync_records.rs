@@ -13,23 +13,6 @@ use crate::husksync_packed::{PackedSnapshot, UniqueMap};
 const PERSISTENT_DATA: &str = "husksync:persistent_data";
 const ADVANCEMENTS: &str = "husksync:advancements";
 const STATISTICS: &str = "husksync:statistics";
-const REQUIRED: [&str; 10] = [
-    "husksync:inventory",
-    "husksync:ender_chest",
-    PERSISTENT_DATA,
-    "husksync:health",
-    "husksync:experience",
-    "husksync:attributes",
-    "husksync:hunger",
-    ADVANCEMENTS,
-    STATISTICS,
-    "husksync:potion_effects",
-];
-const LOCAL_ONLY: [&str; 3] = [
-    "husksync:location",
-    "husksync:game_mode",
-    "husksync:flight_status",
-];
 
 #[derive(Debug, PartialEq)]
 pub struct HuskPlayerRecords {
@@ -135,7 +118,6 @@ fn vanilla_custom_stat(id: &str) -> &str {
 #[derive(Debug)]
 pub enum RecordsError {
     Missing(&'static str),
-    LocalField(&'static str),
     SizeLimit(&'static str),
     Json(&'static str, serde_json::Error),
     PersistentData,
@@ -147,7 +129,6 @@ impl fmt::Display for RecordsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing(key) => write!(f, "missing HuskSync field {key}"),
-            Self::LocalField(key) => write!(f, "PM-Sync must keep {key} local"),
             Self::SizeLimit(key) => write!(f, "HuskSync field {key} exceeds its size limit"),
             Self::Json(key, error) => write!(f, "invalid HuskSync field {key}: {error}"),
             Self::PersistentData => f.write_str("invalid HuskSync player persistent data"),
@@ -174,22 +155,6 @@ struct Statistics {
 }
 
 impl PackedSnapshot {
-    /// Check the field roster that PM-Sync accepts before its global apply.
-    /// Unknown plugin fields remain in the Packed snapshot.
-    pub fn validate_pm_sync_fields(&self) -> Result<(), RecordsError> {
-        for field in REQUIRED {
-            if !self.data().contains_key(field) {
-                return Err(RecordsError::Missing(field));
-            }
-        }
-        for field in LOCAL_ONLY {
-            if self.data().contains_key(field) {
-                return Err(RecordsError::LocalField(field));
-            }
-        }
-        Ok(())
-    }
-
     /// Stage the three fields together. This never edits the original Packed data.
     pub fn player_records(
         &self,

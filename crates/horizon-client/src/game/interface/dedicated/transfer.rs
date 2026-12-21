@@ -17,10 +17,6 @@ use horizon_client::lan::{
 use serde_json::{Value, json};
 use std::time::Instant;
 
-#[path = "transfer_paper.rs"]
-mod paper;
-pub(super) use paper::PendingPaperActivation;
-
 #[path = "transfer_receipt.rs"]
 pub(super) mod receipt;
 
@@ -193,16 +189,10 @@ impl Game<'_> {
     /// (`arrivals::status_request`). A proxy asks it every few seconds, so it writes nothing to
     /// the log.
     pub(super) fn transfer_status(&self) -> Value {
-        let mut status = match self.lan.as_ref() {
+        match self.lan.as_ref() {
             Some(host) => arrivals::status_request(&host.hub, Instant::now()),
             None => json!({ "error": "the server is not open to players" }),
-        };
-        status["paper_sql_authority"] = json!(
-            cfg!(feature = "pm-sync-mysql")
-                && std::env::var_os("HORIZON_PM_SYNC_DATABASE_URL")
-                    .is_some_and(|url| !url.is_empty())
-        );
-        status
+        }
     }
 
     fn run_player_request(&mut self, verb: &str, args: &str) -> Value {
@@ -228,8 +218,6 @@ impl Game<'_> {
                 None => json!({ "error": "the server is not open to players" }),
             },
             "player-profile-resume" => self.resume_profile_owner(args),
-            "player-profile-prepare-paper" => self.prepare_paper_profile(args),
-            "player-profile-import-paper" => self.stage_paper_profile(args),
             "player-drop" => match self.lan.as_mut() {
                 Some(host) => arrivals::drop_request(&mut host.hub, args),
                 None => json!({ "error": "the server is not open to players" }),
@@ -280,33 +268,10 @@ impl Game<'_> {
             Ok(v) => v,
             Err(e) => return json!({ "error": format!("the request is not JSON: {e}") }),
         };
-        self.apply_player_import(uuid, request, false)
-    }
-
-    pub(super) fn apply_player_import(
-        &mut self,
-        uuid: u128,
-        request: Value,
-        projected_paper: bool,
-    ) -> Value {
-        let paper_digest = match (
-            projected_paper,
-            request["record"].get("paper_snapshot_sha256"),
-        ) {
-            (true, claimed) => {
-                let Some(digest) = claimed
-                    .and_then(Value::as_str)
-                    .and_then(receipt::parse_digest)
-                else {
-                    return json!({ "error": "the Paper projection has no snapshot digest" });
-                };
-                Some(digest)
-            }
-            (false, Some(_)) => {
-                return json!({ "error": "Paper data needs the dedicated Paper import" });
-            }
-            (false, None) => None,
-        };
+        // A legacy external snapshot cannot be replayed as a native transfer.
+        if request["record"].get("paper_snapshot_sha256").is_some() {
+            return json!({ "error": "external snapshots are unsupported" });
+        }
         let Some(host) = self.lan.as_ref() else {
             return json!({ "error": "the server is not open to players" });
         };
@@ -399,14 +364,6 @@ impl Game<'_> {
         let prototypes = self.items().component_defaults.clone();
         let hub = &mut self.lan.as_mut().expect("the server is open").hub;
         let result = match stage {
-            Some(stage) if projected_paper => import::import_projected_paper_player(
-                hub,
-                &self.motion.attributes,
-                &prototypes,
-                uuid,
-                &request,
-                stage,
-            ),
             Some(stage) => import::import_player_with_profiles(
                 hub,
                 &self.motion.attributes,
@@ -430,12 +387,11 @@ impl Game<'_> {
                     strict
                         .as_ref()
                         .map(|binding| {
-                            let mut received = receipt::Receipt::new(
+                            let received = receipt::Receipt::new(
                                 binding.clone(),
                                 done.announce,
                                 done.recentered,
                             );
-                            received.paper_snapshot_sha256 = paper_digest;
                             receipt::set_staged(guest, &received)
                         })
                         .transpose()
@@ -463,9 +419,6 @@ impl Game<'_> {
                         });
                         if let Some(binding) = strict {
                             binding.add_to_reply(&mut reply);
-                        }
-                        if let Some(digest) = paper_digest {
-                            reply["paper_snapshot_sha256"] = json!(receipt::digest_hex(digest));
                         }
                         reply
                     }
@@ -553,25 +506,18 @@ impl Game<'_> {
             Ok(binding) => binding,
             Err(error) => return json!({ "error": error }),
         };
-        self.confirm_bound_profile_arrival(&binding, None)
+        self.confirm_bound_profile_arrival(&binding)
     }
 
-    fn confirm_bound_profile_arrival(
-        &mut self,
-        binding: &receipt::Binding,
-        paper_digest: Option<[u8; 32]>,
-    ) -> Value {
+    fn confirm_bound_profile_arrival(&mut self, binding: &receipt::Binding) -> Value {
         let host = self.lan.as_ref().expect("the server is open");
         let transfers = host.hub.transfers.as_ref().expect("transfers are enabled");
         let (owner, id) = (binding.owner, binding.handover);
         match receipt::lookup(&self.world_root, binding) {
             Ok(Some(committed)) => {
                 let placed = host.hub.placed_arrival(owner, id).is_some();
-                if committed.paper_snapshot_sha256 != paper_digest {
-                    if paper_digest.is_some() {
-                        return json!({ "error": "the Paper snapshot differs from its durable arrival receipt" });
-                    }
-                    return committed.commit_reply(placed, true);
+                if committed.paper_snapshot_sha256.is_some() {
+                    return json!({ "error": "cannot activate a legacy external receipt" });
                 }
                 let returning = host
                     .hub
@@ -606,8 +552,8 @@ impl Game<'_> {
             }
             Err(error) => return json!({ "error": error }),
         };
-        if staged.paper_snapshot_sha256 != paper_digest {
-            return json!({ "error": "Paper placement requires its current PM-Sync claim" });
+        if staged.paper_snapshot_sha256.is_some() {
+            return json!({ "error": "cannot activate a legacy external receipt" });
         }
         if host
             .hub
@@ -726,7 +672,7 @@ impl Game<'_> {
             if authorization.retired.owner != owner {
                 return Err("the resume authorization belongs to a different owner".into());
             }
-            let retried = self.resume_committed_profile(&authorization, None)?;
+            let retried = self.resume_committed_profile(&authorization)?;
             Ok(json!({
                 "ok": true,
                 "placed": true,
@@ -742,7 +688,6 @@ impl Game<'_> {
     fn resume_committed_profile(
         &mut self,
         authorization: &ReturnAuthorization,
-        paper_digest: Option<[u8; 32]>,
     ) -> Result<bool, String> {
         let (owner, id) = (authorization.retired.owner, authorization.handover);
         let hub = &self.lan.as_ref().expect("the server is open").hub;
@@ -771,8 +716,8 @@ impl Game<'_> {
         let (_, tag) = CurrentReturn::read_matching_player(&self.world_root, authorization)
             .map_err(|error| error.to_string())?
             .ok_or("the current player file does not confirm this return")?;
-        if receipt::paper_digest(&tag, id)? != paper_digest {
-            return Err("Paper resumption requires its current PM-Sync claim".into());
+        if receipt::paper_digest(&tag, id)?.is_some() {
+            return Err("cannot activate a legacy external receipt".into());
         }
         self.verify_committed_profiles(owner, id, &tag)?;
         self.restore_held_profile(owner, id, tag)?;
@@ -945,7 +890,9 @@ mod tests {
 
     #[test]
     fn versioned_receipt_binds_exact_return_in_current_player_file() {
-        use horizon_client::lan::{Joined, PlayerSender, guest::Guest, source_handover::RetiredAnchor};
+        use horizon_client::lan::{
+            Joined, PlayerSender, guest::Guest, source_handover::RetiredAnchor,
+        };
         use horizon_core::identifier::Identifier;
         use horizon_protocol::packets::configuration::ClientInformation;
         use std::sync::{Arc, mpsc};

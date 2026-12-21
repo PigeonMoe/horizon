@@ -1,5 +1,4 @@
-//! HuskSync v5 Bukkit snapshots. PM-Sync carries these bytes inside its SQL
-//! envelope. The snapshot's own ID and metadata do not establish SQL ownership.
+//! HuskSync v5 Bukkit snapshots for offline data conversion.
 
 use std::{collections::BTreeMap, fmt, io, marker::PhantomData};
 

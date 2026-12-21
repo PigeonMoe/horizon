@@ -5,8 +5,7 @@ use horizon_items::{
     },
 };
 
-// Original Bukkit HuskSync 4.0.0 Packed fixture, emitted by the Java oracle
-// in tools/fixtures/pm-sync/SnapshotInventoryOracle.java.
+// Original Bukkit HuskSync 4.0.0 Packed fixture, emitted by the Java oracle.
 const JAVA_SNAPPY: &[u8] = include_bytes!("fixtures/husksync/husk-26.2.snappy");
 const JAVA_JSON: &str = include_str!("fixtures/husksync/husk-26.2.json");
 const PAPER: BukkitMinecraftVersion = BukkitMinecraftVersion::V26_2;

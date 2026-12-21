@@ -19,7 +19,7 @@ pub const AUTHORITY_KEY: &str = "HorizonTransferAuthority";
 const RECEIPTS: &str = "HorizonArrivalReceipts";
 const MAX_MARKER_BYTES: usize = 4 << 10;
 
-/// Positive revision from an ownership CAS, within PM-Sync's SQL BIGINT range.
+/// Positive revision from an ownership CAS, within a signed 64-bit range.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(try_from = "u64", into = "u64")]
 pub struct AuthorityRevision(u64);

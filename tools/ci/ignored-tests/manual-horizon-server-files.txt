@@ -1,4 +1,0 @@
-# MySQL interoperability checks use a disposable Java SqlSnapshotStore database.
-horizon-server-files java_lease_moves_once_with_conflict_and_transaction_failure_recovery by-hand manual # --features pm-sync-mysql --test pm_sync_store; requires isolated MariaDB seeded by the original Java SqlSnapshotStore (PIGEON_PM_SYNC_TEST_DATABASE_URL)
-horizon-server-files native_checkpoint_and_release_leave_the_exact_snapshot_for_paper by-hand manual # --features pm-sync-mysql --test pm_sync_store; requires an empty checkpoint schema created by the original Java SqlSnapshotStore (PIGEON_PM_SYNC_TEST_DATABASE_URL)
-horizon-server-files paper_release_can_only_be_claimed_by_one_exact_route by-hand manual # --features pm-sync-mysql --test pm_sync_store; requires a released snapshot seeded by the original Java SqlSnapshotStore (PIGEON_PM_SYNC_TEST_DATABASE_URL)

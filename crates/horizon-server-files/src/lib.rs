@@ -15,10 +15,6 @@ pub mod local_zone;
 pub mod mob_spawning;
 pub mod mod_http;
 pub mod old_users;
-pub mod pm_sync_envelope;
-pub mod pm_sync_spool;
-#[cfg(feature = "pm-sync-mysql")]
-pub mod pm_sync_store;
 pub mod private_file;
 pub mod profiles;
 pub mod properties;

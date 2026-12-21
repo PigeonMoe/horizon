@@ -27,7 +27,6 @@ horizon-client game::creatures::chorus_projectile_drop_tests::a_guests_flaming_a
 horizon-client game::creatures::frame_projectile_tests::a_normal_arrow_reports_only_real_damage_hanging_break_and_swept_portal_contact lib daily resources
 horizon-client game::creatures::mob_pearl_hook_tests::footwear_checks_current_gear_before_farmland_and_pearls_write lib daily resources
 horizon-client game::creatures::mob_pearl_hook_tests::gliding_impact_wears_the_real_head_slot_and_only_protects_that_glide lib daily resources
-horizon-client game::dedicated::transfer::paper::tests::paper_snapshot_prepares_then_stages_and_commits_with_an_exact_receipt lib daily resources
 horizon-client game::dedicated::transfer::resume_tests::reopened_current_owner_requires_trusted_resume_and_loads_latest_local_player lib daily resources
 horizon-client game::dedicated::transfer::tests::expected_transfer_profile_checks_current_connection_owner_and_schema lib daily resources
 horizon-client game::dedicated::transfer::tests::required_profiles_neither_stage_nor_acknowledge_a_profile_free_commit lib daily resources

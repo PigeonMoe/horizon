@@ -15,7 +15,7 @@ pub const EXPERIENCE_KEY: &str = "husksync:experience";
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 pub struct HuskHealth {
     /// The inner Husk value. Applying it needs the destination's effective
-    /// maximum, and PM-Sync's envelope can carry a separate health value.
+    /// maximum, and a separate health value may be available.
     #[serde(deserialize_with = "java_double")]
     pub health: f64,
     /// HuskSync uses the destination maximum for a nonpositive scale.
@@ -92,7 +92,7 @@ impl PackedSnapshot {
         self.vital_field(EXPERIENCE_KEY)
     }
 
-    /// Stage all three required PM-Sync fields before changing any player
+    /// Stage all three required health, hunger and experience fields before changing any player
     /// state. Bukkit HuskSync writes total XP and level before checking
     /// progress, so applying the fields as they are read could leave a partial result.
     pub fn startup_vitals(&self) -> Result<HuskVitals, VitalsError> {

@@ -13,7 +13,6 @@ fn state(lists: Arc<Mutex<Lists>>) -> ServerState {
     ServerState {
         lists,
         console,
-        paper_activation: None,
         empty_ticks: 0,
         empty_since: None,
         given_back: 0,

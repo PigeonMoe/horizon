@@ -218,6 +218,7 @@ pub(super) struct Receipt {
     announced: bool,
     recentered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Read-only marker. Legacy receipts must never authorize a native hand-over.
     pub paper_snapshot_sha256: Option<[u8; 32]>,
 }
 
@@ -367,9 +368,6 @@ pub(super) fn append_receipt(
         .map(|authorization| authorization.marker(&encoded))
         .transpose()
         .map_err(|error| error.to_string())?;
-    let paper_authority =
-        (returning.is_none() && receipt.version == 2 && receipt.paper_snapshot_sha256.is_some())
-            .then(|| Tag::ByteArray(Sha256::digest(&encoded).to_vec()));
     if history
         .entries
         .insert(
@@ -387,9 +385,6 @@ pub(super) fn append_receipt(
     root.insert(RECEIPTS.into(), Tag::Compound(history.entries));
     if let Some(authority) = authority {
         root.insert(AUTHORITY_KEY.into(), authority);
-    }
-    if let Some(authority) = paper_authority {
-        root.insert(PAPER_AUTHORITY_KEY.into(), authority);
     }
     Ok(previous)
 }
@@ -439,70 +434,6 @@ fn player_directory(world: &Path) -> Result<Option<Dir>, String> {
         return Ok(None);
     };
     child(&players, "data")
-}
-
-/// A current Paper receipt read from the canonical player file. The caller
-/// must still verify that every current required sidecar uses its generation.
-pub(super) struct CurrentPaperArrival {
-    pub receipt: Receipt,
-    pub player: Tag,
-}
-
-impl CurrentPaperArrival {
-    pub(super) fn read(
-        world: &Path,
-        binding: &Binding,
-        paper_digest: [u8; 32],
-    ) -> Result<Self, String> {
-        let directory =
-            player_directory(world)?.ok_or("the current Paper player file is missing")?;
-        let name = format!(
-            "{}.dat",
-            horizon_protocol::crypto::uuid_string(binding.owner)
-        );
-        let (player, file) = read_player_file(&directory, &name)?
-            .ok_or("the current Paper player file is missing")?;
-        if !matches!(player.get("UUID"), Some(Tag::IntArray(ints)) if ints.as_slice() == horizon_client::lan::playerdata::uuid_ints(binding.owner))
-            || player.get(AUTHORITY_KEY).is_some()
-            || player.get(STAGED).is_some()
-        {
-            return Err("the current player file cannot authorize this Paper arrival".into());
-        }
-        let id = arrivals::handover_text(binding.handover);
-        let encoded = player
-            .get(RECEIPTS)
-            .and_then(|entries| entries.get(&id))
-            .ok_or("the current player file does not contain this Paper arrival")?;
-        let receipt = decode(encoded)?;
-        if receipt.version != 2
-            || &receipt.binding != binding
-            || receipt.paper_snapshot_sha256 != Some(paper_digest)
-        {
-            return Err("the current player file differs from the Paper arrival receipt".into());
-        }
-        // Older Paper commits have only the exact receipt and the current profile generations.
-        // All their sidecars are checked by the same caller before any gameplay is enabled.
-        if let Some(marker) = player.get(PAPER_AUTHORITY_KEY) {
-            let Tag::ByteArray(bytes) = encoded else {
-                unreachable!("receipt was decoded")
-            };
-            if !matches!(marker, Tag::ByteArray(marker) if marker.as_slice() == Sha256::digest(bytes).as_slice())
-            {
-                return Err("a different Paper arrival owns the current player file".into());
-            }
-        }
-        #[cfg(unix)]
-        {
-            file.sync_all().map_err(|error| error.to_string())?;
-            directory
-                .open(".")
-                .and_then(|dir| dir.sync_all())
-                .map_err(|error| error.to_string())?;
-        }
-        #[cfg(not(unix))]
-        drop(file);
-        Ok(Self { receipt, player })
-    }
 }
 
 fn read_history(world: &Path, owner: u128) -> Result<History, String> {
