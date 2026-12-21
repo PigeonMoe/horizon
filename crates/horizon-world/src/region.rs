@@ -154,7 +154,6 @@ impl Disk {
 
     /// Fill `buf` from `offset`, looping over short reads the way
     /// `Read::read_exact` does: `UnexpectedEof` when the file ends first.
-    #[cfg(test)]
     fn read_exact_at(&mut self, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
         while !buf.is_empty() {
             match self.read_at(buf, offset) {
@@ -1115,6 +1114,40 @@ impl RegionFile {
         )
     }
 
+    /// Read authoritative saved data without treating a damaged allocation as
+    /// empty. The regular loader may tolerate an unreadable slot. A plugin
+    /// making a decision about a saved installation must fail closed instead.
+    pub fn read_checked(&mut self, chunk: ChunkPos) -> io::Result<Option<ChunkRecord>> {
+        let i = slot(self.position, chunk)?;
+        if self.has_staged_changes() {
+            return Err(io::Error::other("region write in progress"));
+        }
+        let mut raw = [0; 4];
+        self.file.read_exact_at(&mut raw, (i * 4) as u64)?;
+        // Check the entire header is present, including the timestamp table.
+        self.file.read_exact_at(&mut [0], HEADER as u64 - 1)?;
+        let allocation = u32::from_be_bytes(raw);
+        if allocation != self.offsets[i] {
+            return Err(invalid("saved region slot is invalid or changed"));
+        }
+        if allocation == 0 {
+            return Ok(None);
+        }
+        let start = allocation >> 8;
+        let end = start + (allocation & 255);
+        self.file
+            .read_exact_at(&mut [0], u64::from(end) * SECTOR as u64 - 1)?;
+        if self.offsets.iter().enumerate().any(|(index, other)| {
+            let sector = *other >> 8;
+            index != i && sector < end && sector + (*other & 255) > start
+        }) {
+            return Err(invalid("overlapping saved region slot"));
+        }
+        self.read(chunk)?
+            .map(Some)
+            .ok_or_else(|| invalid("allocated saved chunk is unreadable"))
+    }
+
     pub fn read_nbt(&mut self, chunk: ChunkPos) -> io::Result<Option<NamedTag>> {
         self.read(chunk)?
             .map(|record| record.nbt(Limits::saved()))
@@ -1943,6 +1976,30 @@ mod tests {
                 Err(e) => panic!("no scratch folder: {e}"),
             }
         }
+    }
+
+    #[test]
+    fn saved_block_checked_read_refuses_unreadable_slots_and_accepts_a_real_hole() {
+        let directory = scratch_folder();
+        let path = directory.join("r.0.0.mca");
+        let mut bytes = vec![0; SECTOR * 3];
+        let read = |bytes: &[u8]| {
+            fs::write(&path, bytes).unwrap();
+            RegionFile::open(&path)?.read_checked(ChunkPos::new(0, 0))
+        };
+        assert!(read(&bytes[..SECTOR]).is_err());
+        assert!(read(&bytes).unwrap().is_none());
+        bytes[..4].copy_from_slice(&0x201_u32.to_be_bytes());
+        assert!(read(&bytes).is_err());
+        let start = SECTOR * 2;
+        bytes[start..start + 6].copy_from_slice(&[0, 0, 0, 2, 3, 42]);
+        assert_eq!(read(&bytes).unwrap().unwrap().compressed, [42]);
+        assert!(read(&bytes[..start + 6]).is_err());
+        bytes[start + 4] |= 128;
+        assert!(read(&bytes).is_err());
+        bytes[start + 4] = 3;
+        bytes[4..8].copy_from_slice(&0x201_u32.to_be_bytes());
+        assert!(read(&bytes).is_err());
     }
 
     #[test]

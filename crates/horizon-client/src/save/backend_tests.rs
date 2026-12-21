@@ -562,6 +562,46 @@ fn synchronous_forceload_generates_after_a_native_read_error() {
 }
 
 #[test]
+fn saved_block_native_uses_current_status_and_separates_absence_from_failed_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let backend = Arc::new(MemoryBackend {
+        fail_tag_read: Some((2, 3)),
+        ..Default::default()
+    });
+    let save = SaveDir::with_backend(
+        temp.path().to_owned(),
+        LevelShape::OVERWORLD,
+        backend.clone(),
+    );
+    let pos = ChunkPos::new(-1, 3);
+    let seed = |status: &str| {
+        backend.seed_tag(
+            "region",
+            (-1, 3),
+            NamedTag {
+                name: "".into(),
+                tag: Tag::compound([
+                    ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
+                    ("xPos", Tag::Int(-1)),
+                    ("zPos", Tag::Int(3)),
+                    ("status", string(status)),
+                    ("sections", Tag::List(Vec::new())),
+                ]),
+            },
+        )
+    };
+    assert!(save.read_saved_block_column(pos).unwrap().is_none());
+    seed("minecraft:features");
+    assert!(save.read_saved_block_column(pos).unwrap().is_none());
+    seed("minecraft:full");
+    assert!(save.read_saved_block_column(pos).unwrap().is_some());
+    seed("minecraft:unknown");
+    assert!(save.read_saved_block_column(pos).is_err());
+    assert!(save.read_saved_block_column(ChunkPos::new(2, 3)).is_err());
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn save_dir_routes_chunks_entities_and_poi_through_the_backend() {
     let root = tempfile::tempdir().unwrap();
     let backend = Arc::new(MemoryBackend::default());
