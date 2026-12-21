@@ -373,6 +373,7 @@ fn read_identity(runtime_dir: &Path) -> Result<PrebuiltIdentity, String> {
 fn check_identity(
     id: &PrebuiltIdentity,
     expected_commit: &str,
+    side: sdk::Side,
     toolchain: &Toolchain,
 ) -> Result<(), String> {
     let release_line = format!("release: {}", toolchain.release);
@@ -388,8 +389,15 @@ fn check_identity(
             id.target, toolchain.host
         ));
     }
-    if id.side != "client" {
-        return Err(format!("prebuilt SDK side is {}, expected client", id.side));
+    let expected_side = match side {
+        sdk::Side::Client => "client",
+        sdk::Side::Server => "server",
+    };
+    if id.side != expected_side {
+        return Err(format!(
+            "prebuilt SDK side is {}, expected {expected_side}",
+            id.side
+        ));
     }
     if !id.rustc.lines().any(|line| line.trim() == release_line) {
         return Err(format!(
@@ -415,7 +423,7 @@ pub(crate) struct BuiltNative {
 }
 
 /// Compile the native mod in `dir` against its pinned prebuilt SDK.
-pub(crate) fn build_native(dir: &Path) -> Result<BuiltNative, String> {
+pub(crate) fn build_native(dir: &Path, side: sdk::Side) -> Result<BuiltNative, String> {
     let project = NativeProject::read(dir)?;
     let initial_rust = sdk_fetch::cached_rustc_version(dir);
     let mut toolchain = Toolchain::resolve(initial_rust.as_deref())?;
@@ -423,7 +431,7 @@ pub(crate) fn build_native(dir: &Path) -> Result<BuiltNative, String> {
         &project.commit,
         project.route.inputs(),
         &toolchain.host,
-        sdk::Side::Client,
+        side,
     )?;
     if let Some(want) = slices.rustc_version.as_deref()
         && toolchain.release != want
@@ -431,11 +439,16 @@ pub(crate) fn build_native(dir: &Path) -> Result<BuiltNative, String> {
         toolchain = Toolchain::resolve(Some(want))?;
     }
     let identity = read_identity(&slices.runtime)?;
-    check_identity(&identity, &project.commit, &toolchain)?;
+    check_identity(&identity, &project.commit, side, &toolchain)?;
 
-    let out_dir = dir
+    let mut out_dir = dir
         .join("target/horizon-mod/native")
         .join(&project.commit[..12.min(project.commit.len())]);
+    // A client and a dedicated server can resolve different Cargo features for the
+    // very same revision. Never replace the library the other side might load.
+    if side == sdk::Side::Server {
+        out_dir.push("server");
+    }
     fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     let log_path = out_dir.join("build.log");
 
@@ -1215,7 +1228,7 @@ pub(crate) fn run_native(
     game_override: Option<&str>,
     extra: &[String],
 ) -> Result<(), crate::RunError> {
-    let built = build_native(dir).map_err(crate::RunError::Build)?;
+    let built = build_native(dir, sdk::Side::Client).map_err(crate::RunError::Build)?;
     println!("Built native library {}", built.library_path.display());
     println!("Build log: {}", built.log_path.display());
     jar::stage_for_run(dir, extra, &jar::default_jar_store()).map_err(crate::RunError::Build)?;

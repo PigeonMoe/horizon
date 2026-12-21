@@ -22,6 +22,28 @@ fn write_native_project(dir: &Path, extra_cargo: &str, extra_manifest: &str) {
 }
 
 #[test]
+fn the_pinned_sdk_must_match_the_requested_library_side() {
+    let toolchain = Toolchain {
+        rustc: "rustc".into(),
+        cargo: "cargo".into(),
+        release: "1.99.1".into(),
+        host: "aarch64-apple-darwin".into(),
+    };
+    let mut identity: PrebuiltIdentity = serde_json::from_value(serde_json::json!({
+        "commit": PIN,
+        "target": toolchain.host,
+        "side": "server",
+        "rustc": "release: 1.99.1",
+    }))
+    .unwrap();
+    check_identity(&identity, PIN, sdk::Side::Server, &toolchain).unwrap();
+    assert!(check_identity(&identity, PIN, sdk::Side::Client, &toolchain).is_err());
+    identity.side = "client".into();
+    assert!(check_identity(&identity, PIN, sdk::Side::Server, &toolchain).is_err());
+    check_identity(&identity, PIN, sdk::Side::Client, &toolchain).unwrap();
+}
+
+#[test]
 fn detects_native_vs_content_and_wasm_projects() {
     let tmp = tempfile::tempdir().unwrap();
     // Content project: no Cargo.toml

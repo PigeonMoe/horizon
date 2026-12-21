@@ -10,6 +10,8 @@
 //! - `internals add <path>… [--kind <kind>]`: declare internals from the prebuilt catalog.
 //! - `build`: the `.hmod` in `target/horizon-mod/`, with the mod's `assets/`
 //!   and `data/`; with `--wasm`, a Rust mod built to `mod.wasm` first (`wasm.rs`).
+//!   For native mods, `--server` builds against a dedicated server SDK and `--package-only`
+//!   skips the local library build entirely.
 //! - `wasm-std <out.wasm>`: the standard library member the game ships for wasm mods.
 //! - `run [--game <horizon-client>] [-- <game args>]`: build, then play with
 //!   the mod.
@@ -108,7 +110,7 @@ fn main() -> ExitCode {
         Some("internals") => internals::run(&args[1..]),
         Some("update") => update_command(entry, &args[1..]),
         Some(command) => Err(format!("unknown cargo horizon-mod command `{command}`")),
-        _ => Err("usage: cargo horizon-mod new <path> [--name \"Name\"] [--template content|native|wasm [--horizon <build>]] | update [--horizon <build>] | internals sync [--repo <path>] | internals add <path>… [--kind <kind>] | build [--wasm] | wasm-std <out.wasm> | run [--game <horizon-client>] [-- <game args>] | check [--uses] | check <file> [--kind <kind>] [--key <public key> --signature <file.minisig>] [--json] | hooks <text> [--all] | sdk diff <build> <build> | fits [<file.hmod>] [--build <name>]… | registry build|review|check|list | use-jar <path> [--take <prefix>]...".into()),
+        _ => Err("usage: cargo horizon-mod new <path> [--name \"Name\"] [--template content|native|wasm [--horizon <build>]] | update [--horizon <build>] | internals sync [--repo <path>] | internals add <path>… [--kind <kind>] | build [--wasm | --package-only | --server] | wasm-std <out.wasm> | run [--game <horizon-client>] [-- <game args>] | check [--uses] | check <file> [--kind <kind>] [--key <public key> --signature <file.minisig>] [--json] | hooks <text> [--all] | sdk diff <build> <build> | fits [<file.hmod>] [--build <name>]… | registry build|review|check|list | use-jar <path> [--take <prefix>]...".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -155,8 +157,13 @@ const NEW_SPEC: cli::Spec = cli::Spec {
 
 const BUILD_SPEC: cli::Spec = cli::Spec {
     command: "build",
-    usage: "cargo horizon-mod build [--wasm [--with <path>]...]",
-    flags: &[cli::Flag::bool("--wasm"), cli::Flag::multi("--with")],
+    usage: "cargo horizon-mod build [--wasm [--with <path>]... | --package-only | --server]",
+    flags: &[
+        cli::Flag::bool("--wasm"),
+        cli::Flag::multi("--with"),
+        cli::Flag::bool("--package-only"),
+        cli::Flag::bool("--server"),
+    ],
     positionals: cli::Positionals::NONE,
     passthrough: false,
 };
@@ -194,10 +201,16 @@ const RUN_SPEC: cli::Spec = cli::Spec {
 fn build_command(entry: mod_surface::child::ChildEntry, args: &[String]) -> Result<(), String> {
     let root = Path::new(".");
     let mode = build_options(args)?;
-    let is_wasm = matches!(mode, BuildMode::Wasm(_));
+    let target = match mode {
+        BuildMode::Standard => Some(horizon_mod_package::sdk::Side::Client),
+        BuildMode::Server => Some(horizon_mod_package::sdk::Side::Server),
+        BuildMode::PackageOnly | BuildMode::Wasm(_) => None,
+    };
     build(entry, root, mode)?;
-    if !is_wasm && dev::is_native_project(root)? {
-        let built = dev::build_native(root)?;
+    if let Some(side) = target
+        && dev::is_native_project(root)?
+    {
+        let built = dev::build_native(root, side)?;
         println!("Built native library {}", built.library_path.display());
         println!("Build log: {}", built.log_path.display());
     }
@@ -612,6 +625,8 @@ fn new_code(
 #[derive(Debug)]
 enum BuildMode {
     Standard,
+    Server,
+    PackageOnly,
     Wasm(Vec<PathBuf>),
 }
 
@@ -621,6 +636,18 @@ fn build_options(args: &[String]) -> Result<BuildMode, String> {
     let with: Vec<PathBuf> = parsed.values("--with").iter().map(PathBuf::from).collect();
     if !is_wasm && !with.is_empty() {
         return Err("`--with` requires `--wasm` in `cargo horizon-mod build`".into());
+    }
+    if parsed.has("--server") {
+        if is_wasm || parsed.has("--package-only") {
+            return Err("`--server` requires a native build and cannot be combined with `--wasm` or `--package-only`".into());
+        }
+        return Ok(BuildMode::Server);
+    }
+    if parsed.has("--package-only") {
+        if is_wasm {
+            return Err("`--package-only` and `--wasm` cannot be combined".into());
+        }
+        return Ok(BuildMode::PackageOnly);
     }
     if is_wasm {
         Ok(BuildMode::Wasm(with))
@@ -749,13 +776,22 @@ fn build(
     mode: BuildMode,
 ) -> Result<(), String> {
     let manifest = read_manifest(root)?;
+    if matches!(mode, BuildMode::Server)
+        && (manifest.native.is_none()
+            || manifest.side == horizon_mod_package::manifest::Side::Client)
+    {
+        return Err("`--server` requires a native mod for the server or both sides".into());
+    }
+    if matches!(mode, BuildMode::PackageOnly) && manifest.native.is_none() {
+        return Err("`--package-only` requires a native mod".into());
+    }
     let output = PackageOutput::prepare(root, &manifest)?;
     match mode {
         BuildMode::Wasm(additional) => {
             fetched(root)?;
             wasm::build(root, &additional)?;
         }
-        BuildMode::Standard => {
+        BuildMode::Standard | BuildMode::Server | BuildMode::PackageOnly => {
             if code_project(root) {
                 fetched(root)?;
             }
@@ -1002,6 +1038,28 @@ fn run(args: &[String]) -> Result<(), RunError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_package_only_is_explicit_and_excludes_wasm_flags() {
+        assert!(matches!(
+            build_options(&["--server".into()]).unwrap(),
+            BuildMode::Server
+        ));
+        assert!(matches!(build_options(&[]).unwrap(), BuildMode::Standard));
+        assert!(matches!(
+            build_options(&["--package-only".into()]).unwrap(),
+            BuildMode::PackageOnly
+        ));
+        for args in [
+            vec!["--server".into(), "--wasm".into()],
+            vec!["--package-only".into(), "--server".into()],
+            vec!["--wasm".into(), "--package-only".into()],
+            vec!["--package-only".into(), "--with".into(), "another".into()],
+            vec!["--package-only".into(), "--package-only".into()],
+        ] {
+            assert!(build_options(&args).is_err());
+        }
+    }
 
     #[test]
     fn native_package_check_keeps_the_json_output_contract() {
