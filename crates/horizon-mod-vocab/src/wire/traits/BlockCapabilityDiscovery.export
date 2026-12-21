@@ -1,0 +1,1 @@
+A block or block entity provider exports its read-only offers callback alongside the acquisition handler. Both cross the WASM boundary as owned resources.

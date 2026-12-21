@@ -74,3 +74,8 @@ required-features = ["listener-fixture"]
 name = "main_stack_probe"
 harness = false
 required-features = ["runtime-fixture"]
+
+[[test]]
+name = "pigeon_slimefun"
+harness = false
+required-features = ["runtime-fixture"]
