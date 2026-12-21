@@ -328,6 +328,9 @@ pub fn piglin_pickups<L: PiglinLevel + ?Sized>(l: &mut L) {
         // Nuggets come whole, anything else one at a time.
         let (taken_item, id) = (e.clone(), p.mobs[i].id);
         let item = e.stack.item.clone();
+        if !l.allows_piglin_pickup(id, &taken_item.stack) {
+            continue;
+        }
         l.take(id, taken_item.clone());
         // LivingEntity.onItemPickup, before PiglinAi.pickUpItem splits the stack.
         l.on_item_pickup(i, &taken_item);

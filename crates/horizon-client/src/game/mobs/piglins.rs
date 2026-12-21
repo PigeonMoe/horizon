@@ -275,6 +275,11 @@ impl Game<'_> {
     }
     /// `BehaviorUtils.throwItem`: toss a stack from a piglin toward `target_pos`.
     fn piglin_throw(&mut self, index: usize, target_pos: [f64; 3], stack: ItemStack) {
+        let mut replacement = None;
+        if mod_api::__private::listened(mod_api::HookId::PiglinThrowItem) {
+            self.native_piglin_throw_item(self.mobs[index].id, &stack, &mut replacement);
+        }
+        let stack = replacement.unwrap_or(stack);
         horizon_gameplay::piglins::piglin_throw(self, index, target_pos, stack);
     }
     /// `PiglinAi.isWearingSafeArmor` for the acting player: a stack in an armour
@@ -607,6 +612,14 @@ impl PiglinLevel for Game<'_> {
     fn piglin_keep(&mut self, index: usize, stack: ItemStack) {
         Game::piglin_keep(self, index, stack);
     }
+    fn allows_piglin_pickup(&self, piglin: u32, stack: &ItemStack) -> bool {
+        let mut cancel = false;
+        if mod_api::__private::listened(mod_api::HookId::PiglinPickupPre) {
+            self.native_piglin_pickup_pre(piglin, stack, &mut cancel);
+        }
+        !cancel
+    }
+
     fn piglin_throw(&mut self, index: usize, target_pos: [f64; 3], stack: ItemStack) {
         Game::piglin_throw(self, index, target_pos, stack);
     }

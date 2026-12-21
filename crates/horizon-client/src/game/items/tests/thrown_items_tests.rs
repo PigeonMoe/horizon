@@ -105,6 +105,7 @@ fn a_death_scatter_takes_the_throwers_random_not_the_levels() {
             entity: 0,
             kind: "minecraft:player",
             player: None,
+            credited_player: None,
             source: None,
             recently_hit: false,
             mint: None,

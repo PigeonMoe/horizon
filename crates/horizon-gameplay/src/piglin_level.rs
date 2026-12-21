@@ -31,6 +31,10 @@ pub trait PiglinLevel: MobLevel {
     fn piglin_equip(&mut self, index: usize, stack: &ItemStack) -> bool;
     fn piglin_stash(&mut self, index: usize, stack: ItemStack);
     fn piglin_keep(&mut self, index: usize, stack: ItemStack);
+    /// Consult the level before the take animation, pickup callback or split.
+    fn allows_piglin_pickup(&self, _piglin: u32, _stack: &ItemStack) -> bool {
+        true
+    }
     fn piglin_throw(&mut self, index: usize, target_pos: [f64; 3], stack: ItemStack);
     fn admire_seen_item(&mut self, index: usize, nearest: Option<f64>, loved: bool);
     fn start_admiring(&mut self, index: usize, stack: ItemStack);

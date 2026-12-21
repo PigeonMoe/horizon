@@ -133,6 +133,7 @@ pub(super) struct DyingDrops<'a> {
     pub(super) kind: &'a str,
     /// The UUID of a dying player.
     pub(super) player: Option<u128>,
+    pub(super) credited_player: Option<u128>,
     /// The killing blow; none when no mod listens.
     pub(super) source: Option<HurtSource<'a>>,
     /// Whether a player hurt it within 100 ticks.
@@ -2294,7 +2295,18 @@ impl Game<'_> {
         dying: &DyingDrops<'_>,
         stacks: Vec<(ItemStack, [f64; 3], i32)>,
         pickup_delay: u32,
+        velocity: impl FnMut(&mut Self) -> Option<[f64; 3]>,
+    ) {
+        self.drop_death_items_with_mob(dying, stacks, pickup_delay, velocity, None);
+    }
+
+    fn drop_death_items_with_mob(
+        &mut self,
+        dying: &DyingDrops<'_>,
+        stacks: Vec<(ItemStack, [f64; 3], i32)>,
+        pickup_delay: u32,
         mut velocity: impl FnMut(&mut Self) -> Option<[f64; 3]>,
+        mob: Option<(&Mob, bool)>,
     ) {
         let Some(source) = &dying.source else {
             for (mut stack, position, age) in stacks {
@@ -2344,6 +2356,7 @@ impl Game<'_> {
                 player: dying.player,
                 source,
                 recently_hit: dying.recently_hit,
+                credited_player: dying.credited_player,
                 drops: &mut snapshots,
                 cancel: &mut cancel,
             });
@@ -2361,12 +2374,40 @@ impl Game<'_> {
         if cancel {
             return;
         }
+        let bonus = mob.map(|(mob, had_chest)| {
+            let position = [mob.position.x, mob.position.y, mob.position.z];
+            let stacks = self.collect_mob_death_bonus_drops(
+                dying.kind,
+                dying.credited_player,
+                mob,
+                had_chest,
+                drops.iter().map(|drop| drop.stack.clone()),
+            );
+            (stacks, position)
+        });
         for mut drop in drops {
             if drop.stack.count > 0 && &*drop.stack.item != "minecraft:air" {
                 if let Some(mint) = &dying.mint {
                     mint.report(self, &mut drop.stack, drop.position);
                 }
                 self.spawn_prepared_drop(drop);
+            }
+        }
+        if let Some((stacks, position)) = bonus {
+            for mut stack in stacks {
+                if stack.count > 0 && &*stack.item != "minecraft:air" {
+                    if let Some(mint) = &dying.mint {
+                        mint.report(self, &mut stack, position);
+                    }
+                    let random = super::spill::prepare_item_random(None);
+                    self.add_item_entity_prepared(
+                        stack,
+                        position,
+                        Some(random.velocity),
+                        10,
+                        Some(random),
+                    );
+                }
             }
         }
     }

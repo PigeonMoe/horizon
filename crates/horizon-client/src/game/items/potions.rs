@@ -39,7 +39,7 @@ use horizon_core::{
 };
 use mod_api::{EffectApplicable, EffectTickChange, EntityRef, LivingRef, PlayerFood};
 
-use self::cloud_tick::{admit, used};
+use self::cloud_tick::used;
 
 /// Per-cloud settings; natural lingering clouds keep their creation defaults.
 pub(super) struct CloudSettings {
@@ -134,8 +134,7 @@ pub(super) const LINGERING_WAIT: i32 = 10;
 const REAPPLICATION_DELAY: i32 = 20;
 /// `AreaEffectCloud.readAdditionalSaveData` for the fields a client cloud keeps:
 /// its position, lifetime, radius and use settings, and the potion it carries.
-/// The custom particle and the owner reference are not modelled on a client
-/// cloud, and the entity id is the caller's (`load_potion_cloud`).
+/// The owner is a saved UUID. A live connection is resolved for each dose.
 pub(super) fn potion_cloud_from_nbt(tag: &Tag) -> Option<(Vec3, Breath)> {
     use horizon_client::save::{float, number, text};
     let at = horizon_client::entity_nbt::position(tag)?;
@@ -206,6 +205,10 @@ pub(super) fn potion_cloud_from_nbt(tag: &Tag) -> Option<(Vec3, Breath)> {
                 custom_particle: tag.get("custom_particle").cloned(),
                 victims: Vec::new(),
                 source: Text::translate("entity.minecraft.area_effect_cloud", &[]),
+                owner_uuid: match tag.get("Owner") {
+                    Some(Tag::IntArray(uuid)) => uuid.as_slice().try_into().ok(),
+                    _ => None,
+                },
                 owner: None,
                 guest: None,
             }),
@@ -216,8 +219,7 @@ pub(super) fn potion_cloud_from_nbt(tag: &Tag) -> Option<(Vec3, Breath)> {
 /// `AreaEffectCloud.addAdditionalSaveData`: the lifetime, radius and use
 /// settings with the effects the cloud applies, as `custom_effects` with the
 /// colour they were drawn in. The client keeps no potion id, so a cloud that
-/// came from a named potion is written effect by effect; the custom particle
-/// and the owner have no counterpart here.
+/// came from a named potion is written effect by effect.
 pub(super) fn potion_cloud_to_nbt(c: &Breath, uuid: [i32; 4], raw: Option<&Tag>) -> Tag {
     use horizon_core::nbt::Compound;
     let Some(potion) = &c.potion else {
@@ -259,6 +261,11 @@ pub(super) fn potion_cloud_to_nbt(c: &Breath, uuid: [i32; 4], raw: Option<&Tag>)
     let Tag::Compound(map) = &mut tag else {
         return tag;
     };
+    if let Some(uuid) = potion.owner_uuid {
+        map.insert("Owner".into(), Tag::IntArray(uuid.to_vec()));
+    } else {
+        map.remove(&"Owner".into());
+    }
     map.insert("Age".into(), Tag::Int(c.age));
     map.insert("Duration".into(), Tag::Int(c.duration));
     map.insert("Radius".into(), Tag::Float(c.radius.to_bits()));
@@ -328,6 +335,9 @@ pub(super) struct PotionCloud {
     /// Who its instant damage names (`indirectMagic(cloud, owner)`): the
     /// thrower, else the cloud.
     source: Text,
+    /// Saved owner reference. The following runtime fields are resolved for
+    /// the current tick before the first dose, including any deferred mob pass.
+    owner_uuid: Option<[i32; 4]>,
     /// `AreaEffectCloud.getOwner`: the thrower (`ThrownLingeringPotion.onHitAsPotion`), whose
     /// kill a mob's death to its instant damage is.
     owner: Option<Who>,
@@ -2292,6 +2302,88 @@ impl Game<'_> {
     /// five-tick doses, with each victim's configured reapplication delay.
     /// The mobs' doses of a cloud a mob joined before (`first_mob`) wait for
     /// its place in the mob loop ([`CloudDoses`]). False once the cloud is gone.
+    fn harmful_potion_source(
+        &self,
+        owner: Option<Who>,
+        guest: Option<u32>,
+        mut effects: impl Iterator<Item = &'static str>,
+    ) -> Option<u128> {
+        if self.native_authoritative()
+            && owner == Some(Who::Player)
+            && mod_api::__private::listened(mod_api::HookId::PlayerHarmfulPotionTarget)
+            && effects.any(|id| {
+                brewing::effect(id)
+                    .is_some_and(|effect| effect.category == brewing::Category::Harmful)
+            })
+        {
+            return self
+                .player_uuid_of(guest)
+                .map(horizon_client::lan::playerdata::ints_uuid);
+        }
+        None
+    }
+
+    fn harmful_potion_target_allowed(
+        &self,
+        player: u128,
+        target: u32,
+        kind: &str,
+        at: Vec3,
+    ) -> bool {
+        let mut cancel = false;
+        self.native_player_harmful_potion_target(
+            player,
+            self.dim.id(),
+            target,
+            kind,
+            [at.x, at.y, at.z],
+            &mut cancel,
+        );
+        !cancel
+    }
+
+    fn cloud_target_allowed(&self, player: u128, victim: Victim) -> bool {
+        match victim {
+            Victim::Player(FightWho::Host) => self.player.as_ref().is_some_and(|target| {
+                self.harmful_potion_target_allowed(
+                    player,
+                    target.entity_id as u32,
+                    "minecraft:player",
+                    target.position,
+                )
+            }),
+            Victim::Player(FightWho::Guest(conn)) => self
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guest(conn))
+                .is_some_and(|target| {
+                    let [x, y, z] = target.position;
+                    self.harmful_potion_target_allowed(
+                        player,
+                        target.entity_id as u32,
+                        "minecraft:player",
+                        Vec3::new(x, y, z),
+                    )
+                }),
+            Victim::Mob(id) => self
+                .mobs
+                .iter()
+                .find(|mob| mob.id == id && mob.alive())
+                .is_some_and(|target| {
+                    self.harmful_potion_target_allowed(player, id, &target.kind.id, target.position)
+                }),
+        }
+    }
+
+    fn cloud_owner(&self, uuid: [i32; 4]) -> Option<(Who, Option<u32>)> {
+        let uuid_value = horizon_client::lan::playerdata::ints_uuid(uuid);
+        let credit = super::combat::PlayerCredit(uuid_value);
+        if let Some(guest) = self.resolve_player_credit(credit) {
+            return Some((Who::Player, guest));
+        }
+        self.mob_by_uuid(uuid).map(|id| (Who::Mob(id), None))
+    }
+
     fn tick_potion_cloud(
         &mut self,
         c: &mut Breath,
@@ -2343,6 +2435,14 @@ impl Game<'_> {
             Vec3::new(c.at[0] - r, c.at[1], c.at[2] - r),
             Vec3::new(c.at[0] + r, c.at[1] + 0.5, c.at[2] + r),
         );
+        let (owner, guest) = potion
+            .owner_uuid
+            .and_then(|uuid| self.cloud_owner(uuid))
+            .map_or((None, None), |(who, guest)| (Some(who), guest));
+        potion.owner = owner;
+        potion.guest = guest;
+        let player_source =
+            self.harmful_potion_source(owner, guest, potion.effects.iter().map(|e| e.0));
         let effects = potion.effects.clone();
         let mut inside = Vec::new();
         // Players are taken like the mobs below: only when at least one of
@@ -2362,6 +2462,7 @@ impl Game<'_> {
             }
         }
         if first_mob.is_some_and(|first| first < c.join)
+            && player_source.is_none()
             && !self.cloud_dose_needs_mods(&potion.effects)
         {
             // A mob joined before this cloud: its mob doses wait for their place in the
@@ -2377,7 +2478,9 @@ impl Game<'_> {
             }
         }
         for (victim, x, z) in inside {
-            if !admit(c, victim, x, z) {
+            if !cloud_tick::admit_if(c, victim, x, z, || {
+                player_source.is_none_or(|player| self.cloud_target_allowed(player, victim))
+            }) {
                 continue;
             }
             let Some(p) = c.potion.as_ref() else {
@@ -2448,6 +2551,7 @@ impl Game<'_> {
                 custom_particle: None,
                 victims: Vec::new(),
                 source: Text::translate("entity.minecraft.area_effect_cloud", &[]),
+                owner_uuid: None,
                 owner: None,
                 guest: None,
             }),
@@ -2737,6 +2841,7 @@ impl Game<'_> {
         age: u32,
         owner: &PotionOwner,
         duration_scale: f64,
+        player_source: Option<u128>,
     ) {
         if self.spectator() {
             return;
@@ -2753,7 +2858,16 @@ impl Game<'_> {
                     p.position.z + w,
                 ),
             );
-            if let Some(d2) = splash_distance_sqr(at, age, bounds) {
+            if let Some(d2) = splash_distance_sqr(at, age, bounds)
+                && player_source.is_none_or(|source| {
+                    self.harmful_potion_target_allowed(
+                        source,
+                        p.entity_id as u32,
+                        "minecraft:player",
+                        p.position,
+                    )
+                })
+            {
                 let intensity = 1.0 - d2.sqrt() / 4.0;
                 for e in effects {
                     let instant = brewing::effect(e.id).is_some_and(|d| d.instant);
@@ -2890,6 +3004,11 @@ impl Game<'_> {
             // stack's `potion_contents` and `potion_duration_scale`.
             let at = mob.unwrap_or(at);
             let id = self.take_entity_id();
+            let owner_uuid = match owner.who() {
+                Some(Who::Player) => self.player_uuid_of(owner.guest),
+                Some(Who::Mob(id)) => Some(self.uuid_for(id)),
+                None => None,
+            };
             self.breath_clouds.push(Breath {
                 attachment_lifetime: Default::default(),
                 join: Default::default(),
@@ -2916,6 +3035,7 @@ impl Game<'_> {
                     source: owner.name.clone().unwrap_or_else(|| {
                         Text::translate("entity.minecraft.area_effect_cloud", &[])
                     }),
+                    owner_uuid,
                     owner: owner.who(),
                     guest: owner.guest,
                 }),
@@ -2931,6 +3051,8 @@ impl Game<'_> {
         // took it: both boxes stand on the same feet, so they differ by at most the
         // larger one's reach, `Guest::body_extent`, which a scale or an `entity_size`
         // listener can make more than the standing 1.8), `splash_on_player` tests exactly.
+        let player_source =
+            self.harmful_potion_source(owner.who(), owner.guest, effects.iter().map(|e| e.id));
         let largest = self.lan.as_ref().map_or(1.8, |host| {
             host.hub
                 .guests
@@ -2948,6 +3070,9 @@ impl Game<'_> {
         for (i, m) in self.mobs.iter().enumerate() {
             if m.alive()
                 && let Some(d2) = splash_distance_sqr(at, age, m.bounds())
+                && player_source.is_none_or(|source| {
+                    self.harmful_potion_target_allowed(source, m.id, &m.kind.id, m.position)
+                })
             {
                 let inverted = undead
                     .get("minecraft:inverted_healing_and_harm")
@@ -2956,7 +3081,7 @@ impl Game<'_> {
             }
         }
         self.for_each_player_meeting(reach, |g| {
-            g.splash_on_player(&effects, at, age, owner, duration_scale)
+            g.splash_on_player(&effects, at, age, owner, duration_scale, player_source)
         });
         for (i, intensity, inverted) in hits {
             for e in &effects {
@@ -3787,17 +3912,30 @@ mod tests {
                 custom_particle: None,
                 victims: Vec::new(),
                 source: Text::translate("entity.minecraft.area_effect_cloud", &[]),
+                owner_uuid: Some([-1, 0, 3, i32::MIN]),
                 owner: None,
                 guest: None,
             }),
         };
         let tag = potion_cloud_to_nbt(&cloud, [1, 2, 3, 4], None);
-        let (at, back) = potion_cloud_from_nbt(&tag).expect("the cloud reads back");
+        let (at, mut back) = potion_cloud_from_nbt(&tag).expect("the cloud reads back");
         assert_eq!(at, Vec3::new(1.5, 64.0, -2.5), "the position");
         assert_eq!(back.motion, [0.6, 0.0, 0.0], "the motion");
         assert_eq!((back.age, back.duration), (12, 400));
         assert!((back.radius - 3.5).abs() < 1.0e-6, "{}", back.radius);
+        let victim = Victim::Mob(42);
+        assert!(!cloud_tick::admit_if(&mut back, victim, 1.5, -2.5, || {
+            false
+        }));
+        assert!(back.potion.as_ref().unwrap().victims.is_empty());
+        assert_eq!((back.radius, back.duration), (3.5, 400));
+        assert!(cloud_tick::admit_if(&mut back, victim, 1.5, -2.5, || true));
+        assert!(!cloud_tick::admit_if(&mut back, victim, 1.5, -2.5, || {
+            panic!("the reapplication timer must run before the hook")
+        }));
         let potion = back.potion.expect("a potion cloud");
+        assert_eq!(potion.owner_uuid, Some([-1, 0, 3, i32::MIN]));
+        assert_eq!(potion.victims[0].1, 37);
         assert_eq!(
             (
                 potion.settings.wait_time,
@@ -4149,6 +4287,7 @@ mod tests {
                 custom_particle: None,
                 victims: Vec::new(),
                 source: Text::empty(),
+                owner_uuid: None,
                 owner: None,
                 guest: None,
             }),

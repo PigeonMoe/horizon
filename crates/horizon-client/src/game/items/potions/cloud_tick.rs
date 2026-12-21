@@ -48,12 +48,24 @@ pub(in crate::game) struct CloudDoses {
 /// `AreaEffectCloud.serverTick` for an entity in its box: one already a
 /// victim or out of the radius is passed over; any other becomes a victim.
 pub(super) fn admit(c: &mut Breath, victim: Victim, x: f64, z: f64) -> bool {
+    admit_if(c, victim, x, z, || true)
+}
+
+/// A veto must not consume the reapplication window or shrink the cloud.
+pub(super) fn admit_if(
+    c: &mut Breath,
+    victim: Victim,
+    x: f64,
+    z: f64,
+    allowed: impl FnOnce() -> bool,
+) -> bool {
     let (dx, dz) = (x - c.at[0], z - c.at[2]);
     let Some(potion) = c.potion.as_mut() else {
         return false;
     };
     if potion.victims.iter().any(|(v, _)| *v == victim)
         || dx * dx + dz * dz > f64::from(c.radius * c.radius)
+        || !allowed()
     {
         return false;
     }

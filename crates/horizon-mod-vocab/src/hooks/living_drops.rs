@@ -17,7 +17,9 @@ pub trait Hooks {
     /// stacks don't drop. `source` is the killing blow (`causing` and `direct`
     /// entity ids, 0 when none or not known) and `recently_hit` is whether a
     /// player hurt it within 100 ticks, which is what lets a mob drop its
-    /// equipment. An armor stand fires it from `brokenByAnything` with an
+    /// equipment. `credited_player` is the resolved player UUID from a mob's
+    /// or player's kill credit. It can be present when the killing blow has no attacker.
+    /// An armor stand fires it from `brokenByAnything` with an
     /// empty list (its stand item and its equipment pop outside the list, as
     /// in vanilla). Experience orbs are not in the list
     /// (`living_experience_drop`); a spectator, who drops nothing,
@@ -30,6 +32,7 @@ pub trait Hooks {
         contract = "cancel",
         out = "cancel",
         neoforge = "LivingDropsEvent",
+        version = 2,
         cancellable = true
     )]
     fn living_drops(
@@ -38,9 +41,26 @@ pub trait Hooks {
         player: Option<u128>,
         source: &HurtSource<'_>,
         recently_hit: bool,
+        credited_player: Option<u128>,
         drops: &mut Vec<ItemDrop>,
         cancel: &mut bool,
     );
+    /// A mob's whole drop list survived `living_drops` and is about to spawn.
+    /// Append new mob death stacks to `bonus_drops`. They spawn at the mob's
+    /// feet with default pickup delay and independent item-entity motion.
+    /// `credited_player` is the remembered killing player. `can_pick_up_loot`
+    /// and `protected_drops` are the dying mob's state after rolling its equipment
+    /// drops. The latter includes the remaining hand and armor stacks and a
+    /// chested equine's attached chest and storage contents.
+    /// The event does not run for players, armor stands or canceled drop lists.
+    #[hook(
+        side = "server",
+        contract = "collect",
+        out = "bonus_drops",
+        paper = "EntityDeathEvent (collected mob drops and corpse state)",
+        target = "horizon_client::game::native_hooks::living_drops::Game<'_>::native_mob_death_bonus_drops"
+    )]
+    fn mob_death_bonus_drops();
     /// A dying mob `entity` of `kind` is about to roll its drop chance for
     /// the item `stack` in `slot` (`Mob.dropCustomDeathLoot`, NeoForge's
     /// `GetEquipmentDropChanceEvent`). `original_chance` is
