@@ -62,6 +62,28 @@ python3 tools/pigeonmoe_bundle.py --sdk "$WORK/server-sdk" \
 (cd "$WORK/candidate" && shasum -a 256 -c SHA256SUMS)
 ```
 
+## 打包独立认证服务
+
+在同一主机取得与目标架构一致的 PigeonAuth 0.1.4 源码。将 `PIGEONAUTH` 设置为本地 PigeonAuth 仓库的绝对路径。下面的命令生成新的候选目录，面板只监听本机，游戏端口 25567、面板端口 18133。不会读取现网密钥、下载游戏或改动其他实例。
+
+```sh
+cd "$HORIZON"
+cargo build --release --locked --manifest-path "$PIGEONAUTH/Cargo.toml" --target-dir "$WORK/auth-target"
+python3 tools/pigeonmoe_bundle.py --sdk "$WORK/server-sdk" \
+  --slimefun "$SLIMEFUN/horizon" \
+  --supervisor "${CARGO_TARGET_DIR:-$HORIZON/target}/release/horizon-server" \
+  --prepare "${CARGO_TARGET_DIR:-$HORIZON/target}/release/horizon-prepare" \
+  --pigeonauth "$PIGEONAUTH" --pigeonauth-bin "$WORK/auth-target/release/pigeon-auth" \
+  "$WORK/services"
+python3 -B tools/pigeonmoe/probe_auth.py "$WORK/services/run-service.sh"
+python3 -B tools/pigeonmoe/probe_services.py "$WORK/services"
+(cd "$WORK/services" && shasum -a 256 -c SHA256SUMS)
+```
+
+这两个探针仅使用隔离的临时目录。前者在随机回环端口上测试独立认证进程和临时 SQLite 库。后者检查 15 种合法和错误配置，验证预检不会写入世界、游戏设置或 EULA。发布前应按[认证与面板说明](pigeonauth.md)分别准备运行参数。
+
+资源工具 `prepare-resources.py` 只用于独立目录。使用 `--check-tools` 核对工具，`--import-prepared DIR` 导入已有资源，或 `--installed MINECRAFT_DIR SERVER_JAR` 配合 JDK 25 准备自己的正式版文件。macOS 主机也可在已解锁的本机用户会话中使用 `--launcher`。该操作在临时目录中创建专用的开发版准备环境，使用已安装的 Horizon 启动器验证正版所有权并下载，临时目录在退出时清理。启动器决定能否读取登录凭据。成功后使用 `--check` 和 `./run-service.sh preflight` 检查候选实例。工具不接受 EULA 或启动游戏。
+
 ## 交付与验证边界
 
 默认只加载 Slimefun。仅构建 Slimefun 服务端时，可以跳过 PurtmarsArea 的编译与打包步骤，并省略 `--purtmarsarea` 参数。此时无需原生领地源码或编译产物，输出也不含领地插件。已有兼容引擎且只更新 Slimefun 时，只需在 Slimefun 仓库执行前面的 `build.sh` 打包命令。

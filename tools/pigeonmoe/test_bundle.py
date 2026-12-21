@@ -1,14 +1,14 @@
 """Local packaging regressions. No Rust toolchain, SDK, game files or network required."""
 
-from argparse import Namespace
-from hashlib import sha512
 import json
-from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 import zipfile
+from argparse import Namespace
+from hashlib import sha512
+from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pigeonmoe_bundle as bundle
@@ -30,7 +30,7 @@ class ServerBundle(unittest.TestCase):
             "side": "server", "target": "example-host", "commit": self.build, "rustc": self.compiler,
         }))
         self.args = Namespace(sdk=self.sdk, slimefun=root / "slimefun", purtmarsarea=None,
-                              supervisor=None, prepare=None)
+                              supervisor=None, prepare=None, pigeonauth=None, pigeonauth_bin=None)
         self.plugin(self.args.slimefun)
 
     def plugin(self, root):
@@ -103,6 +103,46 @@ class ServerBundle(unittest.TestCase):
         self.assertEqual(proof["installed_package_probe"], {"slimefun_only": "passed"})
         self.assertFalse((self.output / "optional").exists())
         self.assertFalse((self.output / "packages").exists())
+
+    def test_partial_authentication_packaging_is_refused(self):
+        self.args.pigeonauth = self.sdk.parent / "auth"
+        with self.assertRaisesRegex(ValueError, "--pigeonauth-bin"):
+            self.stage()
+
+    def test_services_add_a_private_instance_without_changing_game_plugins(self):
+        repo = self.sdk.parent / "auth"
+        self.args.pigeonauth = repo
+        repo.mkdir()
+        programs = []
+        for name in ("horizon-server", "horizon-prepare", "pigeon-auth"):
+            program = repo / name
+            program.write_bytes(b"trusted test binary")
+            program.chmod(0o755)
+            programs.append(program)
+        self.args.supervisor, self.args.prepare, self.args.pigeonauth_bin = programs
+        (repo / ".pigeonauth-key").write_text("deliberately not packaged")
+        card = "panel-plugins/pigeonauth.toml"
+
+        def inputs(root, commit, paths):
+            if root == repo:
+                return {"Cargo.toml": b'[package]\nname="pigeon-auth"\nversion="0.1.4"\n',
+                        card: b'title = "PigeonAuth"'}.items()
+            self.assertEqual(commit, self.build)
+            return [(s, b"test") for s in (*paths, "crates/horizon-prepare/src/exporters.rs",
+                    "mods/horizon/src/test/java/dev/horizonlab/parity/PrepareWorker.java")
+                    if s not in ("crates/horizon-prepare", "mods/horizon/src/test/java", "LICENSES")]
+
+        with patch.object(bundle.sdk, "tracked_blobs", inputs):
+            calls, proof = self.stage()
+        self.assertEqual(calls, ["--slimefun-only"])
+        self.assertEqual(proof["enabled_by_default"], ["slimefun"])
+        self.assertFalse(proof["pigeonauth"]["configured_by_default"])
+        self.assertEqual(proof["panel"]["mode"], "private")
+        self.assertTrue((self.output / "instance" / card).is_file())
+        self.assertFalse(list(self.output.rglob(".pigeonauth-key")))
+        self.assertTrue((self.output / "auth/pigeon-auth").stat().st_mode & 0o100)
+        self.assertTrue((self.output / "run-service.sh").stat().st_mode & 0o100)
+        self.assertIn("instance/server.toml", (self.output / "SHA256SUMS").read_text())
 
     def test_native_overlay_moves_outside_both_discovery_roots(self):
         self.args.purtmarsarea = self.sdk.parent / "purtmarsarea"

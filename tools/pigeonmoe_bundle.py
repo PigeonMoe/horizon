@@ -5,13 +5,13 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
 import zipfile
+from pathlib import Path
 
 import prebuilt_game as sdk
 
@@ -194,6 +194,58 @@ def probe(source: Path, identity: dict, output: Path, *, with_area: bool) -> Non
     program.unlink()
 
 
+def services(args: argparse.Namespace, output: Path, build: str) -> dict:
+    """Add the operator tools, disabled authentication and a private instance, without game files."""
+    if args.pigeonauth is None and args.pigeonauth_bin is None:
+        return {}
+    if not (args.supervisor and args.prepare and args.pigeonauth and args.pigeonauth_bin):
+        raise ValueError("PigeonAuth bundles need --supervisor, --prepare, --pigeonauth and --pigeonauth-bin")
+    if not all(os.access(p, os.X_OK) for p in (args.supervisor, args.prepare, args.pigeonauth_bin)):
+        raise ValueError("Server, preparer and authentication programs must be executable")
+    revision = sdk.run(["git", "rev-parse", "HEAD"], cwd=args.pigeonauth).strip()
+    card = "panel-plugins/pigeonauth.toml"
+    auth = dict(sdk.tracked_blobs(args.pigeonauth, revision, ("Cargo.toml", card)))
+    package = tomllib.loads(auth["Cargo.toml"].decode())["package"]
+    if (package["name"], package["version"]) != ("pigeon-auth", "0.1.4"):
+        raise ValueError("Expected the PigeonAuth 0.1.4 checkout used to build --pigeonauth-bin")
+    panel = tomllib.loads(auth[card].decode())
+    if panel.get("title") != "PigeonAuth" or panel.get("actions"):
+        raise ValueError("Expected a read-only PigeonAuth panel card")
+    copy(args.pigeonauth_bin, output / "auth/pigeon-auth")
+    (output / "instance" / card).write_bytes(auth[card])
+    # Take only tracked inputs from the same SDK commit. Never package account, server or game data.
+    entries = {
+        "tools/pigeonmoe/candidate-server.toml": "instance/server.toml",
+        "tools/pigeonmoe/run-service.sh": "run-service.sh",
+        "tools/pigeonmoe/prepare-resources.py": "prepare-resources.py",
+        "docs/pigeonauth.md": "docs/pigeonauth.md",
+        "docs/hosting.md": "docs/hosting.md",
+    }
+    inputs = (*entries, "mods/horizon/src/test/java", "crates/horizon-prepare", "research-lock.json",
+              "LICENSE", "LICENSES")
+    missing = set(entries) | {"research-lock.json", "crates/horizon-prepare/src/exporters.rs",
+                             "mods/horizon/src/test/java/dev/horizonlab/parity/PrepareWorker.java"}
+    for name, data in sdk.tracked_blobs(sdk.ROOT, build, inputs):
+        path = Path(name)
+        if path.is_absolute() or ".." in path.parts or path.suffix in {".jar", ".class", ".db", ".sqlite3", ".pem", ".key"}:
+            raise ValueError(f"Unexpected preparation file {name}")
+        dest = output / entries.get(name, "prepare/" + name)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with dest.open("xb") as file:
+            file.write(data)
+        missing.discard(name)
+    if missing:
+        raise ValueError(f"Missing preparation files: {sorted(missing)}")
+    for name in ("run-service.sh", "prepare-resources.py"):
+        (output / name).chmod(0o755)
+    return {
+        "pigeonauth": {"version": package["version"], "revision": revision,
+                       "sha256": sdk.sha256(output / "auth/pigeon-auth"), "configured_by_default": False},
+        "panel": {"mode": "private", "https_reverse_proxy_supported": True},
+        "external_sql_sync": False,
+    }
+
+
 def build(args: argparse.Namespace, output: Path) -> None:
     source = args.sdk.resolve()
     sdk.check(source)
@@ -222,6 +274,7 @@ def build(args: argparse.Namespace, output: Path) -> None:
         "installed_package_probe": results, "server_started": False, "client_started": False,
         "player_acceptance": "not_run", "game_resources_included": False,
     }
+    evidence.update(services(args, output, build))
     (output / "verification.json").write_text(json.dumps(evidence, indent=2) + "\n")
     hashes = [f"{sdk.sha256(p)}  {p.relative_to(output).as_posix()}\n" for p in sorted(output.rglob("*")) if p.is_file()]
     (output / "SHA256SUMS").write_text("".join(hashes))
@@ -234,6 +287,8 @@ def main() -> None:
     parser.add_argument("--purtmarsarea", type=Path, help="Optional trusted PurtmarsArea horizon/ after --server-sdk")
     parser.add_argument("--supervisor", type=Path, help="Optional matching horizon-server binary")
     parser.add_argument("--prepare", type=Path, help="Optional matching horizon-prepare binary")
+    parser.add_argument("--pigeonauth", type=Path, help="Matching local PigeonAuth source checkout")
+    parser.add_argument("--pigeonauth-bin", type=Path, help="Trusted PigeonAuth release binary built from that checkout")
     parser.add_argument("out", type=Path, help="New output folder, never an existing installation")
     args = parser.parse_args()
     out = args.out.absolute()

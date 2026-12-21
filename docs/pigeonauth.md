@@ -8,13 +8,13 @@
 ./run-service.sh preflight
 ```
 
-默认读取包内 `instance/`，用 `HORIZON_SERVER_DIR` 指向另一份实例目录。也可通过 `runtime/horizon-server --dir DIR preflight` 直接检查已注入环境变量的配置。该命令只读取配置、程序路径和游戏资源清单，不运行引擎，不写入存档，不接受 EULA。若资源未准备或版本不匹配，返回非零退出码。JSON 中的认证标志只表示配置校验通过。连通性、真实会话和代理证书需要分别核对。
+服务包内的示例实例默认只监听 127.0.0.1，游戏端口 25567，面板端口 18133，开启白名单。脚本默认读取包内 `instance/`，用 `HORIZON_SERVER_DIR` 指向另一份实例目录。也可通过 `runtime/horizon-server --dir DIR preflight` 直接检查已注入环境变量的配置。该命令只读取配置、程序路径和游戏资源清单，不运行引擎，不写入存档，不接受 EULA。若资源未准备或版本不匹配，返回非零退出码。JSON 中的认证标志只表示配置校验通过。连通性、真实会话和代理证书需要分别核对。
 
 Minecraft 26.3 的资源目录不能用于 26.4.1。使用本人持有的 Java 版资源，参考[主机文档](hosting.md)。保留 26.3 整套备份。在世界副本上确认新版的玩家身份、档案和保护范围后，再安排停服切换。升级过的世界不要交给旧版本回读。
 
 ## 认证服务
 
-1. 使用本分支引擎和 [PigeonAuth 0.1.4](https://github.com/PigeonMoe/PigeonAuth/commit/2481798)，同机运行。正式服与测试服分开设置端口、账号库和密钥。不要让两套进程同时操作同一份数据库。迁移账号库时使用一致的 SQLite 备份并保留权限，不要只拷贝正在写入的主文件。
+1. 使用本分支引擎和 [PigeonAuth 0.1.4](https://github.com/PigeonMoe/PigeonAuth/commit/2481798)，同机运行。正式服与测试服分开设置端口、账号库和密钥。同机的旧实例已占用默认端口时，在认证、预检和服务端三个入口中使用一致的空闲端口，例如 `PIGEONAUTH_BIND=127.0.0.1:38723`。显式指定的 `HORIZON_PIGEONAUTH_URL` 也应匹配。不要让两套进程同时操作同一份数据库。迁移账号库时使用一致的 SQLite 备份并保留权限，不要只拷贝正在写入的主文件。
 2. 认证进程配置 `PIGEONAUTH_BIND=127.0.0.1:38721`、`PIGEONAUTH_DATABASE` 和 `HORIZON_PIGEONAUTH_KEY`。后者由服务管理器注入两边，至少 32 个无空格的可打印 ASCII 字符。包内脚本也可读取实例目录中由运行用户拥有、权限为 0600 或 0400 的 `.pigeonauth-key`。勿提交或打印实际密钥。
 3. 管理程序配置 `HORIZON_PIGEONAUTH_URL=http://127.0.0.1:38721` 和 `HORIZON_PIGEONAUTH_OFFLINE_HOST=offline.example.com`。替换为实际的独立 DNS 主机名。保持 `[server] online_mode = true`，关闭内置代理和跨服交接，实例目录中不要放 `forwarding.secret`。缺项、代理转发或非回环认证地址会阻止启动。三个 `HORIZON_PIGEONAUTH_*` 变量均未设置时沿用普通登录。
 4. 包内脚本的 `auth` 和 `server` 子命令分别供两个进程管理项使用。先准备认证服务，再启动游戏进程。脚本不写入配置或自动接受 EULA。提供的 `instance/panel-plugins/pigeonauth.toml` 只展示状态，不提供密码管理命令。旧服务不提供 `/v1/status` 时显示空版本，认证仍按 `/v1/auth` 的结果处理。

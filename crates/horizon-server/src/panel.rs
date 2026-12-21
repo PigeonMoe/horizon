@@ -792,7 +792,7 @@ mod tests {
     /// Run with tools/pigeonmoe/test_panel.cjs. A temporary panel for each login mode.
     /// The caller provides a mock directory and an ephemeral HTTPS proxy, never a game process.
     #[test]
-    #[ignore = "manual"]
+    #[ignore]
     fn isolated_browser_fixture() {
         let origin = std::env::var("HORIZON_TEST_PANEL_ORIGIN").expect("use test_panel.cjs");
         let dir = std::env::temp_dir().join(format!("panel-browser-{}", std::process::id()));

@@ -1,0 +1,21 @@
+# Horizon 26.4.1 • 本机候选实例。上线前单独核对端口、白名单、资源及登录入口。
+[server]
+motd = "PigeonMoe Horizon 26.4.1"
+bind = "127.0.0.1"
+port = 25567
+online_mode = true
+whitelist = true
+accept_older_clients = false
+
+[engine]
+path = "../runtime/horizon-engine"
+resources = "resources"
+restart_on_crash = false
+
+[panel]
+bind = "127.0.0.1:18133"
+# 使用同机 HTTPS 代理时，设置完整的 HTTPS 来源，并按文档单独准备面板密钥。
+public_url = ""
+
+[transfer]
+enabled = false
