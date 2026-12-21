@@ -18,6 +18,22 @@ pub struct Cooked {
     pub result: ItemStack,
 }
 
+pub enum FurnaceAdjustment<'a> {
+    Fuel {
+        fuel: &'a ItemStack,
+        duration: &'a mut i32,
+    },
+    Result {
+        input: &'a ItemStack,
+        previous: Option<&'a ItemStack>,
+        result: &'a mut Option<ItemStack>,
+    },
+    Progress {
+        elapsed: &'a mut i32,
+        total: i32,
+    },
+}
+
 /// The furnace methods that read the recipes.
 pub trait FurnaceCooking {
     /// `AbstractFurnaceBlockEntity.setItem` on the input slot: anything but
@@ -69,6 +85,17 @@ pub trait FurnaceCooking {
         providers: &Providers,
         drops: &mut Vec<ItemStack>,
         remainder: &dyn Fn(&ItemStack) -> Option<ItemStack>,
+    ) -> (Option<bool>, Option<Cooked>);
+    /// The same two-phase cook, with optional read-only callbacks for duration and progress.
+    fn tick_to_burn_adjusted(
+        &mut self,
+        context: &LoopContext,
+        recipes: &Recipes,
+        items: &Items,
+        providers: &Providers,
+        drops: &mut Vec<ItemStack>,
+        remainder: &dyn Fn(&ItemStack) -> Option<ItemStack>,
+        adjust: Option<&dyn Fn(FurnaceAdjustment<'_>)>,
     ) -> (Option<bool>, Option<Cooked>);
     /// `AbstractFurnaceBlockEntity.burn` and `setRecipeUsed` of a finished cook: `result`
     /// goes into the empty output slot or onto the stack there, `recipe` is counted, a wet
@@ -164,6 +191,18 @@ impl FurnaceCooking for Furnace {
         drops: &mut Vec<ItemStack>,
         remainder: &dyn Fn(&ItemStack) -> Option<ItemStack>,
     ) -> (Option<bool>, Option<Cooked>) {
+        self.tick_to_burn_adjusted(context, recipes, items, providers, drops, remainder, None)
+    }
+    fn tick_to_burn_adjusted(
+        &mut self,
+        context: &LoopContext,
+        recipes: &Recipes,
+        items: &Items,
+        providers: &Providers,
+        drops: &mut Vec<ItemStack>,
+        remainder: &dyn Fn(&ItemStack) -> Option<ItemStack>,
+        adjust: Option<&dyn Fn(FurnaceAdjustment<'_>)>,
+    ) -> (Option<bool>, Option<Cooked>) {
         let mut cooked = None;
         let was_lit = self.lit_remaining > 0;
         let mut lit = false;
@@ -177,20 +216,32 @@ impl FurnaceCooking for Furnace {
         if lit || has_fuel && has_ingredient {
             if let Some(ingredient) = self.items[0].clone() {
                 if let Some(recipe) = recipes.cook(context, self.kind.recipe_type(), &ingredient) {
-                    let max = items.get(&recipe.result.item).map_or(64, |i| i.max_stack);
+                    let max = recipe.result.max_stack_size(items);
                     let can_burn = match &self.items[2] {
                         None => true,
                         Some(out) => {
                             out.same_item_same_components(&recipe.result)
-                                && out.count + recipe.result.count <= max
+                                && recipe.result.count <= max.saturating_sub(out.count)
                         }
                     };
                     if can_burn {
                         if !lit {
                             let fuel = self.items[1].clone();
-                            let time = fuel
+                            let mut time = fuel
                                 .as_ref()
                                 .map_or(0, |f| providers.burn_time(items, f, fast));
+                            if let Some((fuel, adjust)) = fuel.as_ref().zip(adjust)
+                                && time > 0
+                            {
+                                let mut duration = time;
+                                adjust(FurnaceAdjustment::Fuel {
+                                    fuel,
+                                    duration: &mut duration,
+                                });
+                                if duration > 0 {
+                                    time = duration;
+                                }
+                            }
                             let speed = fuel
                                 .as_ref()
                                 .map_or(1.0, |f| providers.speed(items, f, fast));
@@ -243,6 +294,18 @@ impl FurnaceCooking for Furnace {
             // Vanilla Mth.clamp is min(max(v, 0), max): saturates at a negative total instead of panicking.
             self.cooking_timer = (self.cooking_timer - 2).max(0).min(self.cooking_total);
         }
+        if let Some(adjust) = adjust
+            && (1..self.cooking_total).contains(&self.cooking_timer)
+        {
+            let mut elapsed = self.cooking_timer;
+            adjust(FurnaceAdjustment::Progress {
+                elapsed: &mut elapsed,
+                total: self.cooking_total,
+            });
+            if (0..self.cooking_total).contains(&elapsed) {
+                self.cooking_timer = elapsed;
+            }
+        }
         ((was_lit != lit).then_some(lit), cooked)
     }
     fn burn(
@@ -255,12 +318,13 @@ impl FurnaceCooking for Furnace {
         let Some(result) = result else {
             return false;
         };
-        let max = items.get(&result.item).map_or(64, |i| i.max_stack);
+        let max = result.max_stack_size(items);
         let can_burn = result.count > 0
             && match &self.items[2] {
                 None => !replaced || result.count <= max,
                 Some(out) => {
-                    out.same_item_same_components(&result) && out.count + result.count <= max
+                    out.same_item_same_components(&result)
+                        && result.count <= max.saturating_sub(out.count)
                 }
             };
         if !can_burn {
@@ -296,6 +360,7 @@ impl FurnaceCooking for Furnace {
             && !(self.items[0].is_some() && self.items[1].is_some())
     }
 }
+
 fn total_time(time: u32, speed: f32) -> i32 {
     if speed > 0.0 {
         (time as f32 / speed).ceil() as i32
@@ -646,6 +711,55 @@ mod tests {
         );
         assert_eq!(lit, Some(true), "the fuel lit the furnace");
         (furnace, drops)
+    }
+
+    #[test]
+    fn adjusted_furnace_rejects_invalid_timers_and_honors_valid_durations() {
+        let (items, recipes, providers) = data("adjusted-timers");
+        for valid in [true, false] {
+            let mut furnace = Furnace {
+                kind: FurnaceKind::Furnace,
+                items: [
+                    Some(ItemStack::new("test:ore", 2)),
+                    Some(ItemStack::new("test:coal", 1)),
+                    None,
+                ],
+                lit_remaining: 0,
+                lit_total: 0,
+                cooking_timer: 0,
+                cooking_total: 200,
+                speed: 1.0,
+                recipes_used: HashMap::new(),
+            };
+            let edit = |stage: FurnaceAdjustment<'_>| match stage {
+                FurnaceAdjustment::Fuel { duration, .. } => {
+                    *duration = if valid { 1234 } else { 0 }
+                }
+                FurnaceAdjustment::Progress { elapsed, total } => {
+                    *elapsed = if valid { 15 } else { total }
+                }
+                FurnaceAdjustment::Result { .. } => panic!("not ready to finish"),
+            };
+            let (lit, ready) = furnace.tick_to_burn_adjusted(
+                crate::test_resources::server_loop_context(),
+                &recipes,
+                &items,
+                &providers,
+                &mut Vec::new(),
+                &|s| crate::crafting::CraftingRemainder::crafting_remainder(&items, s),
+                Some(&edit),
+            );
+            assert_eq!(lit, Some(true));
+            assert!(ready.is_none());
+            assert_eq!(furnace.cooking_timer, if valid { 15 } else { 1 });
+            if valid {
+                assert_eq!(furnace.lit_remaining, 1234);
+            } else {
+                assert!(furnace.lit_remaining > 0);
+            }
+            assert_eq!(furnace.items[0].as_ref().unwrap().count, 2);
+            assert!(furnace.items[1].is_none());
+        }
     }
 
     fn fuel_slot(furnace: &Furnace) -> Option<(&str, u32)> {

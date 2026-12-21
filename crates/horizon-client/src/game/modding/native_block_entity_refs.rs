@@ -1,6 +1,8 @@
 //! Block entity handles: storage writes join the journal; explicit world notifications happen
 //! immediately and survive abort. Raw mod storage writes and restores synthesize no notice.
+//! Direct writes to a brewing stand's ingredient slot defer its vanilla container notice.
 use super::Game;
+use crate::game::transactions::After;
 use horizon_client::{
     block_entity_nbt,
     containers::{BlockEntity, ModBlockEntity},
@@ -21,7 +23,10 @@ use mod_api::{
 const MAX_BLOCK_ENTITY_CHUNKS: i64 = 64;
 
 impl Game<'_> {
-    fn native_block_entity_target(&self, entity: BlockEntityRef) -> Option<(&World, &BlockEntity)> {
+    pub(super) fn native_block_entity_target(
+        &self,
+        entity: BlockEntityRef,
+    ) -> Option<(&World, &BlockEntity)> {
         let world = self.native_level_read_world(entity.fields().level)?;
         let fields = entity.fields();
         if world.block_entities.generation(&(
@@ -33,6 +38,67 @@ impl Game<'_> {
             return None;
         }
         Some((world, loaded_block_entity(world, fields.position)?))
+    }
+
+    pub(super) fn block_entity_relocate_player_head(
+        &mut self,
+        entity: BlockEntityRef,
+        to: [i32; 3],
+        rotation: u8,
+    ) -> Result<Option<BlockEntityRef>, BlockEntityError> {
+        let fields = entity.fields();
+        let level = fields.level;
+        let from = fields.position;
+        let (_, runtime) = self
+            .native_block_entity_target(entity)
+            .ok_or(BlockEntityError::Stale)?;
+        if level.dimension() != self.dim.key() || !self.native_authoritative() {
+            return Err(BlockEntityError::Stale);
+        }
+        let [x, y, z] = to;
+        let target_key = (x, y, z);
+        if !matches!(runtime, BlockEntity::Skull(_))
+            || self
+                .res
+                .facts()
+                .get(self.world.block(from[0], from[1], from[2]))
+                .name
+                .as_ref()
+                != "minecraft:player_head"
+            || rotation > 15
+            || from
+                .into_iter()
+                .zip(to)
+                .map(|(a, b)| u64::from(a.abs_diff(b)))
+                .sum::<u64>()
+                != 1
+            || y <= self.world.shape.min_y
+            || !self.native_level_write_allowed(level, from)
+            || !self.native_level_write_allowed(level, to)
+            || !self
+                .border
+                .geometry()
+                .is_within_bounds(f64::from(x), f64::from(z), 0.0)
+            || !self.res.facts().is_air(self.world.block(x, y, z))
+            || self.world.block_entities.get(&target_key).is_some()
+            || self.world.block_entities.is_taken(&target_key)
+            || self.world.block_entities.carried(&target_key).is_some()
+        {
+            return Ok(None);
+        }
+        let Some(state) = self
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:player_head")
+            .and_then(|state| self.with_props(state, &[("rotation", &rotation.to_string())]))
+        else {
+            return Ok(None);
+        };
+        if !self.move_standing_head(from, to, state) {
+            return Ok(None);
+        }
+        Ok(self.block_entity(level, to))
     }
 
     pub(super) fn block_entity_saved_attachment(
@@ -336,6 +402,38 @@ impl Game<'_> {
         Some(block_entity.data.clone())
     }
 
+    pub(super) fn block_entity_furnace_cooking(
+        &self,
+        entity: BlockEntityRef,
+    ) -> Option<(i32, i32)> {
+        let (_, BlockEntity::Furnace(furnace)) = self.native_block_entity_target(entity)? else {
+            return None;
+        };
+        Some((furnace.cooking_timer, furnace.cooking_total))
+    }
+
+    pub(super) fn block_entity_set_furnace_cook_time(
+        &mut self,
+        entity: BlockEntityRef,
+        elapsed: i32,
+    ) -> Result<bool, BlockEntityError> {
+        let key = self
+            .native_block_entity_write_key(entity)
+            .ok_or(BlockEntityError::Stale)?;
+        let Some(BlockEntity::Furnace(furnace)) = self.world.block_entities.get(&key) else {
+            return Ok(false);
+        };
+        if !(0..furnace.cooking_total).contains(&elapsed) || furnace.cooking_timer == elapsed {
+            return Ok(false);
+        }
+        self.journal_block_entity(key);
+        if let Some(BlockEntity::Furnace(furnace)) = self.world.block_entities.get_mut(&key) {
+            furnace.cooking_timer = elapsed;
+        }
+        self.world.modified.insert((key.0 >> 4, key.2 >> 4));
+        Ok(true)
+    }
+
     /// Set a mod block entity's menu data slot silently in the current transaction.
     /// Ok(false) for a vanilla entity, invalid slot or equal value; Stale for an invalidated
     /// or unwritable handle. Notification is explicit; this does not resize slots.
@@ -421,21 +519,26 @@ impl Game<'_> {
         edit(block_entity);
     }
 
-    /// Read a configured mod holder's declared internal item slot, without automation policy.
+    /// Read internal item storage of a supported holder.
     pub(super) fn block_entity_item_slot(
         &self,
         entity: BlockEntityRef,
         slot: u32,
     ) -> Result<Option<ItemStack>, BlockEntityItemError> {
-        let (world, BlockEntity::Mod(block_entity)) = self
+        let (world, block_entity) = self
             .native_block_entity_target(entity)
-            .ok_or(BlockEntityItemError::Stale)?
-        else {
-            return Err(BlockEntityItemError::Unavailable);
-        };
-        let [x, y, z] = entity.fields().position;
-        mod_item_slots(world, (x, y, z), slot)?;
-        Ok(block_entity.items.get(slot as usize).cloned().flatten())
+            .ok_or(BlockEntityItemError::Stale)?;
+        match block_entity {
+            BlockEntity::Mod(block_entity) => {
+                let [x, y, z] = entity.fields().position;
+                mod_item_slots(world, (x, y, z), slot)?;
+                Ok(block_entity.items.get(slot as usize).cloned().flatten())
+            }
+            _ if direct_vanilla_item_slot(block_entity, slot) => {
+                Ok(block_entity.slots()[slot as usize].clone())
+            }
+            _ => Err(BlockEntityItemError::Unavailable),
+        }
     }
 
     /// Replace internal storage under the existing transaction; external ITEMS routing is separate.
@@ -452,25 +555,25 @@ impl Game<'_> {
         let key = self
             .native_block_entity_write_key(entity)
             .ok_or(BlockEntityItemError::Stale)?;
+        if let Some(block_entity) = self.world.block_entities.get(&key)
+            && direct_vanilla_item_slot(block_entity, slot)
+        {
+            let limit = self.world.container_stack_limit(key).unwrap_or(99);
+            self.validate_direct_item_stack(&stack, limit)?;
+            let index = slot as usize;
+            if block_entity.slots()[index] == stack {
+                return Ok(false);
+            }
+            self.journal_block_entity_slot(key, index);
+            self.world.block_entities.get_mut(&key).unwrap().slots_mut()[index] = stack;
+            self.after_commit(After::Changed(key));
+            return Ok(true);
+        }
         let block_entity = self
             .mod_block_entity_write_target(key)
             .ok_or(BlockEntityItemError::Unavailable)?;
         let slots = mod_item_slots(&self.world, key, slot)?;
-        if let Some(stack) = &stack {
-            if stack.count == 0
-                || stack.item.as_ref() == "minecraft:air"
-                || self.items().get(&stack.item).is_none()
-            {
-                return Err(BlockEntityItemError::InvalidStack);
-            }
-            let limit = self.stack_max_size(stack);
-            if stack.count > limit {
-                return Err(BlockEntityItemError::StackTooLarge {
-                    count: stack.count,
-                    limit,
-                });
-            }
-        }
+        self.validate_direct_item_stack(&stack, u32::MAX)?;
         let index = slot as usize;
         if block_entity.items.get(index).and_then(Option::as_ref) == stack.as_ref() {
             return Ok(false);
@@ -492,6 +595,29 @@ impl Game<'_> {
             items[index] = stack;
         });
         Ok(true)
+    }
+
+    fn validate_direct_item_stack(
+        &self,
+        stack: &Option<ItemStack>,
+        container_limit: u32,
+    ) -> Result<(), BlockEntityItemError> {
+        if let Some(stack) = stack {
+            if stack.count == 0
+                || stack.item.as_ref() == "minecraft:air"
+                || self.items().get(&stack.item).is_none()
+            {
+                return Err(BlockEntityItemError::InvalidStack);
+            }
+            let limit = self.stack_max_size(stack).min(container_limit);
+            if stack.count > limit {
+                return Err(BlockEntityItemError::StackTooLarge {
+                    count: stack.count,
+                    limit,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Merges `data` into the block entity's saved data and loads it, as `/data merge block`
@@ -767,6 +893,15 @@ pub(super) fn save_without_metadata(
     for key in ["id", "x", "y", "z"] {
         data.remove(&key.into());
     }
+    // Paper stores an Auto-Crafter's settings on its skull tile, separate from
+    // the modelled profile. Lend the saved PDC without copying the rest of its raw tag.
+    if matches!(entity, BlockEntity::Skull(_))
+        && let Some(source) = world.block_entity_source(pos)
+        && block_entity_nbt::id(source).as_deref() == Some("minecraft:skull")
+        && let Some(tag @ Tag::Compound(_)) = source.get("PublicBukkitValues")
+    {
+        data.insert("PublicBukkitValues".into(), tag.clone());
+    }
     Some(data)
 }
 
@@ -777,6 +912,13 @@ fn nameable(pos: (i32, i32, i32), entity: &BlockEntity, block: &str) -> bool {
         map.insert("CustomName".into(), Tag::String("x".into()));
     }
     block_entity_nbt::canonical(&tag).is_some_and(|tag| tag.get("CustomName").is_some())
+}
+
+fn direct_vanilla_item_slot(block_entity: &BlockEntity, slot: u32) -> bool {
+    matches!(
+        (block_entity, slot),
+        (BlockEntity::Furnace(_), 0..=2) | (BlockEntity::Brewing(_), 3)
+    )
 }
 
 fn mod_item_slots(
@@ -868,6 +1010,124 @@ mod tests {
             assert!(!data.contains_key(&key.into()));
         }
         assert!(data.contains_key(&"Items".into()));
+    }
+
+    #[test]
+    fn a_loaded_skull_exposes_only_unmodified_paper_pdc() {
+        let mut world = World::new(BlockStateId(0), 0);
+        let pos = (1, 64, 2);
+        let entity = BlockEntity::Skull(horizon_client::containers::Skull::default());
+        let pdc = Tag::compound([
+            ("slimefun:recipe_key", Tag::String("CARGO_MOTOR".into())),
+            ("slimefun:recipe_enabled", Tag::Byte(0)),
+        ]);
+        let source = Tag::compound([
+            ("id", Tag::String("minecraft:skull".into())),
+            ("x", Tag::Int(pos.0)),
+            ("y", Tag::Int(pos.1)),
+            ("z", Tag::Int(pos.2)),
+            ("PublicBukkitValues", pdc.clone()),
+            ("UnmodelledField", Tag::Byte(1)),
+        ]);
+        let mut chunk = Chunk::empty(0, 0);
+        Arc::make_mut(chunk.saved.get_or_insert_with(Default::default))
+            .block_entity_sources
+            .push((pos, source.clone()));
+        world.chunks.insert((0, 0), Arc::new(chunk));
+        let data = save_without_metadata(&world, pos, &entity, "minecraft:player_head").unwrap();
+        assert_eq!(data.get(&"PublicBukkitValues".into()), Some(&pdc));
+        for field in ["id", "x", "y", "z", "UnmodelledField"] {
+            assert!(!data.contains_key(&field.into()));
+        }
+        assert_eq!(world.block_entity_source(pos), Some(&source));
+        world.forget_block_entity_source(pos);
+        let replacement =
+            save_without_metadata(&world, pos, &entity, "minecraft:player_head").unwrap();
+        assert!(!replacement.contains_key(&"PublicBukkitValues".into()));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_moved_head_keeps_its_profile_and_attachments_without_leaving_a_duplicate() {
+        use super::super::native_entity_refs::tests::with_game;
+        use horizon_mod_runtime::attachments::Attachments;
+        use mod_api::BlockUpdateFlags as Flags;
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            for x in [0, 1] {
+                game.world
+                    .chunks
+                    .insert((x, 0), Arc::new(Chunk::empty(x, 0)));
+            }
+            let from = [15, 69, 3];
+            let to = [16, 69, 3];
+            let level = game.level("minecraft:overworld").unwrap();
+            let registry = game.pack.assets.registry;
+            let head = registry.default_state("minecraft:player_head").unwrap();
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            assert_eq!(
+                game.level_set_block(level, from, head, Flags::CLIENTS),
+                Ok(true)
+            );
+            let original = game.block_entity(level, from).unwrap();
+            let profile = Tag::compound([("name", Tag::String("MoveFixture".into()))]);
+            assert_eq!(
+                original.merge_data(game, Compound::from([("profile".into(), profile.clone())])),
+                Ok(true)
+            );
+            let payload = Compound::from([("step".into(), Tag::Int(6))]);
+            let envelope = Tag::compound([("value", Tag::Compound(payload.clone()))]);
+            let saved = Compound::from([("test".into(), Tag::compound([("android", envelope)]))]);
+            game.world
+                .block_entities
+                .restore_attachments((from[0], from[1], from[2]), Attachments::from_nbt(saved));
+            assert_eq!(
+                game.block_entity_saved_attachment(original, "test", "android"),
+                Some(payload.clone())
+            );
+            assert_eq!(
+                game.level_set_block(level, to, stone, Flags::CLIENTS),
+                Ok(true)
+            );
+            assert_eq!(original.relocate_player_head(game, to, 4), Ok(None));
+            assert_eq!(
+                original.relocate_player_head(game, [14, 69, 4], 4),
+                Ok(None)
+            );
+            assert_eq!(game.block_entity(level, from), Some(original));
+            assert_eq!(
+                game.level_set_block(level, to, game.world.air, Flags::CLIENTS),
+                Ok(true)
+            );
+            let moved = original.relocate_player_head(game, to, 4).unwrap().unwrap();
+            assert!(game.block_entity(level, from).is_none());
+            assert!(
+                game.res
+                    .facts()
+                    .is_air(game.world.block(from[0], from[1], from[2]))
+            );
+            assert_eq!(
+                original.relocate_player_head(game, to, 4),
+                Err(BlockEntityError::Stale)
+            );
+            assert_eq!(
+                moved.data(game).unwrap().get(&"profile".into()),
+                Some(&profile)
+            );
+            assert_eq!(
+                game.block_entity_saved_attachment(moved, "test", "android"),
+                Some(payload)
+            );
+            assert_eq!(
+                game.block_entity_saved_attachment(original, "test", "android"),
+                None
+            );
+            assert_eq!(
+                game.world.block(to[0], to[1], to[2]),
+                game.with_props(head, &[("rotation", "4")]).unwrap()
+            );
+            assert!(game.dropped.is_empty());
+        });
     }
 
     #[test]
@@ -1617,6 +1877,218 @@ mod tests {
             // A stale handle reads None.
             game.world.block_entities.remove(&(7, 64, 0));
             assert_eq!(right.viewers(game), None);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn furnace_slots_restore_transactionally_without_opening_automation_output() {
+        use super::super::native_entity_refs::tests::{run_fresh_cases, with_game_at};
+        use mod_api::{BlockUpdateFlags, ITEMS, ItemResource};
+
+        if run_fresh_cases(
+            "game::native_block_entity_refs::tests::furnace_slots_restore_transactionally_without_opening_automation_output",
+            "HORIZON_FURNACE_RESTORE_CHILD",
+            &["vanilla"],
+        ) {
+            return;
+        }
+        let base = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let root = super::super::mods::content_root(&base, &Default::default())
+            .unwrap()
+            .prepared()
+            .to_path_buf();
+        with_game_at(root, |game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let level = game.level("minecraft:overworld").unwrap();
+            let iron = game
+                .item_key(&mod_api::Identifier::parse("minecraft:iron_ingot").unwrap())
+                .unwrap();
+            let resource = ItemResource::of(&mod_api::ItemStack::new(iron, 1).unwrap());
+            for (offset, name) in [
+                "minecraft:furnace",
+                "minecraft:blast_furnace",
+                "minecraft:smoker",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let at = [offset as i32 + 1, 64, 1];
+                let state = game.pack.assets.registry.default_state(name).unwrap();
+                assert_eq!(
+                    game.level_set_block(level, at, state, BlockUpdateFlags::NEIGHBORS),
+                    Ok(true)
+                );
+                let holder = game.block_entity(level, at).unwrap();
+                let items = level.capability(game, &ITEMS, at, None).unwrap();
+                assert_eq!(
+                    holder.item_slot(game, 3),
+                    Err(BlockEntityItemError::Unavailable)
+                );
+                assert_eq!(items.capacity(game, 2, &resource), 0);
+                let prepared: Result<(), ()> = game.transaction(|game, tx| {
+                    assert!(items.set_max_stack_size(game, tx, 4));
+                    assert_eq!(items.insert(game, tx, 2, &resource, 4), 0);
+                    assert_eq!(
+                        holder.set_item_slot(game, tx, 2, resource.to_stack(4)),
+                        Ok(true)
+                    );
+                    Ok(())
+                });
+                assert_eq!(prepared, Ok(()));
+                game.world.modified.clear();
+
+                let direct_aborted: Result<(), ()> = game.transaction(|game, tx| {
+                    assert_eq!(
+                        holder.set_item_slot(game, tx, 2, resource.to_stack(2)),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        holder.set_item_slot(game, tx, 0, resource.to_stack(1)),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        holder.set_item_slot(game, tx, 1, resource.to_stack(1)),
+                        Ok(true)
+                    );
+                    assert!(!game.world.modified.contains(&(0, 0)));
+                    Err(())
+                });
+                assert_eq!(direct_aborted, Err(()));
+                assert_eq!(holder.item_slot(game, 0), Ok(None));
+                assert_eq!(holder.item_slot(game, 1), Ok(None));
+                assert_eq!(holder.item_slot(game, 2), Ok(resource.to_stack(4)));
+                assert!(!game.world.modified.contains(&(0, 0)));
+
+                let cargo_aborted: Result<(), ()> = game.transaction(|game, tx| {
+                    assert_eq!(items.extract(game, tx, 2, &resource, 4), 4);
+                    assert_eq!(
+                        holder.set_item_slot(game, tx, 2, resource.to_stack(2)),
+                        Ok(true)
+                    );
+                    Err(())
+                });
+                assert_eq!(cargo_aborted, Err(()));
+                assert_eq!(game.block_entity(level, at), Some(holder));
+                assert_eq!(holder.item_slot(game, 2), Ok(resource.to_stack(4)));
+                game.world.modified.clear();
+
+                let committed: Result<(), ()> = game.transaction(|game, tx| {
+                    assert_eq!(
+                        holder.set_item_slot(game, tx, 2, resource.to_stack(5)),
+                        Err(BlockEntityItemError::StackTooLarge { count: 5, limit: 4 })
+                    );
+                    assert_eq!(items.extract(game, tx, 2, &resource, 4), 4);
+                    assert_eq!(
+                        holder.set_item_slot(game, tx, 2, resource.to_stack(2)),
+                        Ok(true)
+                    );
+                    Ok(())
+                });
+                assert_eq!(committed, Ok(()));
+                assert!(game.world.modified.contains(&(0, 0)));
+                assert_eq!(items.amount(game, 2), 2);
+                assert_eq!(items.capacity(game, 2, &resource), 0);
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn brewing_ingredient_direct_writes_keep_automation_filtered_and_roll_back() {
+        use super::super::native_entity_refs::tests::{run_fresh_cases, with_game_at};
+        use mod_api::{BlockUpdateFlags, ITEMS, ItemResource};
+
+        if run_fresh_cases(
+            "game::native_block_entity_refs::tests::brewing_ingredient_direct_writes_keep_automation_filtered_and_roll_back",
+            "HORIZON_BREWING_INGREDIENT_CHILD",
+            &["vanilla"],
+        ) {
+            return;
+        }
+        let base = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let root = super::super::mods::content_root(&base, &Default::default())
+            .unwrap()
+            .prepared()
+            .to_path_buf();
+        with_game_at(root, |game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let level = game.level("minecraft:overworld").unwrap();
+            let at = [1, 64, 1];
+            for (name, pos) in [
+                ("minecraft:stone", [1, 63, 1]),
+                ("minecraft:brewing_stand", at),
+            ] {
+                let state = game.pack.assets.registry.default_state(name).unwrap();
+                assert_eq!(
+                    game.level_set_block(level, pos, state, BlockUpdateFlags::NEIGHBORS),
+                    Ok(true)
+                );
+            }
+            let brewer = game.block_entity(level, at).unwrap();
+            let items = level.capability(game, &ITEMS, at, None).unwrap();
+            let key = game
+                .item_key(&mod_api::Identifier::parse("minecraft:dirt").unwrap())
+                .unwrap();
+            let dirt = mod_api::ItemStack::new(key, 3).unwrap();
+            let resource = ItemResource::of(&dirt);
+            assert_eq!(brewer.item_slot(game, 3), Ok(None));
+            assert_eq!(
+                brewer.item_slot(game, 4),
+                Err(BlockEntityItemError::Unavailable)
+            );
+            assert_eq!(items.capacity(game, 3, &resource), 0);
+            let set_limit_and_filter: Result<(), ()> = game.transaction(|game, tx| {
+                assert!(items.set_max_stack_size(game, tx, 4));
+                assert_eq!(items.insert(game, tx, 3, &resource, 1), 0);
+                assert_eq!(
+                    brewer.set_item_slot(game, tx, 4, Some(dirt.clone())),
+                    Err(BlockEntityItemError::Unavailable)
+                );
+                Ok(())
+            });
+            assert_eq!(set_limit_and_filter, Ok(()));
+            game.world.modified.clear();
+            let aborted: Result<(), ()> = game.transaction(|game, tx| {
+                assert_eq!(
+                    brewer.set_item_slot(game, tx, 3, Some(dirt.clone())),
+                    Ok(true)
+                );
+                assert_eq!(brewer.item_slot(game, 3), Ok(Some(dirt.clone())));
+                assert!(!game.world.modified.contains(&(0, 0)));
+                Err(())
+            });
+            assert_eq!(aborted, Err(()));
+            assert_eq!(brewer.item_slot(game, 3), Ok(None));
+            assert!(!game.world.modified.contains(&(0, 0)));
+
+            let committed: Result<(), ()> = game.transaction(|game, tx| {
+                assert_eq!(
+                    brewer.set_item_slot(game, tx, 3, resource.to_stack(5)),
+                    Err(BlockEntityItemError::StackTooLarge { count: 5, limit: 4 })
+                );
+                assert_eq!(
+                    brewer.set_item_slot(game, tx, 3, Some(dirt.clone())),
+                    Ok(true)
+                );
+                assert_eq!(
+                    brewer.set_item_slot(game, tx, 3, resource.to_stack(4)),
+                    Ok(true)
+                );
+                assert!(!game.world.modified.contains(&(0, 0)));
+                Ok(())
+            });
+            assert_eq!(committed, Ok(()));
+            assert!(game.world.modified.contains(&(0, 0)));
+            assert_eq!(brewer.item_slot(game, 3), Ok(resource.to_stack(4)));
+            assert_eq!(items.amount(game, 3), 4);
+            assert_eq!(items.amount(game, 4), 0);
         });
     }
 

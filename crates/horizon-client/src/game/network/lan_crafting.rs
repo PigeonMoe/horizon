@@ -306,6 +306,15 @@ impl Game<'_> {
             .update(gi, |guest| store_player(menu, guest));
         let guest = &host.hub.guests[gi];
         let (conn, uuid, entity_id) = (guest.conn, guest.uuid, guest.entity_id);
+        if let Some(notice) = menu.brewing_click_notice.take() {
+            host.hub.send_to(
+                conn,
+                &C::SystemChat(play::SystemChat {
+                    content: horizon_client::lan::data::component_nbt(&notice.component()),
+                    overlay: false,
+                }),
+            );
+        }
         // `ItemStack.onCraftedBy`'s `Stats.ITEM_CRAFTED` count, before the
         // recipe the take used.
         if !crafted_counts.is_empty() {
@@ -375,7 +384,14 @@ impl Game<'_> {
                 2,
                 &|_| None,
             )
-            .map(|(_, stack)| stack);
+            .map(|(_, stack)| stack)
+            .filter(|stack| {
+                let env = Env {
+                    player: Some(uuid),
+                    ..self.menu_env()
+                };
+                env.recipe_result_allowed("minecraft:crafting", &g.craft_grid, stack)
+            });
         if mod_api::__private::listened(mod_api::HookId::PrepareItemCraft) {
             let name = g.name.clone();
             self.native_prepare_item_craft(uuid, &name, None, &mut result);

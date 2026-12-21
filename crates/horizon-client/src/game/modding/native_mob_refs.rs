@@ -2,7 +2,7 @@
 use super::{Game, commands::Target};
 use horizon_client::items::ItemStack;
 use horizon_client::mobs::{self, Mob, Species, Who, ai::brain_target};
-use mod_api::{EntityRef, LivingRef, MobRef};
+use mod_api::{EntityRef, EntityUuid, LivingRef, MobRef};
 
 /// What decides whether a player can be a mob's target.
 pub(super) struct PlayerFacts {
@@ -507,6 +507,33 @@ impl Game<'_> {
             .is_some()
     }
 
+    pub(super) fn mob_start_zombie_villager_cure(
+        &mut self,
+        mob: MobRef,
+        ticks: u32,
+        starter: Option<EntityUuid>,
+    ) -> bool {
+        let Some(Target::Mob(id)) = self.native_entity_target(mob.entity()) else {
+            return false;
+        };
+        let Ok(ticks) = i32::try_from(ticks) else {
+            return false;
+        };
+        if ticks == 0 {
+            return false;
+        }
+        let Some(mob) = self.mobs.iter_mut().find(|mob| {
+            mob.id == id && mob.species() == Species::ZombieVillager && mob.alive() && !mob.removed
+        }) else {
+            return false;
+        };
+        let starter = starter.map(|uuid| horizon_client::lan::playerdata::uuid_ints(uuid.0));
+        let mut events = Vec::new();
+        mobs::zombie_villager::start_converting(mob, starter, ticks, &mut events);
+        let _ = self.handle_mob_events(events);
+        true
+    }
+
     /// `LivingEntity.getNoActionTime`: the ticks since the mob last had a
     /// reason to stay (a player near, a hit). Despawning and a raid's
     /// recruiting read it. None for a stale or unavailable mob, the dragon,
@@ -556,6 +583,79 @@ impl Game<'_> {
             return false;
         }
         mobs::finalize::set_baby(mob, baby);
+        true
+    }
+
+    pub(super) fn mob_age_ticks(&self, mob: MobRef) -> Option<i32> {
+        let Target::Mob(id) = self.native_entity_target(mob.entity())? else {
+            return None;
+        };
+        let mob = self.mobs.iter().find(|mob| mob.id == id && !mob.removed)?;
+        mobs::finalize::ageable(mob.species()).then_some(mob.extra.age)
+    }
+
+    pub(super) fn mob_love_ticks(&self, mob: MobRef) -> Option<i32> {
+        let Target::Mob(id) = self.native_entity_target(mob.entity())? else {
+            return None;
+        };
+        let mob = self.mobs.iter().find(|mob| mob.id == id && !mob.removed)?;
+        mobs::drops::is_animal(mob.species()).then_some(mob.extra.in_love)
+    }
+
+    pub(super) fn mob_set_age_ticks(&mut self, mob: MobRef, ticks: i32) -> bool {
+        let Some(Target::Mob(id)) = self.native_entity_target(mob.entity()) else {
+            return false;
+        };
+        let Some(mob) = self
+            .mobs
+            .iter_mut()
+            .find(|mob| mob.id == id && !mob.removed)
+        else {
+            return false;
+        };
+        if !mobs::finalize::ageable(mob.species()) {
+            return false;
+        }
+        mobs::finalize::set_age(mob, ticks, None);
+        true
+    }
+
+    pub(super) fn mob_set_love_ticks(&mut self, mob: MobRef, ticks: i32) -> bool {
+        if ticks < 0 {
+            return false;
+        }
+        let Some(Target::Mob(id)) = self.native_entity_target(mob.entity()) else {
+            return false;
+        };
+        let Some(mob) = self
+            .mobs
+            .iter_mut()
+            .find(|mob| mob.id == id && !mob.removed)
+        else {
+            return false;
+        };
+        if !mobs::drops::is_animal(mob.species()) {
+            return false;
+        }
+        mob.extra.in_love = ticks;
+        true
+    }
+
+    pub(super) fn mob_set_sheep_wool_color(&mut self, mob: MobRef, color: u8) -> bool {
+        if color > 15 {
+            return false;
+        }
+        let Some(Target::Mob(id)) = self.native_entity_target(mob.entity()) else {
+            return false;
+        };
+        let Some(sheep) = self
+            .mobs
+            .iter_mut()
+            .find(|m| m.id == id && m.species() == Species::Sheep && m.alive() && !m.removed)
+        else {
+            return false;
+        };
+        sheep.extra.color = color;
         true
     }
 
@@ -1083,6 +1183,39 @@ mod tests {
                     }
                 }
             }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn mod_breeding_timers_keep_exact_ticks_and_species_boundaries() {
+        use mobs::finalize::{Attr, base_value};
+
+        with_game(|game| {
+            let goat = add_mob(game, 12, "minecraft:goat");
+            let villager = add_mob(game, 13, "minecraft:villager");
+            let zombie = add_mob(game, 14, "minecraft:zombie");
+            assert!(goat.set_age_ticks(game, -1999));
+            assert_eq!(goat.age_ticks(game), Some(-1999));
+            assert_eq!(goat.living().baby(game), Some(true));
+            assert_eq!(base_value(&game.mobs[0], Attr::AttackDamage), 1.0);
+            assert!(goat.set_age_ticks(game, 0));
+            assert_eq!(base_value(&game.mobs[0], Attr::AttackDamage), 2.0);
+            assert_eq!(goat.love_ticks(game), Some(0));
+            assert!(goat.set_love_ticks(game, 600));
+            assert_eq!(goat.love_ticks(game), Some(600));
+            assert!(!goat.set_love_ticks(game, -1));
+            assert!(!game.mobs[0].extra.love_player);
+            assert!(game.mobs[0].extra.love_cause.is_none());
+
+            assert!(villager.set_age_ticks(game, 15));
+            assert_eq!(villager.age_ticks(game), Some(15));
+            assert_eq!(villager.love_ticks(game), None);
+            assert!(!villager.set_love_ticks(game, 600));
+            assert!(zombie.set_baby(game, true));
+            assert_eq!(zombie.age_ticks(game), None);
+            assert!(!zombie.set_age_ticks(game, 0));
+            assert_eq!(zombie.living().baby(game), Some(true));
         });
     }
 
@@ -1899,6 +2032,63 @@ mod tests {
             };
             assert!(has("minecraft:gold_ingot", 1), "the admired item drops");
             assert!(has("minecraft:gold_nugget", 3), "the inventory drops");
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn mob_cure_uses_the_vanilla_timer_and_preserves_villager_data() {
+        use horizon_core::nbt::Tag;
+        use mobs::zombie_villager;
+
+        with_game(|game| {
+            let villager = add_mob(game, 12, "minecraft:zombie_villager");
+            let cow = add_mob(game, 13, "minecraft:cow");
+            let starter = EntityUuid(0xcc776655_44332211_8899aabb_ccddeeff);
+            let zombie = game.mobs.iter_mut().find(|mob| mob.id == 12).unwrap();
+            zombie.add_effect("minecraft:weakness", 120, 0);
+            zombie.extra.villager_level = 3;
+            assert!(!cow.start_zombie_villager_cure(game, 1, Some(starter)));
+            assert!(!villager.start_zombie_villager_cure(game, 0, Some(starter)));
+            assert!(villager.start_zombie_villager_cure(game, 50, None));
+            assert!(villager.start_zombie_villager_cure(game, 1, Some(starter)));
+            let zombie = game.mobs.iter().find(|mob| mob.id == 12).unwrap();
+            let cure = zombie_villager::cure(zombie).unwrap();
+            let words = horizon_client::lan::playerdata::uuid_ints(starter.0);
+            assert_eq!((cure.time, cure.starter), (1, Some(words)));
+            assert!(!zombie.has_effect("minecraft:weakness"));
+            assert!(zombie.has_effect("minecraft:strength"));
+            assert_eq!(zombie.extra.villager_level, 3);
+            let saved =
+                horizon_client::entity_nbt::mob_to_nbt(zombie, [0; 4], None, None, |_| None);
+            assert_eq!(saved.get("ConversionTime"), Some(&Tag::Int(1)));
+            assert_eq!(
+                saved.get("ConversionPlayer"),
+                Some(&Tag::IntArray(words.to_vec()))
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_sheep_wool_color_change_keeps_its_sheared_state_and_health() {
+        use horizon_core::nbt::Tag;
+        with_game(|game| {
+            let sheep = add_mob(game, 12, "minecraft:sheep");
+            let cow = add_mob(game, 13, "minecraft:cow");
+            let wild = game.mobs.iter_mut().find(|mob| mob.id == 12).unwrap();
+            wild.extra.sheared = true;
+            wild.extra.color = 0;
+            let health = wild.health;
+            assert!(!cow.set_sheep_wool_color(game, 10));
+            assert!(!sheep.set_sheep_wool_color(game, 16));
+            assert!(sheep.set_sheep_wool_color(game, 10));
+            let changed = game.mobs.iter().find(|mob| mob.id == 12).unwrap();
+            let saved =
+                horizon_client::entity_nbt::mob_to_nbt(changed, [0; 4], None, None, |_| None);
+            assert_eq!(changed.health, health);
+            assert_eq!(saved.get("Color"), Some(&Tag::Byte(10)));
+            assert_eq!(saved.get("Sheared"), Some(&Tag::Byte(1)));
         });
     }
 

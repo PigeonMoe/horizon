@@ -105,6 +105,7 @@ pub(super) fn boundary_arguments(
     sig: &syn::Signature,
     method: &str,
     raw_text: bool,
+    preserve_stack_count: bool,
 ) -> Result<(String, String, bool), String> {
     let mutable = sig
         .receiver()
@@ -136,6 +137,10 @@ pub(super) fn boundary_arguments(
         }
         let conversion = if text {
             format!("{name}.try_into_engine(&())")
+        } else if preserve_stack_count && checked_write && outer_type(&arg.ty, "ItemStack") {
+            format!(
+                "crate::game::api_values::TryIntoEnginePreservingCount::try_into_engine_preserving_count(&{name}, self.items())"
+            )
         } else if !checked_write && read_only_stack(&arg.ty) {
             // Only a write imposes resident maxima: a stack vanilla stores (damage above its
             // maximum, say) still answers a read.

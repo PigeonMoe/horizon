@@ -1424,6 +1424,54 @@ impl Game<'_> {
         packets
     }
 
+    /// One particle addressed solely to the current player handle.
+    pub(super) fn player_particle(
+        &mut self,
+        player: PlayerRef,
+        options: &horizon_client::particles::ParticleOptions,
+        state: Option<horizon_world::registry::BlockStateId>,
+        at: [f64; 3],
+    ) -> bool {
+        let Some(uuid) = self.message_player_uuid(player) else {
+            return false;
+        };
+        let state_ok = |id| self.pack.assets.registry.state(id).is_some();
+        if !super::native_hooks::mod_particles_ok(options, state, state_ok, at, [0.0; 3], 0.0) {
+            return false;
+        }
+        let Some(particle) = self.network_particle(options, state) else {
+            return false;
+        };
+        if particle.horizon_only()
+            && !self
+                .online_player_record(player)
+                .is_some_and(Guest::is_horizon)
+        {
+            return false;
+        }
+        self.native_send(
+            uuid,
+            C::LevelParticles(play::LevelParticles {
+                particle,
+                override_limiter: false,
+                always_show: false,
+                pos: at,
+                dist: [0.0; 3],
+                max_speed: [0.0; 3],
+                count: 1,
+                randomization: 0,
+            }),
+        )
+    }
+
+    /// Last language supplied in the connecting or current client information.
+    pub(super) fn player_client_language(&self, player: PlayerRef) -> Option<String> {
+        if let Some(guest) = self.online_player_record(player) {
+            return Some(guest.info.language.clone());
+        }
+        (self.native_acting_player() == Some(player)).then(|| self.settings.language.clone())
+    }
+
     /// The lines over and under that player's list of players (Tab):
     /// `ClientboundTabListPacket`, an empty text for none. False when they
     /// aren't on.

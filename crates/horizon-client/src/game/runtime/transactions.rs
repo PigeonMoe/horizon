@@ -361,6 +361,8 @@ pub(super) enum After {
     PlayerEquipment(u128),
     /// `Player.drop(stack, false)` by the player with this UUID: what no longer fits.
     PlayerDrop(u128, ItemStack),
+    /// A natural item drop at a validated position in another level.
+    NaturalItemDrop(mod_api::LevelRef, [f64; 3], ItemStack),
     GivePickup(u128, ItemStack),
     InventoryTrigger(u128),
     GiveRest(
@@ -1381,6 +1383,9 @@ impl Game<'_> {
             After::Block(..) => {}
             After::Drop(pos, stack) => {
                 self.spawn_item(stack, pos.map(|p| f64::from(p) + 0.5), [0.0; 3], 10);
+            }
+            After::NaturalItemDrop(level, position, stack) => {
+                self.finish_natural_item_drop(level, position, stack);
             }
             After::GivePickup(uuid, stack) => {
                 self.native_as_player(uuid, |g| g.give_pickup(stack));

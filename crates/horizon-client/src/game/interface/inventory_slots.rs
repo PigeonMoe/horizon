@@ -437,6 +437,10 @@ impl Game<'_> {
                 n,
                 &scale,
             )
+            .filter(|(_, result)| {
+                self.menu_env()
+                    .recipe_result_allowed("minecraft:crafting", &grid, result)
+            })
             .map(|(name, result)| (name.to_owned(), result))
     }
     pub(super) fn draw_inventory_slots(&mut self, batch: &mut HudBatch, ox: f32, oy: f32) {

@@ -91,8 +91,15 @@ pub trait BlockEntitiesBackend {
     /// client's copy. None for a stale/missing/vanilla entity. Item storage is separate.
     #[access(WorldOnly)]
     fn block_entity_data_slots(&self, entity: BlockEntityRef) -> Option<Vec<i32>>;
+    /// Side: server.
+    /// The elapsed and total cooking ticks of a loaded vanilla furnace, blast furnace
+    /// or smoker. None for a stale handle or another block entity type.
+    #[access(WorldOnly)]
+    fn block_entity_furnace_cooking(&self, entity: BlockEntityRef) -> Option<(i32, i32)>;
     /// Side: both.
-    /// Read a configured mod holder's declared internal item slot, without automation policy.
+    /// Read an internal item slot of a configured mod holder, a vanilla furnace
+    /// (including blast furnaces and smokers), or a brewing stand's ingredient slot (3).
+    /// ITEMS has its own automation policy.
     /// Removed, replaced or reloaded holders return BlockEntityItemError::Stale.
     #[access(WorldOnly)]
     fn block_entity_item_slot(
@@ -106,6 +113,20 @@ pub trait BlockEntitiesBackend {
 #[doc(hidden)]
 #[horizon_mod_api_macros::host_area]
 pub trait BlockEntitiesBackendMut {
+    /// Side: server.
+    /// Move this standing player head one cell to an adjacent air block with the given vanilla
+    /// rotation (0 to 15). The skull profile, saved data and its attachments move together.
+    /// Menus anchored at the former position close and the old handle becomes stale.
+    /// Both cells must be loaded in the level in place, and the target must be inside
+    /// the build limits and world border. This is a device move, with no player or item drops.
+    /// Returns `Ok(None)` for an occupied or otherwise unsuitable destination or a non-player head.
+    #[access(WorldOnly)]
+    fn block_entity_relocate_player_head(
+        &mut self,
+        entity: BlockEntityRef,
+        to: [i32; 3],
+        rotation: u8,
+    ) -> Result<Option<BlockEntityRef>, BlockEntityError>;
     /// Side: server.
     /// Change the lock through the same storage used by container opening and saving.
     #[access(WorldOnly)]
@@ -148,6 +169,18 @@ pub trait BlockEntitiesBackendMut {
         entity: BlockEntityRef,
         shapes: Option<BlockEntityShapes>,
     ) -> Result<bool, BlockEntityShapesError>;
+    /// Side: server.
+    /// Sets only the elapsed cooking time of a loaded vanilla furnace, blast furnace
+    /// or smoker in the level in place. A successful write joins the current transaction
+    /// and marks the chunk for saving. The open menu reads the live timer on its next sync.
+    /// Ok(false) for another block entity type, an unchanged timer or a value outside
+    /// `0..total`. Stale or unwritable handles return BlockEntityError::Stale.
+    #[access(WorldOnly)]
+    fn block_entity_set_furnace_cook_time(
+        &mut self,
+        entity: BlockEntityRef,
+        elapsed: i32,
+    ) -> Result<bool, BlockEntityError>;
     /// Side: server.
     /// Replaces the saved payload, retaining identity and position metadata.
     /// Uses the same transactional load and client update path as `merge_data`.
@@ -250,8 +283,11 @@ pub trait BlockEntitiesBackendMut {
         values: Vec<i32>,
     ) -> Result<bool, BlockEntityDataError>;
     /// Side: server.
-    /// Replace internal storage silently under the existing transaction; ITEMS routing is
-    /// separate. Removed, replaced or reloaded holders return BlockEntityItemError::Stale.
+    /// Replace a configured mod holder's internal storage silently under the existing
+    /// transaction. Vanilla furnace slots and a brewing stand's ingredient slot (3)
+    /// produce the normal container change notice at commit.
+    /// The caller authorises any transfer separately. ITEMS retains its automation filters.
+    /// Removed, replaced or reloaded holders return BlockEntityItemError::Stale.
     #[access(WorldOnly)]
     fn block_entity_set_item_slot(
         &mut self,

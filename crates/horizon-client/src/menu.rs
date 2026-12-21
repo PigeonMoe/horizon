@@ -134,8 +134,7 @@ pub struct Env<'a> {
     pub limited_crafting: bool,
     /// The recipes the player knows (`ServerPlayer.getRecipeBook().contains(id)`).
     pub known_recipes: Option<&'a dyn KnownRecipes>,
-    /// The mods' `menu_slot_rules`, lent by the game with the read-only `Host` behind it (none
-    /// keeps every slot's own answer: a data-only consumer, or a click made without the game).
+    /// Read-only slot rules from the game. Data-only consumers keep the menu's own answers.
     pub slot_rules: Option<&'a dyn SlotRules>,
     /// `ItemPart::item_name`, lent by the game with the read-only `Host` behind it so
     /// `AnvilMenu.createResult` compares the rename box against the same hover name the client
@@ -163,6 +162,21 @@ impl<'a> Env<'a> {
             || crate::stations::hover_name(self.names, stack),
             |names| names.hover_name(stack),
         )
+    }
+}
+
+impl Env<'_> {
+    /// Whether the server's listeners allow this player's recipe result.
+    pub fn recipe_result_allowed(
+        &self,
+        menu: &str,
+        inputs: &[Option<ItemStack>],
+        result: &ItemStack,
+    ) -> bool {
+        self.loop_context.side() != LoopSide::Server
+            || self
+                .slot_rules
+                .is_none_or(|rules| rules.recipe_result_allowed(self.player, menu, inputs, result))
     }
 }
 
@@ -1001,6 +1015,7 @@ impl Menu {
                 crafted_counts: Vec::new(),
                 merchant_remove_count: 0,
                 brewed: Vec::new(),
+                brewing_click_notice: None,
                 brewed_potion_hook: false,
                 brewed_potion_takes: Vec::new(),
                 item_smelted_hook: false,
@@ -1576,15 +1591,22 @@ impl Menu {
 
     /// `SmithingMenu.createResult`.
     fn smith_result(&mut self, env: &Env) {
+        // Only the server has the smithing recipe lookup and prepares the result.
+        // A client keeps the last result the server put in its result slot.
+        if env.loop_context.side() != LoopSide::Server {
+            return;
+        }
         self.touch();
         if env.loop_context.side() == LoopSide::Client {
             self.state.containers[RESULT][0] = None;
             return;
         }
-        let [a, b, c] = [0, 1, 2].map(|i| self.state.containers[MAIN][i].as_ref());
-        self.state.containers[RESULT][0] =
-            env.station_recipes
-                .smithing_result(env.loop_context, env.enchantments, a, b, c);
+        let inputs = &self.state.containers[MAIN][..3];
+        let [a, b, c] = [0, 1, 2].map(|i| inputs[i].as_ref());
+        self.state.containers[RESULT][0] = env
+            .station_recipes
+            .smithing_result(env.loop_context, env.enchantments, a, b, c)
+            .filter(|result| env.recipe_result_allowed("minecraft:smithing", inputs, result));
     }
 
     /// `SmithingMenu.slotsChanged`'s `hasRecipeError`: every input filled and no result.
@@ -1868,11 +1890,34 @@ impl Menu {
     fn vanilla_may_pickup(&self, env: &Env, s: usize) -> bool {
         match self.state.slots[s].role {
             Role::Inert | Role::Hidden => false,
-            Role::CraftResult => self.crafting_result_is_current(env, s),
+            Role::CraftResult => {
+                self.slot(s)
+                    .is_none_or(|result| self.crafting_rule_allows(env, result))
+                    && self.crafting_result_is_current(env, s)
+            }
             // AnvilMenu.mayPickup: the levels to pay, and a price.
             Role::CombineResult if self.state.kind == Kind::Anvil => {
                 (self.state.creative || self.state.levels >= self.state.data[0])
                     && self.state.data[0] > 0
+            }
+            Role::CombineResult if self.state.kind == Kind::Smithing => {
+                self.slot(s).is_none_or(|result| {
+                    env.recipe_result_allowed(
+                        "minecraft:smithing",
+                        &self.state.containers[MAIN][..3],
+                        result,
+                    )
+                })
+            }
+            Role::GrindResult | Role::CartoResult => {
+                let menu = if self.state.kind == Kind::Grindstone {
+                    "minecraft:grindstone"
+                } else {
+                    "minecraft:cartography_table"
+                };
+                self.slot(s).is_none_or(|result| {
+                    env.recipe_result_allowed(menu, &self.state.containers[MAIN][..2], result)
+                })
             }
             Role::MerchantResult => self
                 .merchant
@@ -2248,20 +2293,27 @@ impl Menu {
                     .map(|(_, scale)| scale)
             },
         );
-        let result = found.and_then(|(id, stack)| {
-            if env.limited_crafting {
-                // `RecipeCraftingHolder.setRecipeUsed`: special recipes or known recipes craft.
-                let is_special = env.recipes.recipe(id).is_some_and(|r| r.is_special());
-                let known = env.known_recipes.is_some_and(|book| book.knows(id));
-                if !is_special && !known {
-                    return None;
+        let result = found
+            .and_then(|(id, stack)| {
+                if env.limited_crafting {
+                    // `RecipeCraftingHolder.setRecipeUsed`: special recipes or known recipes craft.
+                    let is_special = env.recipes.recipe(id).is_some_and(|r| r.is_special());
+                    let known = env.known_recipes.is_some_and(|book| book.knows(id));
+                    if !is_special && !known {
+                        return None;
+                    }
                 }
-            }
-            Some((id.to_owned(), stack))
-        });
+                Some((id.to_owned(), stack))
+            })
+            .filter(|(_, result)| self.crafting_rule_allows(env, result));
         let (used, result) = result.unzip();
         self.state.recipe_used = used;
         self.state.containers[RESULT][0] = result;
+    }
+
+    fn crafting_rule_allows(&self, env: &Env, result: &ItemStack) -> bool {
+        !matches!(self.state.kind, Kind::Inventory | Kind::Crafting)
+            || env.recipe_result_allowed("minecraft:crafting", &self.state.containers[GRID], result)
     }
 
     /// The recipe a crafting result's take awards and checks against:
@@ -4395,6 +4447,205 @@ pub(crate) mod tests {
             menu.settle(env);
             assert_eq!(menu.slot(0).map(|s| s.count), Some(4));
             assert_eq!(menu.quick_move_landing(env, 0), [45]);
+        });
+    }
+
+    struct TaggedIngredients;
+    impl SlotRules for TaggedIngredients {
+        fn listens(&self, _: &str) -> bool {
+            false
+        }
+
+        fn rule(
+            &self,
+            _: &str,
+            _: usize,
+            _: &ItemStack,
+            _: SlotContext<'_>,
+            _: &mut bool,
+            _: &mut u32,
+        ) {
+        }
+
+        fn recipe_result_allowed(
+            &self,
+            _: Option<u128>,
+            menu: &str,
+            inputs: &[Option<ItemStack>],
+            _: &ItemStack,
+        ) -> bool {
+            match menu {
+                "minecraft:crafting" => assert!(matches!(inputs.len(), 4 | 9)),
+                "minecraft:smithing" => assert_eq!(inputs.len(), 3),
+                "minecraft:grindstone" | "minecraft:cartography_table" => {
+                    assert_eq!(inputs.len(), 2);
+                }
+                other => panic!("Unexpected result menu {other}"),
+            }
+            !inputs.iter().flatten().any(|stack| stack.damage == 1)
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn player_recipe_rules_leave_blocked_results_empty_and_inputs_untouched() {
+        for (kind, result_slot, input_slot) in [
+            (Kind::Inventory, 0, 4),
+            (Kind::Crafting, 0, 9),
+            (Kind::Smithing, 3, 2),
+        ] {
+            with_menu(kind, |base, menu| {
+                let env = Env {
+                    slot_rules: Some(&TaggedIngredients),
+                    ..*base
+                };
+                menu.creative = false;
+                let (ingredient, output) = if kind == Kind::Smithing {
+                    menu.set_slot(&env, 0, stack("netherite_upgrade_smithing_template", 1));
+                    menu.set_slot(&env, 1, stack("diamond_sword", 1));
+                    ("netherite_ingot", "netherite_sword")
+                } else {
+                    ("oak_log", "oak_planks")
+                };
+                let mut blocked = stack(ingredient, 2).unwrap();
+                blocked.damage = 1;
+                menu.set_slot(&env, input_slot, Some(blocked.clone()));
+                assert!(menu.slot(result_slot).is_none());
+                // A previous result or another provider cannot let a click use these inputs.
+                menu.load_slot(result_slot, stack(output, 1));
+                menu.click(&env, result_slot as i32, 0, Input::QuickMove)
+                    .unwrap();
+                assert_eq!(menu.slot(input_slot), Some(&blocked));
+                assert!(menu.containers[PLAYER].iter().all(Option::is_none));
+                menu.set_slot(&env, input_slot, stack(ingredient, 2));
+                assert_eq!(
+                    menu.slot(result_slot).map(|stack| stack.item.as_ref()),
+                    Some(format!("minecraft:{output}").as_str())
+                );
+                menu.click(&env, result_slot as i32, 0, Input::QuickMove)
+                    .unwrap();
+                let remaining = menu.slot(input_slot).map_or(0, |stack| stack.count);
+                assert_eq!(remaining, u32::from(kind == Kind::Smithing));
+            });
+        }
+    }
+
+    #[test]
+    fn player_recipe_rules_protect_stale_grindstone_and_cartography_results() {
+        for (kind, first, second, output) in [
+            (Kind::Grindstone, "iron_sword", "iron_sword", "iron_sword"),
+            (Kind::Cartography, "filled_map", "paper", "filled_map"),
+        ] {
+            bare_env(|base| {
+                let mut menu = Menu::new(kind);
+                let env = Env {
+                    slot_rules: Some(&TaggedIngredients),
+                    ..*base
+                };
+                let first = stack(first, 1);
+                let mut second = stack(second, 1).unwrap();
+                second.damage = 1;
+                menu.set_slot(&env, 0, first.clone());
+                menu.set_slot(&env, 1, Some(second.clone()));
+                let preview = stack(output, 1);
+                menu.load_slot(2, preview.clone());
+                menu.creative = true;
+                for (input, button) in
+                    [(Input::Pickup, 0), (Input::QuickMove, 0), (Input::Clone, 2)]
+                {
+                    menu.click(&env, 2, button, input).unwrap();
+                    assert_eq!(menu.slot(0), first.as_ref());
+                    assert_eq!(menu.slot(1), Some(&second));
+                    assert_eq!(menu.slot(2), preview.as_ref());
+                    assert!(menu.carried.is_none());
+                    assert!(menu.containers[PLAYER].iter().all(Option::is_none));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_brewing_click_sees_the_original_cursor_and_player_inventory() {
+        struct BrewingRules;
+        impl SlotRules for BrewingRules {
+            fn listens(&self, _: &str) -> bool {
+                false
+            }
+
+            fn rule(
+                &self,
+                _: &str,
+                _: usize,
+                _: &ItemStack,
+                _: SlotContext<'_>,
+                _: &mut bool,
+                _: &mut u32,
+            ) {
+            }
+
+            fn listens_to_brewing_clicks(&self) -> bool {
+                true
+            }
+
+            fn brewing_click(
+                &self,
+                player: Option<u128>,
+                _: usize,
+                player_slot: bool,
+                hotbar_swap: bool,
+                clicked: Option<&ItemStack>,
+                carried: Option<&ItemStack>,
+            ) -> Result<(), Option<crate::text::Text>> {
+                assert_eq!(player, Some(7));
+                let offered = if player_slot { clicked } else { carried };
+                if hotbar_swap {
+                    Err(None)
+                } else if offered.is_some_and(|stack| stack.damage == 1) {
+                    Err(Some(crate::text::Text::literal("test denial")))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        bare_env(|base| {
+            let env = Env {
+                slot_rules: Some(&BrewingRules),
+                ..*base
+            };
+            let mut menu = Menu::new(Kind::Brewing);
+            let normal = stack("glass_bottle", 1).unwrap();
+            let marked = ItemStack {
+                damage: 1,
+                ..normal.clone()
+            };
+            menu.carried = Some(marked.clone());
+            menu.click(&env, 0, 0, Input::Pickup).unwrap();
+            assert_eq!(menu.carried.as_ref(), Some(&marked));
+            assert!(menu.slot(0).is_none());
+            assert!(menu.brewing_click_notice.take().is_some());
+
+            menu.carried = None;
+            menu.set_player_item(0, Some(marked.clone()));
+            let player_slot = menu
+                .state
+                .slots
+                .iter()
+                .position(|slot| slot.container == PLAYER && slot.index == 0)
+                .unwrap() as i32;
+            menu.click(&env, player_slot, 0, Input::QuickMove).unwrap();
+            assert_eq!(menu.slot(player_slot as usize), Some(&marked));
+            assert!(menu.slot(0).is_none());
+            assert!(menu.brewing_click_notice.take().is_some());
+
+            menu.set_player_item(0, Some(normal.clone()));
+            menu.click(&env, 0, 0, Input::Swap).unwrap();
+            assert_eq!(menu.slot(player_slot as usize), Some(&normal));
+            assert!(menu.slot(0).is_none());
+            assert!(menu.brewing_click_notice.is_none());
+            menu.click(&env, player_slot, 0, Input::QuickMove).unwrap();
+            assert!(menu.slot(player_slot as usize).is_none());
+            assert_eq!(menu.slot(0), Some(&normal));
         });
     }
 

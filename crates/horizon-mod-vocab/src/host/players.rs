@@ -575,6 +575,11 @@ pub trait PlayersClientHost {
 #[horizon_mod_api_macros::host_area]
 pub trait PlayersBackend {
     /// Side: server.
+    /// The current locale from the player's Client Information, including the one
+    /// supplied while connecting. None for a stale or unavailable player.
+    #[access(WorldOnly)]
+    fn player_client_language(&self, player: PlayerRef) -> Option<String>;
+    /// Side: server.
     /// Original UUID while its clone hook is active, otherwise None.
     #[access(WorldOnly)]
     fn original_player_uuid(&self, original_player: OriginalPlayerRef) -> Option<u128>;
@@ -1221,6 +1226,18 @@ pub trait PlayersBackendMut {
     #[access(WorldOnly)]
     fn player_clear_title(&mut self, player: PlayerRef, reset: bool) -> bool;
     /// Side: server.
+    /// Show one stationary particle at `at` to one player. A block particle
+    /// needs its block state and an item particle needs an item stack. Returns
+    /// false for a stale player, an unavailable network, or an invalid particle.
+    #[access(WorldOnly)]
+    fn player_particle(
+        &mut self,
+        player: PlayerRef,
+        options: &ParticleOptions,
+        state: Option<BlockState>,
+        at: [f64; 3],
+    ) -> bool;
+    /// Side: server.
     /// The lines over and under that player's list of players (Tab):
     /// `ClientboundTabListPacket`, an empty text for none. False when they
     /// aren't on.
@@ -1863,6 +1880,20 @@ pub trait PlayersBackendMut {
         stack: ItemStack,
         thrown_by_player: bool,
     ) -> Result<Option<ItemStack>, StackWriteError>;
+    /// Side: server.
+    /// Drops a caller-owned stack at this player's feet as Paper's `World.dropItemNaturally`
+    /// does: it has no owner or thrower, uses random offsets and motion, and can be picked up
+    /// after 10 ticks. It accepts counts through 99 even when they exceed the item's slot limit.
+    /// True once accepted. A drop in another level during a transaction spawns on root commit,
+    /// subject to the normal entity join policy. False for an unavailable player or a drop
+    /// refused before it could be staged.
+    #[access(WorldOnly)]
+    #[preserve_stack_count]
+    fn player_drop_item_naturally(
+        &mut self,
+        player: PlayerRef,
+        stack: ItemStack,
+    ) -> Result<bool, StackWriteError>;
     /// Side: server.
     /// Remove a fake without treating it as a disconnect or saving it.
     #[access(WorldOnly)]

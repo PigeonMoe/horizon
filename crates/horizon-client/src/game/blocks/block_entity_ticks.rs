@@ -12,7 +12,7 @@ use horizon_client::{
     block_entity_anim::Ticker,
     containers::{BlockEntity, FurnaceKind, HOPPER_SLOTS},
     fast_hash::FxHashSet,
-    furnace::{Cooked, FurnaceCooking},
+    furnace::{Cooked, FurnaceAdjustment, FurnaceCooking},
 };
 use horizon_core::position::BlockPos;
 use horizon_gameplay::block_entity_ticks::{block_ticking_at, ticker_name};
@@ -800,6 +800,68 @@ impl Game<'_> {
         self.with_level(|b, level, ticks| b.tick_daylight_detector(level, ticks, at));
         let _ = self.process_level_events();
     }
+
+    fn adjust_furnace(&self, entity: mod_api::BlockEntityRef, adjustment: FurnaceAdjustment<'_>) {
+        use crate::game::api_values::{TryIntoApi, TryIntoEngine};
+        use mod_api::FurnaceProcessStage as Stage;
+        let time = self.world.game_time;
+        match adjustment {
+            FurnaceAdjustment::Fuel { fuel, duration } => {
+                let Ok(fuel) = fuel.try_into_api() else {
+                    return;
+                };
+                let mut stage = Stage::Fuel {
+                    fuel,
+                    duration: *duration,
+                };
+                self.native_furnace_process(entity, time, &mut stage);
+                if let Stage::Fuel {
+                    duration: answer, ..
+                } = stage
+                {
+                    *duration = answer;
+                }
+            }
+            FurnaceAdjustment::Result {
+                input,
+                previous,
+                result,
+            } => {
+                let (Ok(input), Ok(previous), Ok(proposed)) = (
+                    input.try_into_api(),
+                    previous.map(TryIntoApi::try_into_api).transpose(),
+                    result.as_ref().map(TryIntoApi::try_into_api).transpose(),
+                ) else {
+                    return;
+                };
+                let mut stage = Stage::Result {
+                    input,
+                    previous,
+                    result: proposed.clone(),
+                };
+                self.native_furnace_process(entity, time, &mut stage);
+                if let Stage::Result { result: answer, .. } = stage
+                    && proposed != answer
+                {
+                    *result = answer.and_then(|answer| answer.try_into_engine(self.items()).ok());
+                }
+            }
+            FurnaceAdjustment::Progress { elapsed, total } => {
+                let mut stage = Stage::Progress {
+                    elapsed: *elapsed,
+                    total,
+                };
+                self.native_furnace_process(entity, time, &mut stage);
+                if let Stage::Progress {
+                    elapsed: answer, ..
+                } = stage
+                {
+                    *elapsed = answer;
+                }
+            }
+        }
+    }
+
     /// `AbstractFurnaceBlockEntity.serverTick` of the furnace at `pos`, and
     /// its block's `lit` following it.
     pub(super) fn tick_furnace(&mut self, pos: Pos) -> Result<()> {
@@ -830,23 +892,40 @@ impl Game<'_> {
                 && matches!(self.world.block_entities.get(&pos), Some(BlockEntity::Furnace(f))
                     if f.lit_remaining <= 1 && f.items[1].as_ref().is_some_and(|s|
                         mod_api::__private::item_listens(mod_api::HookId::CraftingRemainder, &s.item)));
-            let (lit, cooked) = if needs_part {
+            let process = if self.native_authoritative()
+                && mod_api::__private::listened(mod_api::HookId::FurnaceProcess)
+            {
+                self.level(self.dim.id())
+                    .and_then(|level| self.block_entity(level, [pos.0, pos.1, pos.2]))
+            } else {
+                None
+            };
+            let (lit, cooked) = if needs_part || process.is_some() {
                 let Some(BlockEntity::Furnace(original)) = self.world.block_entities.get(&pos)
                 else {
                     return Ok(());
                 };
                 let mut furnace = original.clone();
-                let ticked = furnace.tick_to_burn(
+                let adjust = |operation: FurnaceAdjustment<'_>| {
+                    if let Some(entity) = process {
+                        self.adjust_furnace(entity, operation);
+                    }
+                };
+                let ticked = furnace.tick_to_burn_adjusted(
                     &self.loop_context,
                     world_recipes!(self),
                     world_items!(self),
                     world_providers!(self),
                     &mut drops,
                     &|s| self.crafting_remainder(s),
+                    Some(&adjust),
                 );
-                self.world
-                    .block_entities
-                    .insert(pos, BlockEntity::Furnace(furnace));
+                // The handle and the attachment generation must survive a cook.
+                let Some(BlockEntity::Furnace(original)) = self.world.block_entities.get_mut(&pos)
+                else {
+                    return Ok(());
+                };
+                *original = furnace;
                 ticked
             } else {
                 let Some(BlockEntity::Furnace(furnace)) = self.world.block_entities.get_mut(&pos)
@@ -865,7 +944,7 @@ impl Game<'_> {
             };
             // Whether `burn` made the result: a listener that edits the output slot
             // can't fake or hide the smelt.
-            let made = cooked.is_some_and(|cooked| self.make_furnace_result(pos, cooked));
+            let made = cooked.is_some_and(|cooked| self.make_furnace_result(pos, cooked, process));
             let Some(BlockEntity::Furnace(f)) = self.world.block_entities.get(&pos) else {
                 // A mod's `prepare_block_craft` took the furnace away: what fell from it
                 // this tick still falls.
@@ -937,7 +1016,12 @@ impl Game<'_> {
     /// result left, or one the output can't take, nothing is made: the input stays, as in
     /// vanilla's tick when the recipe's result is empty, and the cook starts again.
     /// Whether the result was made.
-    fn make_furnace_result(&mut self, pos: Pos, cooked: Cooked) -> bool {
+    fn make_furnace_result(
+        &mut self,
+        pos: Pos,
+        cooked: Cooked,
+        process: Option<mod_api::BlockEntityRef>,
+    ) -> bool {
         let Cooked { recipe, result } = cooked;
         let recipe_result = result.clone();
         let mut result = Some(result);
@@ -949,6 +1033,26 @@ impl Game<'_> {
                 &kind,
                 Some(recipe.as_str()),
                 &mut result,
+            );
+        }
+        if let Some(entity) = process {
+            let Some((_, BlockEntity::Furnace(current))) = self.native_block_entity_target(entity)
+            else {
+                return false;
+            };
+            let Some(input) = current.items[0].as_ref() else {
+                return false;
+            };
+            if result.is_none() {
+                return false;
+            }
+            self.adjust_furnace(
+                entity,
+                FurnaceAdjustment::Result {
+                    input,
+                    previous: current.items[2].as_ref(),
+                    result: &mut result,
+                },
             );
         }
         // Only a result a mod changed is turned away for passing the stack size
@@ -2244,5 +2348,304 @@ mod own_block_entity_tests {
                 assert_eq!(HEARD.load(std::sync::atomic::Ordering::SeqCst), 1);
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod furnace_process_tests {
+    use super::*;
+    use crate::game::native_entity_refs::tests::{run_on_guest_stack, with_game};
+    use horizon_client::{chunk::Chunk, items::ItemStack};
+    use mod_api::{
+        AttachmentCodec, AttachmentType, Compound, FurnaceProcessEvent, FurnaceProcessStage,
+        Holder, Host, ModEntry, Tag, wire::Writer,
+    };
+    use std::sync::Arc;
+
+    const POSITION: [i32; 3] = [1, 64, 1];
+
+    static MARKER: AttachmentType<Compound> = AttachmentType {
+        namespace: "furnace-test",
+        name: "enhanced",
+        default: Compound::new,
+        codec: Some(AttachmentCodec {
+            encode: |data| Ok(data.clone()),
+            decode: |data| Ok(data.clone()),
+        }),
+        copy_on_death: false,
+        sync: false,
+    };
+
+    struct Process {
+        wasm: bool,
+    }
+
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Process {
+        fn furnace_process(&self, host: &dyn Host, event: &mut FurnaceProcessEvent<'_>) {
+            if host
+                .block_entity_saved_attachment(event.entity, MARKER.namespace, MARKER.name)
+                .is_none()
+            {
+                return;
+            }
+            let mut stage = event.stage.clone();
+            match &mut stage {
+                FurnaceProcessStage::Fuel { duration, .. } => *duration *= 2,
+                FurnaceProcessStage::Progress { elapsed, total } if event.game_time == 10 => {
+                    *elapsed = *total - 1;
+                }
+                FurnaceProcessStage::Result {
+                    result, previous, ..
+                } => {
+                    let spare = 64 - previous.as_ref().unwrap().count();
+                    result.as_mut().unwrap().set_count(spare).unwrap();
+                }
+                _ => {}
+            }
+            if self.wasm {
+                wasm_answer(host, event, stage);
+            } else {
+                *event.stage = stage;
+            }
+        }
+    }
+
+    fn wasm_answer(
+        host: &dyn Host,
+        event: &mut FurnaceProcessEvent<'_>,
+        stage: FurnaceProcessStage,
+    ) {
+        let mut reply = Writer::new();
+        reply.put(&event.entity);
+        reply.put(&event.game_time);
+        reply.put(&stage);
+        let mut input = Writer::new();
+        input.put(&event.entity);
+        input.put(&MARKER.namespace.to_owned());
+        input.put(&MARKER.name.to_owned());
+        let mut marker = Writer::new();
+        marker.put(&Some(Compound::from([("present".into(), Tag::Byte(1))])));
+        let escape = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .map(|byte| format!("\\{byte:02x}"))
+                .collect::<String>()
+        };
+        let check_marker = marker
+            .bytes()
+            .iter()
+            .enumerate()
+            .map(|(offset, byte)| {
+                format!(
+                    "i32.const {} i32.load8_u i32.const {byte} i32.ne if unreachable end ",
+                    16_384 + offset
+                )
+            })
+            .collect::<String>();
+        let marker_call =
+            horizon_mod_wasm::fixture::import_id("Host", "block_entity_saved_attachment").unwrap();
+        let module = wat::parse_str(format!(
+            r#"(module
+              (@custom "dylink.0" "\01\04\00\00\00\00")
+              (import "env" "memory" (memory 1))
+              (import "env" "__indirect_function_table" (table 1 funcref))
+              (import "horizon" "host" (func $host (param i32 i32 i32 i32 i32) (result i32)))
+              (import "horizon" "host_reply" (func (param i32)))
+              (func (export "horizon_layout") (result i64) i64.const {layout})
+              (data (i32.const 4096) "{input}")
+              (data (i32.const 8192) "{reply}")
+              (func (export "horizon_in") (param i32) (result i32) i32.const 512)
+              (func (export "horizon_hook") (param i32) (result i64)
+                i32.const {marker_call} i32.const 4096 i32.const {input_len}
+                i32.const 16384 i32.const 8192 call $host drop
+                {check_marker}
+                i64.const {reply_address}))"#,
+            layout = *mod_api::wire::LAYOUT,
+            input = escape(input.bytes()),
+            input_len = input.bytes().len(),
+            reply = escape(reply.bytes()),
+            reply_address = (8192u64 << 32) | reply.bytes().len() as u64,
+        ))
+        .unwrap();
+        let module = horizon_mod_wasm::fixture::module(&module).unwrap();
+        mod_api::Hooks::furnace_process(&module, host, event);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_live_furnace_timer_write_preserves_inventory_and_precedes_the_native_step() {
+        run_on_guest_stack(|| {
+            with_game(|game| {
+                use mod_api::{BlockEntityError, HostTransaction};
+
+                game.options.dedicated = Some(Vec::new());
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                game.build_registries();
+                let level = game.level("minecraft:overworld").unwrap();
+                let state = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:furnace")
+                    .unwrap();
+                let mut handles = Vec::new();
+                for (pos, cooking) in [(POSITION, true), ([2, 64, 1], true), ([3, 64, 1], false)] {
+                    let [x, y, z] = pos;
+                    game.world.set(x, y, z, state).unwrap();
+                    let mut entity = BlockEntity::for_block("minecraft:furnace").unwrap();
+                    if cooking && let BlockEntity::Furnace(furnace) = &mut entity {
+                        furnace.set_input(
+                            &game.loop_context,
+                            game.recipes(),
+                            game.items(),
+                            Some(ItemStack::new("minecraft:raw_iron", 2)),
+                        );
+                        furnace.items[1] = Some(ItemStack::new("minecraft:coal", 2));
+                        furnace.cooking_timer = 7;
+                    }
+                    game.world.block_entities.insert((x, y, z), entity);
+                    handles.push(game.block_entity(level, pos).unwrap());
+                }
+                let [enhanced, control, idle] = handles.as_slice() else {
+                    unreachable!()
+                };
+                let [enhanced, control, idle] = [*enhanced, *control, *idle];
+                game.world.modified.clear();
+                let host = game as &mut dyn mod_api::ServerHost;
+                assert_eq!(enhanced.furnace_cooking(host), Some((7, 200)));
+                assert_eq!(idle.furnace_cooking(host).unwrap().0, 0);
+                assert_eq!(enhanced.set_furnace_cook_time(host, 200), Ok(false));
+                let rolled_back: std::result::Result<(), ()> = host.transaction(|host, _| {
+                    assert_eq!(enhanced.set_furnace_cook_time(host, 65), Ok(true));
+                    Err(())
+                });
+                assert!(rolled_back.is_err());
+                assert_eq!(enhanced.furnace_cooking(host), Some((7, 200)));
+
+                assert_eq!(enhanced.set_furnace_cook_time(host, 199), Ok(true));
+                assert_eq!(control.furnace_cooking(host), Some((7, 200)));
+                assert!(game.world.modified.contains(&(0, 0)));
+                game.tick_furnace((1, 64, 1)).unwrap();
+                game.tick_furnace((2, 64, 1)).unwrap();
+                game.tick_furnace((3, 64, 1)).unwrap();
+                let host = game as &mut dyn mod_api::ServerHost;
+                assert_eq!(enhanced.furnace_cooking(host), Some((0, 200)));
+                assert_eq!(control.furnace_cooking(host), Some((8, 200)));
+                assert_eq!(idle.furnace_cooking(host).unwrap().0, 0);
+                let Some(BlockEntity::Furnace(furnace)) =
+                    game.world.block_entities.get(&(1, 64, 1))
+                else {
+                    panic!("expected furnace");
+                };
+                assert_eq!(furnace.items[0].as_ref().unwrap().count, 1);
+                assert_eq!(furnace.items[1].as_ref().unwrap().count, 1);
+                assert_eq!(
+                    furnace.items[2].as_ref().unwrap().item.as_ref(),
+                    "minecraft:iron_ingot"
+                );
+                game.world.block_entities.remove(&(1, 64, 1));
+                let host = game as &mut dyn mod_api::ServerHost;
+                assert_eq!(
+                    enhanced.set_furnace_cook_time(host, 7),
+                    Err(BlockEntityError::Stale)
+                );
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn stock_furnace_process_preserves_its_generation_and_native_inventory() {
+        run_on_guest_stack(|| {
+            for wasm in [false, true] {
+                let mods = vec![ModEntry::new("furnace-test", Box::new(Process { wasm }))];
+                mod_platform::testing::with_mods(mods.into(), || {
+                    with_game(|game| {
+                        game.options.dedicated = Some(Vec::new());
+                        game.world
+                            .chunks
+                            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                        game.build_registries();
+                        let level = game.level("minecraft:overworld").unwrap();
+                        let state = game
+                            .pack
+                            .assets
+                            .registry
+                            .default_state("minecraft:furnace")
+                            .unwrap();
+                        let [x, y, z] = POSITION;
+                        let key = (x, y, z);
+                        game.world.set(x, y, z, state).unwrap();
+                        let BlockEntity::Furnace(mut furnace) =
+                            BlockEntity::for_block("minecraft:furnace").unwrap()
+                        else {
+                            panic!("fixture must use a stock furnace");
+                        };
+                        furnace.set_input(
+                            &game.loop_context,
+                            game.recipes(),
+                            game.items(),
+                            Some(ItemStack::new("minecraft:raw_iron", 2)),
+                        );
+                        furnace.items[1] = Some(ItemStack::new("minecraft:coal", 2));
+                        furnace.items[2] = Some(ItemStack::new("minecraft:iron_ingot", 61));
+                        game.world
+                            .block_entities
+                            .insert(key, BlockEntity::Furnace(furnace));
+                        let entity = game.block_entity(level, POSITION).unwrap();
+                        MARKER
+                            .set(
+                                game as &mut dyn mod_api::ServerHost,
+                                Holder::BlockEntity(POSITION),
+                                Compound::from([("present".into(), Tag::Byte(1))]),
+                            )
+                            .unwrap();
+                        game.world.game_time = 10;
+                        game.tick_furnace(key).unwrap();
+                        let Some(BlockEntity::Furnace(furnace)) =
+                            game.world.block_entities.get(&key)
+                        else {
+                            panic!("stock furnace has to survive its tick");
+                        };
+                        assert_eq!((furnace.lit_total, furnace.lit_remaining), (3200, 3200));
+                        assert_eq!(furnace.cooking_timer, 199);
+                        assert_eq!(furnace.items[1].as_ref().unwrap().count, 1);
+
+                        game.world.game_time = 11;
+                        game.tick_furnace(key).unwrap();
+                        let Some(BlockEntity::Furnace(furnace)) =
+                            game.world.block_entities.get(&key)
+                        else {
+                            panic!("stock furnace has to survive its tick");
+                        };
+                        assert_eq!(furnace.items[0].as_ref().unwrap().count, 1);
+                        assert_eq!(furnace.items[2].as_ref().unwrap().count, 64);
+                        assert_eq!(furnace.recipes_used.values().copied().sum::<u32>(), 1);
+                        assert_eq!(game.block_entity(level, POSITION), Some(entity));
+                        assert!(
+                            game.block_entity_saved_attachment(
+                                entity,
+                                MARKER.namespace,
+                                MARKER.name
+                            )
+                            .is_some()
+                        );
+
+                        game.tick_furnace(key).unwrap();
+                        let Some(BlockEntity::Furnace(furnace)) =
+                            game.world.block_entities.get(&key)
+                        else {
+                            panic!("full output does not replace the furnace");
+                        };
+                        assert_eq!(furnace.items[0].as_ref().unwrap().count, 1);
+                        assert_eq!(furnace.items[2].as_ref().unwrap().count, 64);
+                        assert_eq!(furnace.recipes_used.values().copied().sum::<u32>(), 1);
+                    })
+                });
+            }
+        });
     }
 }
