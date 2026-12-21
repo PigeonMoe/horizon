@@ -3774,6 +3774,7 @@ impl Game<'_> {
         let back = console_level(self.dim).and_then(|dim| self.enter_command_level(dim));
         let source = super::commands::execute::Source {
             silent: false,
+            external_console: true,
             ..self.server_source()
         };
         let outer = self.command_source.replace(source);
