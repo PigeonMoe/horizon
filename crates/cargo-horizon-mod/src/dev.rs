@@ -743,7 +743,7 @@ fn compile_registry(
 
     // Rewrite staged Cargo.toml: drop SDK path deps (injected via RUSTC_WRAPPER) and set crate-type = ["dylib"].
     let mut staged_cargo = project.cargo.clone();
-    strip_sdk_dependencies(&mut staged_cargo);
+    prepare_registry_manifest(&mut staged_cargo);
     let lib = staged_cargo
         .entry("lib")
         .or_insert_with(|| toml::Value::Table(toml::Table::new()));
@@ -861,7 +861,12 @@ fn compile_registry(
     Ok(out_lib)
 }
 
-fn strip_sdk_dependencies(cargo: &mut toml::Table) {
+fn prepare_registry_manifest(cargo: &mut toml::Table) {
+    // The stage can be inside Horizon's own target/. Cargo must resolve
+    // only the copied mod, never its enclosing checkout's workspace.
+    cargo
+        .entry("workspace")
+        .or_insert_with(|| toml::Table::new().into());
     let strip = |table: &mut toml::Table| {
         table.retain(|key, value| {
             let pkg = value
@@ -871,20 +876,20 @@ fn strip_sdk_dependencies(cargo: &mut toml::Table) {
             !SDK_PACKAGES.iter().any(|(name, _)| *name == pkg)
         });
     };
-    if let Some(deps) = cargo
-        .get_mut("dependencies")
-        .and_then(toml::Value::as_table_mut)
-    {
-        strip(deps);
-    }
-    if let Some(targets) = cargo.get_mut("target").and_then(toml::Value::as_table_mut) {
-        for (_, target_table) in targets.iter_mut() {
-            if let Some(deps) = target_table
-                .as_table_mut()
-                .and_then(|t| t.get_mut("dependencies"))
-                .and_then(toml::Value::as_table_mut)
-            {
+    // Metadata resolves test dependencies too, even for a library build.
+    // The source package keeps all SDK paths for editing and local tests.
+    let strip_tables = |manifest: &mut toml::Table| {
+        for name in ["dependencies", "dev-dependencies"] {
+            if let Some(deps) = manifest.get_mut(name).and_then(toml::Value::as_table_mut) {
                 strip(deps);
+            }
+        }
+    };
+    strip_tables(cargo);
+    if let Some(targets) = cargo.get_mut("target").and_then(toml::Value::as_table_mut) {
+        for (_, target) in targets.iter_mut() {
+            if let Some(table) = target.as_table_mut() {
+                strip_tables(table);
             }
         }
     }

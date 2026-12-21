@@ -22,6 +22,42 @@ fn write_native_project(dir: &Path, extra_cargo: &str, extra_manifest: &str) {
 }
 
 #[test]
+fn registry_stage_resolves_under_an_unrelated_workspace_without_local_test_sdk_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stage = tmp.path().join("target/native/server/stage/mod");
+    fs::write(tmp.path().join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+    fs::create_dir_all(stage.join("src")).unwrap();
+    fs::write(stage.join("src/lib.rs"), "").unwrap();
+    let mut cargo: toml::Table = toml::from_str(r#"
+        [package]
+        name = "staged"
+        version = "1.0.0"
+        edition = "2024"
+        [dependencies]
+        horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+        [dev-dependencies]
+        horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api", features = ["testing"] }
+        [target.'cfg(unix)'.dev-dependencies]
+        api = { package = "horizon-mod-api", path = ".horizon/sdk/api/crates/horizon-mod-api" }
+    "#).unwrap();
+    prepare_registry_manifest(&mut cargo);
+    fs::write(stage.join("Cargo.toml"), cargo.to_string()).unwrap();
+    let result = Command::new(env!("CARGO"))
+        .current_dir(&stage)
+        .args(["metadata", "--offline", "--format-version", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let metadata: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(metadata["workspace_members"].as_array().unwrap().len(), 1);
+    assert_eq!(metadata["packages"][0]["name"], "staged");
+}
+
+#[test]
 fn the_pinned_sdk_must_match_the_requested_library_side() {
     let toolchain = Toolchain {
         rustc: "rustc".into(),
