@@ -1682,13 +1682,24 @@ impl Game<'_> {
     }
     /// `add_player_effect` with the cause the added-effect detail hook reports.
     pub(super) fn add_player_effect_by(&mut self, effect: EffectInstance, cause: &str) -> bool {
+        self.add_player_effect_if(effect, cause, |_| true)
+    }
+
+    pub(super) fn add_player_effect_if(
+        &mut self,
+        effect: EffectInstance,
+        cause: &str,
+        still_current: impl FnOnce(&Self) -> bool,
+    ) -> bool {
         // `LivingEntity.addEffect` refuses what cannot affect the entity;
         // players pass the tag check, but the `mob_effect_applicable` hook
         // is asked for every add.
         let key = effect
             .registry_index
             .and_then(mod_api::__private::effect_key_by_index);
-        if !self.can_be_affected_resolved(None, "minecraft:player", effect.id, key) {
+        if !self.can_be_affected_resolved(None, "minecraft:player", effect.id, key)
+            || !still_current(self)
+        {
             return false;
         }
         let id = effect.id;

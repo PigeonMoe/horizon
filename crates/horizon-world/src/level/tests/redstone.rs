@@ -1,5 +1,22 @@
 use super::*;
 
+#[test]
+#[ignore = "daily"]
+fn denying_one_block_physics_recipient_keeps_other_recipients() {
+    let mut w = world!();
+    let source = BlockPos::new(0, 0, 0);
+    let guarded = BlockPos::new(-1, 0, 0);
+    let unguarded = BlockPos::new(1, 0, 0);
+    let lamp = w.id("redstone_lamp", &[]);
+    let power = w.id("redstone_block", &[]);
+    w.set(guarded, lamp);
+    w.set(unguarded, lamp);
+    w.level.guarded_physics.insert(guarded);
+    assert!(w.set(source, power));
+    assert_eq!(w.prop(guarded, "lit"), "false");
+    assert_eq!(w.prop(unguarded, "lit"), "true");
+}
+
 /// `TripWireHookBlock.calculateState`, run when a hook is placed, scans
 /// `for i in 1..42` along the hook's facing for a hook facing back, and ends
 /// with `attached &= receiverPos > 1`: hooks attach from two to forty-one blocks

@@ -111,6 +111,44 @@ impl Game<'_> {
         self.spawn_loaded_entity_inner(key, tag, transferred, reason, false);
     }
 
+    /// Bind the first runtime object created for a source row, before the
+    /// ordinary join callbacks get a chance to remove it or admit another one.
+    pub(in crate::game) fn admit_saved_full_source_entity(
+        &mut self,
+        key: ChunkKey,
+        tag: Tag,
+    ) -> Option<u32> {
+        let provenance = self.save.provenance_on()
+            || self
+                .lan
+                .as_ref()
+                .is_some_and(|host| host.hub.provenance_on());
+        self.spawn_loaded_entity_inner(
+            key,
+            tag,
+            None,
+            horizon_client::world::EntityLoadReason::Ordinary,
+            provenance,
+        )
+    }
+
+    #[cfg(test)]
+    /// Admit one column through the normal loader while the caller holds
+    /// save visibility. The lifecycle caller controls the aggregate load notice.
+    pub(in crate::game) fn admit_loaded_column_entities(
+        &mut self,
+        key: ChunkKey,
+        tags: impl IntoIterator<Item = horizon_client::world::PendingEntity>,
+    ) -> usize {
+        let mut count = 0;
+        for pending in tags {
+            let (tag, reason) = pending.into_parts();
+            self.spawn_loaded_entity_reason(key, tag, None, reason);
+            count += 1;
+        }
+        count
+    }
+
     fn spawn_loaded_entity_inner(
         &mut self,
         key: ChunkKey,
@@ -118,7 +156,7 @@ impl Game<'_> {
         transferred: Option<crate::game::entity_initialization::TransferredEntityState>,
         reason: horizon_client::world::EntityLoadReason,
         disk_provenance: bool,
-    ) {
+    ) -> Option<u32> {
         let player_uuid = self.level.player_uuid;
         // A world older builds named by the offline profile names the player that
         // way in its entities too: migrate them as they load, so the next save of
@@ -146,7 +184,7 @@ impl Game<'_> {
                     && !super::super::general::quarantined_kind(&kind)
                     && !self.entity_type_exists(&kind)))
         {
-            return;
+            return None;
         }
         let is_mob = self.res.mob_types().contains_key(kind.as_str());
         if transferred.is_none()
@@ -166,7 +204,7 @@ impl Game<'_> {
             if !duplicate {
                 self.persist.unknown.entry(key).or_default().push(tag);
             }
-            return;
+            return None;
         }
         if !super::super::general::quarantined_kind(&kind) {
             drop_unleashable_leash(&mut tag, &kind, is_mob);
@@ -174,7 +212,7 @@ impl Game<'_> {
         let uuid = entity_nbt::uuid(&tag);
         // This shortcut deduplicates disk copies, never explicit runtime ownership.
         if transferred.is_none() && uuid.is_some_and(|u| self.restored_vehicle(u).is_some()) {
-            return;
+            return None;
         }
         if (matches!(
             kind.as_str(),
@@ -244,7 +282,7 @@ impl Game<'_> {
         if let Err(tag) = unloaded {
             if transferring {
                 log::warn!("refusing unsupported transferred entity kind {kind}");
-                return;
+                return None;
             }
             if !kind.is_empty() && entity_nbt::position(&tag).is_some() {
                 // A record no listed family claimed: the missing-mod gate
@@ -257,6 +295,11 @@ impl Game<'_> {
                 self.persist.unknown.entry(key).or_default().push(tag);
             }
         }
+        let root = uuid.and_then(|uuid| {
+            before
+                .checked_add(1)
+                .filter(|id| self.persist.uuids.get(id) == Some(&uuid))
+        });
         if let Some(id) =
             ((before + 1)..=self.next_entity).find(|id| self.level_entity(*id as i32).is_some())
             && let Some(passengers) = passengers
@@ -272,6 +315,7 @@ impl Game<'_> {
         } else {
             self.native_joins_flush(from_disk, 0);
         }
+        root.filter(|id| self.entity(*id).is_some())
     }
 }
 

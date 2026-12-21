@@ -1734,6 +1734,7 @@ impl Game<'_> {
                 self.streaming.purge_unknown_tickets();
             }
             horizon_client::spans::time("update_world", || self.update_world());
+            self.run_saved_full_read();
             self.regions
                 .prof
                 .add(super::region_profile::Step::Stream, entering);
@@ -2061,6 +2062,7 @@ impl Game<'_> {
                 .is_some_and(|p| !p.streaming.forced.is_empty())
         };
         guests.iter().any(|g| g.dimension == dim.id() && g.participates_in_player_simulation())
+            || self.has_saved_full_work(dim)
             || self.level_has_residents(dim)
             // A viewer count not yet told to 0 (`tick_mod_container_viewers`).
             || self.mod_container_viewers.keys().any(|(k, _)| *k == dim.id())

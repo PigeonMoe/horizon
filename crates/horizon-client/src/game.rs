@@ -1498,6 +1498,7 @@ struct Game<'a> {
     message: Option<(String, Instant)>,
     save: Arc<SaveDir>,
     saved_block_reads: std::cell::RefCell<native_level_refs::SavedBlockReads>,
+    saved_full_reads: saved_full_reads::SavedFullReads,
     /// Chunk save seals wait until the player files for the same world save are durable.
     pending_provenance_saves: Vec<(
         horizon_core::provenance::Place,
@@ -11935,6 +11936,7 @@ impl<'a> Game<'a> {
             message: None,
             save,
             saved_block_reads: Default::default(),
+            saved_full_reads: Default::default(),
             pending_provenance_saves: Vec::new(),
             level,
             player_autosaves: Default::default(),

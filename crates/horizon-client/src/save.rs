@@ -98,6 +98,7 @@ mod compression_pool;
 mod compression_tests;
 pub mod paper_items;
 mod saved_blocks;
+pub use saved_blocks::{ExistingFullChunk, ExistingFullRefusal};
 mod gateway;
 #[cfg(test)]
 mod loot_tests;

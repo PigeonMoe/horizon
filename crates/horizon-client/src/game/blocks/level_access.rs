@@ -99,6 +99,16 @@ impl LevelAccess for GameLevel<'_> {
         self.native_neighbor_notify(self.dimension, pos, state, skipped, &mut cancel);
         cancel
     }
+    fn cancel_block_physics(&self, pos: BlockPos, state: BlockStateId, shapes: bool) -> bool {
+        if !self.native_authoritative
+            || !mod_api::__private::listened(mod_api::HookId::BlockPhysicsPre)
+        {
+            return false;
+        }
+        let mut cancel = false;
+        self.native_block_physics_pre(self.dimension, pos, state, shapes, &mut cancel);
+        cancel
+    }
     fn observe_neighbor_changed(
         &mut self,
         ticks: &mut Ticks,

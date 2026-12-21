@@ -2394,22 +2394,51 @@ impl Streaming {
         self.decorated.insert(key);
         // Generated columns are saved like edited ones, as vanilla saves
         // every chunk it generates (marked once the column is installed).
-        let fresh = chunk.fresh;
-        world.install_chunk_block_entities(&mut chunk);
-        world
-            .block_names
-            .extend(std::mem::take(&mut chunk.block_names));
         let entities = std::mem::take(&mut chunk.entities);
         world.entities_pending.insert((chunk.x, chunk.z));
         if !entities.is_empty() {
             world.queue_entity_nbt((chunk.x, chunk.z), entities);
         }
         self.generated_total += 1;
+        let new = self.dropped_new.remove(&key) || chunk.generated;
+        world.loaded_chunks.push((key.0, key.1, new));
+        self.install_full_column(world, chunk);
+        None
+    }
+
+    /// The ordinary stream can claim a column independently of a saved Full read.
+    /// A queued generation/finalization job or a checked-out proto must never race a probe.
+    pub fn owns_full_column(&self, key: (i32, i32)) -> bool {
+        !self.owns(key.0, key.1)
+            || self.forced.contains(&key)
+            || self.generating.contains(&key)
+            || self.finishing.contains(&key)
+            || self.decorating_finals.contains(&key)
+            || self.protos.contains_key(&key)
+            || self.ranges().chunk_kept(key.0, key.1, self.decorates)
+    }
+
+    /// Install existing terrain for a short server-side read. The owner keeps the
+    /// raw mobile-entity tags until normal streaming independently adopts the column.
+    pub fn install_saved_full_column(&mut self, world: &mut World, chunk: Chunk) {
+        debug_assert!(!chunk.fresh && !chunk.generated && chunk.entities.is_empty());
+        let key = (chunk.x, chunk.z);
+        debug_assert!(!world.chunks.contains_key(&key));
+        debug_assert!(!self.owns_full_column(key));
+        self.decorated.insert(key);
+        self.install_full_column(world, chunk);
+    }
+
+    fn install_full_column(&mut self, world: &mut World, mut chunk: Chunk) {
+        let key = (chunk.x, chunk.z);
+        let fresh = chunk.fresh;
+        world.install_chunk_block_entities(&mut chunk);
+        world
+            .block_names
+            .extend(std::mem::take(&mut chunk.block_names));
         // A chunk saved with its light needs no light job; its unlit
         // neighbours still light themselves from it.
         let loaded = chunk.light_loaded;
-        let new = self.dropped_new.remove(&key) || chunk.generated;
-        world.loaded_chunks.push((key.0, key.1, new));
         chunk.dynamic_pending = self.light_tables.holds_dynamic(&chunk);
         world.chunks.insert(key, Arc::new(chunk));
         if fresh {
@@ -2429,8 +2458,46 @@ impl Streaming {
                 }
             }
         }
-        None
     }
+    /// Remove a saved Full read from the regular terrain tables. The caller owns
+    /// the save, native hooks, and block-entity cleanup for the removed column.
+    pub fn retire_saved_full_column(
+        &mut self,
+        world: &mut World,
+        key: (i32, i32),
+    ) -> Option<Arc<Chunk>> {
+        debug_assert!(!world.block_entities.defers_retirement());
+        debug_assert!(!self.owns_full_column(key));
+        self.retire_full_columns(world, &[key]).pop()
+    }
+
+    fn retire_full_columns(&mut self, world: &mut World, keys: &[(i32, i32)]) -> Vec<Arc<Chunk>> {
+        let mut removed = Vec::new();
+        if !keys.is_empty() {
+            for key in keys {
+                self.decorated.remove(key);
+            }
+            removed = commit_unloads(world, keys);
+            for key in keys {
+                world.entities_pending.remove(key);
+                self.lit.remove(key);
+                self.meshed.remove(key);
+                self.lighting.remove(key);
+                self.light_snapshots.remove(key);
+                world.dirty_sections.take_column(key.0, key.1);
+            }
+            let far_set: FxHashSet<(i32, i32)> = keys.iter().copied().collect();
+            forget_pending_sections(
+                &mut self.meshing,
+                &mut self.compile_started,
+                &mut self.waiting,
+                &far_set,
+                world.layout().sections() as i32,
+            );
+        }
+        removed
+    }
+
     /// Finish a generated column's deferred save after its snapshot callback.
     pub fn save_finished(&self, chunk: Chunk) {
         self.saves.save_finished(chunk);
@@ -2889,28 +2956,7 @@ impl Streaming {
         let mut removed = Vec::new();
         let mut proto_saves = Vec::new();
         if sweep {
-            if !far.is_empty() {
-                for key in &far {
-                    self.decorated.remove(key);
-                }
-                removed = commit_unloads(world, &far);
-                for key in &far {
-                    world.entities_pending.remove(key);
-                    self.lit.remove(key);
-                    self.meshed.remove(key);
-                    self.lighting.remove(key);
-                    self.light_snapshots.remove(key);
-                    world.dirty_sections.take_column(key.0, key.1);
-                }
-                let far_set: FxHashSet<(i32, i32)> = far.iter().copied().collect();
-                forget_pending_sections(
-                    &mut self.meshing,
-                    &mut self.compile_started,
-                    &mut self.waiting,
-                    &far_set,
-                    world.layout().sections() as i32,
-                );
-            }
+            removed = self.retire_full_columns(world, &far);
             // A column whose generation failed is asked for again only once it
             // is wanted again: the sweep drops the mark when neither the area
             // nor a forced chunk's generation ring asks for the column, so the

@@ -750,6 +750,11 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn neighbor_notify(&self, _pos: BlockPos, _skipped: Option<Direction>) -> bool {
         false
     }
+    /// Cancel this block's queued neighbor callback, or its new-state shape notifications
+    /// after a committed state change. No other recipient is canceled.
+    fn cancel_block_physics(&self, _pos: BlockPos, _state: BlockStateId, _shapes: bool) -> bool {
+        false
+    }
     /// Observe `BlockState.handleNeighborChanged` before the block handles it,
     /// with the level's `ticks`, as vanilla's `neighborChanged` gets the mutable
     /// level itself (a part may read signals, schedule ticks, or write blocks

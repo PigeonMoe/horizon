@@ -30,6 +30,7 @@ pub(crate) struct TestLevel {
     random: LegacyRandom,
     pub time: i64,
     pub day_time: i64,
+    pub guarded_physics: HashSet<BlockPos>,
     pub events: Vec<LevelEvent>,
     pub block_light: HashMap<BlockPos, i32>,
     /// `getBrightness(SKY, pos)` everywhere; `None` is 15, full daylight.
@@ -140,6 +141,7 @@ impl TestLevel {
             cake_asks: Default::default(),
             time: 0,
             day_time: 0,
+            guarded_physics: HashSet::new(),
             events: Vec::new(),
             block_light: HashMap::new(),
             sky_light: None,
@@ -188,6 +190,9 @@ impl TestLevel {
 }
 impl crate::level::BlockEntityNeighbors for TestLevel {}
 impl LevelAccess for TestLevel {
+    fn cancel_block_physics(&self, pos: BlockPos, _: BlockStateId, _: bool) -> bool {
+        self.guarded_physics.contains(&pos)
+    }
     fn game_rules(&self) -> GameRules {
         self.rules
     }

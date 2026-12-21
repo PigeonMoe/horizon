@@ -394,8 +394,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 let neighbour_flags =
                     update_flags & !(flags::UPDATE_NEIGHBORS | flags::UPDATE_SUPPRESS_DROPS);
                 self.update_indirect_neighbour_shapes(old, pos, neighbour_flags, limit - 1);
+                if !self.level.cancel_block_physics(pos, state, true) {
                 self.update_neighbour_shapes(state, pos, neighbour_flags, limit - 1);
                 self.update_indirect_neighbour_shapes(state, pos, neighbour_flags, limit - 1);
+                }
             }
             // Level.setBlock ends with updatePOIOnBlockStateChange (NeoForge's onBlockStateChange).
             self.notify_state_change(pos, old, state);
@@ -854,7 +856,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 moved,
             } => {
                 let state = state.unwrap_or_else(|| self.state(pos));
+                if !self.level.cancel_block_physics(pos, state, false) {
                 self.neighbor_changed_oriented(state, pos, block, orientation, moved);
+                }
             }
         }
     }

@@ -1180,6 +1180,61 @@ pub trait LevelsBackend {
 #[doc(hidden)]
 #[horizon_mod_api_macros::host_area]
 pub trait LevelsBackendMut {
+    /// Side: server. Sample one block from live terrain, or briefly materialize
+    /// its existing Full saved column at a later level barrier. Poll using the
+    /// same position until ready. The result can be shared by polls in the
+    /// first tick that observes it; a later poll starts a new read. The request
+    /// never generates terrain or adds tickets. Ordinary streaming can take ownership of the column independently.
+    /// Dormant saved mobile entities stay on disk unless normal loading takes over.
+    /// Use this only for a read with chunk load and unload lifecycle semantics.
+    #[access(WorldOnly)]
+    fn level_materialize_saved_full_block(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Result<ExistingFullBlock, SavedBlockReadError>;
+    /// Side: server. At an available level barrier, replace exactly one verified block
+    /// entity with a different block type, using the normal neighbour and client updates.
+    /// The saved candidate and the installed block after load listeners must match the
+    /// exact caller-owned marker. Live terrain takes precedence. This never generates or
+    /// tickets terrain. A temporary write requires the immediate neighbours to be present
+    /// and no dormant mobile entities in the target column. Normal neighbour propagation
+    /// uses the level's existing residency rules.
+    /// The caller supplies a marker that changes when its installation is replaced. The
+    /// encoded marker must fit in 64 KiB.
+    /// Poll with the same arguments until a receipt arrives. Wait until the owning item or
+    /// attachment transaction has committed before asking; requests inside it are refused.
+    #[access(WorldOnly)]
+    fn level_replace_owned_saved_full_block(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        marker: &SavedBlockEntityMarker,
+        replacement: BlockState,
+    ) -> Result<SavedBlockReplacement, SavedBlockReadError>;
+    /// Side: server. Apply a verified saved Full replacement with native effects while
+    /// the column is resident. An explosion follows a successful write. A guarded request runs on a running level tick and checks a caller-owned server
+    /// attachment alongside the physical marker. The guard must name at least one expected
+    /// field, select at most eight fields in total, and fit in 64 KiB.
+    /// Poll with the same marker, state, and effect. Polling a receipt never repeats the effects.
+    /// An explosion veto leaves the completed block write in place.
+    #[access(WorldOnly)]
+    fn level_replace_owned_saved_full_block_with_effect(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        marker: &SavedBlockEntityMarker,
+        replacement: BlockState,
+        effect: SavedBlockReplacementEffect,
+    ) -> Result<SavedBlockReplacement, SavedBlockReadError>;
+    /// Side: server. Cancel the calling mod's queued saved Full replacement at this position.
+    /// False if the caller has no pending request there or execution has already begun.
+    #[access(WorldOnly)]
+    fn level_cancel_owned_saved_full_block(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Result<bool, SavedBlockReadError>;
     /// Side: server.
     /// Ask `inventory_move_item` before a mod moves a stack between or within block inventories.
     /// The caller must preserve both inventories on refusal. This call neither moves items

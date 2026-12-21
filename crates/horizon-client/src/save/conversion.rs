@@ -10,6 +10,25 @@ use std::collections::HashMap;
 /// Light is recomputable; Horizon relights chunks when needed.
 pub fn decode_saved_full_strict(root: &NamedTag, context: &BackendContext<'_>) -> Result<Chunk> {
     let tag = &root.tag;
+    validate_saved_sections(root, context)?;
+    if tag
+        .get("entities")
+        .is_some_and(|entities| !matches!(entities, Tag::List(list) if list.is_empty()))
+    {
+        return Err(
+            "legacy inline entities must be moved by the world upgrader before conversion".into(),
+        );
+    }
+    let chunk = decode_saved_full(root, context).ok_or("could not decode full Anvil chunk")?;
+    context.tables.ok_or("strict decode requires SaveTables")?;
+    validate_decoded_contents(tag, &chunk, context)?;
+    Ok(chunk)
+}
+
+/// Shared by offline conversion and temporary server reads. The latter report
+/// inline entities separately at the owner barrier before installing the column.
+pub(super) fn validate_saved_sections(root: &NamedTag, context: &BackendContext<'_>) -> Result<()> {
+    let tag = &root.tag;
     let Some(Tag::List(sections)) = tag.get("sections") else {
         return Err("missing or invalid sections list".into());
     };
@@ -24,14 +43,6 @@ pub fn decode_saved_full_strict(root: &NamedTag, context: &BackendContext<'_>) -
         .is_some_and(|value| integer(Some(value)).is_none())
     {
         return Err("invalid LastUpdate".into());
-    }
-    if tag
-        .get("entities")
-        .is_some_and(|entities| !matches!(entities, Tag::List(list) if list.is_empty()))
-    {
-        return Err(
-            "legacy inline entities must be moved by the world upgrader before conversion".into(),
-        );
     }
     let mut seen = HashSet::new();
     for section in sections {
@@ -110,10 +121,18 @@ pub fn decode_saved_full_strict(root: &NamedTag, context: &BackendContext<'_>) -
             }
         }
     }
-    let chunk = decode_saved_full(root, context).ok_or("could not decode full Anvil chunk")?;
-    let tables = context.tables.ok_or("strict decode requires SaveTables")?;
+    Ok(())
+}
+
+pub(super) fn validate_decoded_contents(
+    tag: &Tag,
+    chunk: &Chunk,
+    context: &BackendContext<'_>,
+) -> Result<()> {
     check_ticks(tag, "block_ticks", (chunk.x, chunk.z), |name| {
-        tables.block_ids.contains_key(name)
+        context
+            .tables
+            .is_some_and(|tables| tables.block_ids.contains_key(name))
     })?;
     check_ticks(tag, "fluid_ticks", (chunk.x, chunk.z), |name| {
         fluid_id(name).is_some()
@@ -128,8 +147,7 @@ pub fn decode_saved_full_strict(root: &NamedTag, context: &BackendContext<'_>) -
     {
         return Err("invalid structure reference would be discarded".into());
     }
-    check_block_entities(tag, &chunk, context)?;
-    Ok(chunk)
+    check_block_entities(tag, chunk, context)
 }
 
 fn integer(tag: Option<&Tag>) -> Option<i64> {
