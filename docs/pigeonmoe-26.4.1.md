@@ -34,7 +34,7 @@ export RUSTUP_TOOLCHAIN="$(cat "$HORIZON/tools/ci/rust-version")"
 (cd "$PURTMARSAREA" && python3 scripts/package_horizon.py "$HORIZON")
 ```
 
-只检查真实包的 WASM 加载、双包清单及模拟玩家档案时，不需要完整服务端 SDK。
+以下后台测试使用真实的 Slimefun 包和模拟玩家，检查命令注册、两种状态查询别名、下界淘金盘配方、指南权限、研究扣费以及同一玩家研究数据的跨服采集和暂存。可以同时检查领地源码包的清单。单独检查 Slimefun 时，省略环境变量 `HORIZON_PURTMARSAREA_HMOD`。此步骤无需完整服务端 SDK。
 
 ```sh
 cd "$HORIZON"
@@ -51,16 +51,19 @@ cargo test --locked -p horizon-mod-wasm --features runtime-fixture --test pigeon
 cd "$HORIZON"
 mkdir -p "$WORK"
 python3 tools/prebuilt_game.py build "$WORK/server-sdk" --server
-cargo build --release --locked -p horizon-server
+cargo build --release --locked -p horizon-server -p horizon-prepare
 (cd "$PURTMARSAREA" && python3 scripts/package_horizon.py "$HORIZON" --server-sdk "$WORK/server-sdk")
 python3 tools/pigeonmoe_bundle.py --sdk "$WORK/server-sdk" \
   --slimefun "$SLIMEFUN/horizon" --purtmarsarea "$PURTMARSAREA/horizon" \
-  --supervisor "${CARGO_TARGET_DIR:-$HORIZON/target}/release/horizon-server" "$WORK/candidate"
+  --supervisor "${CARGO_TARGET_DIR:-$HORIZON/target}/release/horizon-server" \
+  --prepare "${CARGO_TARGET_DIR:-$HORIZON/target}/release/horizon-prepare" "$WORK/candidate"
 (cd "$WORK/candidate" && shasum -a 256 -c SHA256SUMS)
 ```
 
 ## 交付与验证边界
 
-默认只加载 Slimefun。`runtime/` 保留服务端引擎及配套库，`instance/` 提供游戏目录和面板配置示例，`packages/` 保留原生源码包。需要领地保护时，将 `optional/purtmarsarea/` 下的 `runtime/` 和 `instance/` 分别合并到同一次构建的对应目录。已有其他原生插件的服务器需统一重建清单，不能直接覆盖。打包工具分别用双插件和仅 Slimefun 的布局验证注册。项目不会覆盖已有输出目录。先将新配置逐项合并到隔离实例中，保留现有的模组开关、面板授权、玩家档案和世界数据。资源须来自合法的 26.4.1 安装，按需配置 `engine.path` 和 `engine.resources`。不要直接用旧服唯一存档测试升级，也不要把升级后的世界交回旧版引擎。
+默认只加载 Slimefun。仅构建 Slimefun 服务端时，可以跳过 PurtmarsArea 的编译与打包步骤，并省略 `--purtmarsarea` 参数。此时无需原生领地源码或编译产物，输出也不含领地插件。已有兼容引擎且只更新 Slimefun 时，只需在 Slimefun 仓库执行前面的 `build.sh` 打包命令。
+
+带领地备选包时，`runtime/` 保留服务端引擎及配套库，`instance/` 提供游戏目录和面板配置示例，`packages/` 保留原生源码包。需要领地保护时，将 `optional/purtmarsarea/` 下的 `runtime/` 和 `instance/` 分别合并到同一次构建的对应目录。已有其他原生插件的服务器需统一重建清单，不能直接覆盖。打包工具分别用双插件和仅 Slimefun 的布局验证注册。项目不会覆盖已有输出目录。先将新配置逐项合并到隔离实例中，保留现有的模组开关、面板授权、玩家档案和世界数据。资源须来自合法的 26.4.1 安装，按需配置 `engine.path` 和 `engine.resources`。不要直接用旧服唯一存档测试升级，也不要把升级后的世界交回旧版引擎。
 
 后台检查覆盖编译、包校验、插件注册及模拟行为。没有真实玩家、真实世界、Air 部署或跨服数据库验收。资源依赖的 `daily` 用例在 `tools/ci/ignored-tests/` 登记。旧分支自定义登录验证、外网面板配置和其它非插件改动不在本次兼容承诺内。保留原 PigeonMoe 生产环境验证策略，未核对前不要将此候选版接入公网。

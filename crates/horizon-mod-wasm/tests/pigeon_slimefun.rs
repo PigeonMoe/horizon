@@ -4,8 +4,95 @@ use horizon_mod_package::{manifest::Side, mod_list, selection::LaunchArguments};
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf, process::Command};
 
+#[path = "support/slimefun_player.rs"]
+mod slimefun_player;
+
 #[path = "../src/test_stack.rs"]
 mod test_stack;
+
+fn check_commands(host: &mut mod_api::testing::FakeHost) {
+    use mod_api::{
+        CommandArgument, CommandArgumentValue, CommandInvocation, CommandSource, DimensionKey,
+        PermissionLevel,
+    };
+
+    let mut registered = Vec::new();
+    mod_api::dispatch_register_commands(host, &mut registered);
+    for root in ["sf", "slimefun"] {
+        for (subcommand, level) in [
+            ("guide", 0),
+            ("status", 0),
+            ("recipe <item:text>", 0),
+            ("storage", 2),
+        ] {
+            let expected = format!("{root} {subcommand}");
+            let levels: Vec<_> = registered
+                .iter()
+                .filter(|cmd| cmd.usage == expected)
+                .map(|cmd| cmd.level)
+                .collect();
+            assert_eq!(levels, [level], "{expected}");
+        }
+    }
+    let source = CommandSource::Console {
+        permission: PermissionLevel::All,
+    };
+    let mut answers = Vec::new();
+    for root in ["unrelated", "sf", "slimefun"] {
+        let invocation = CommandInvocation::new(
+            vec![root.into(), "status".into()],
+            Vec::new(),
+            DimensionKey::OVERWORLD,
+            [0.0; 3],
+        );
+        let mut ran = false;
+        mod_api::dispatch_run_mod_command(host, &source, &invocation, &mut ran);
+        if root == "unrelated" {
+            assert!(!ran);
+            assert!(host.commands.feedback.is_empty());
+        } else {
+            assert!(ran, "missing command {root} status");
+            assert_eq!(host.commands.feedback.len(), 1);
+            let line = host.commands.feedback.pop().unwrap().plain();
+            assert!(line.contains("磨石 26") && line.contains("研究 "), "{line}");
+            answers.push(line);
+        }
+    }
+    assert_eq!(answers[0], answers[1]);
+
+    // Carry a parsed argument into the guest, then read a multi-line recipe back on the host.
+    let recipe = CommandInvocation::new(
+        vec!["sf".into(), "recipe".into()],
+        vec![CommandArgument::new(
+            "item".into(),
+            CommandArgumentValue::String("NETHER_GOLD_PAN".into()),
+        )],
+        DimensionKey::OVERWORLD,
+        [0.0; 3],
+    );
+    let mut ran = false;
+    mod_api::dispatch_run_mod_command(host, &source, &recipe, &mut ran);
+    assert!(ran);
+    let lines: Vec<_> = host
+        .commands
+        .feedback
+        .drain(..)
+        .map(|line| line.plain())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "Enhanced Crafting Table | 1 × NETHER_GOLD_PAN | research nether_gold_pan",
+            "- | - | -",
+            "minecraft:nether_brick | GOLD_PAN | minecraft:nether_brick",
+            "minecraft:nether_brick | minecraft:nether_brick | minecraft:nether_brick",
+        ]
+    );
+    println!(
+        "Slimefun registered {} commands, answered both status aliases and returned the nether gold pan recipe",
+        registered.len()
+    );
+}
 
 fn main() {
     // The real loader spawns the current executable to compile each uncached module.
@@ -89,6 +176,7 @@ fn main() {
             use mod_api::HookId;
             for (hook, name) in [
                 (HookId::PlayerLogin, "player_login"),
+                (HookId::RunModCommand, "run_mod_command"),
                 (HookId::RegisterCommands, "register_commands"),
                 (
                     HookId::PlayerTransferProfileCapture,
@@ -103,6 +191,7 @@ fn main() {
             }
             let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
             let mut host = mod_api::testing::FakeHost::new();
+            check_commands(&mut host);
             let owner = 0x8c0e7dd0005e48a59d4928afb237bc91_u128;
             let id = mod_api::Identifier::parse("slimefun:profile").unwrap();
             // No player is online. The owner must still answer this request, while
@@ -133,19 +222,24 @@ fn main() {
             payload.extend_from_slice(&[0; 13]);
             payload.extend_from_slice(&Sha256::digest(&payload));
             // The committed empty baseline must yield to the player's live research.
+            // Reuse the same player, inventory and saved research produced by the guest commands.
+            let mut host = slimefun_player::check(owner);
             host.transfer_profiles
                 .insert((owner, id.clone()), (41, payload.clone()));
-            let player = host.join(owner, 1);
-            player.persistent_data = Compound::from([(
-                "PlayerPersisted".into(),
-                Tag::compound([("slimefun:advanced_circuit_board", Tag::Byte(1))]),
-            )]);
+            let player = host.players.get_mut(owner).unwrap();
+            let Some(Tag::Compound(earned)) =
+                player.persistent_data.get_mut(&"PlayerPersisted".into())
+            else {
+                panic!("research command did not persist the unlock")
+            };
+            assert_eq!(earned.get(&"slimefun:lumps".into()), Some(&Tag::Byte(1)));
+            earned.insert("slimefun:advanced_circuit_board".into(), Tag::Byte(1));
             let captured = capture(&host, "slimefun").expect("online profile").unwrap();
             let candidate = Compound::from([
                 (
                     "PlayerPersisted".into(),
                     Tag::compound([
-                        ("slimefun:lumps", Tag::Byte(1)),
+                        ("slimefun:kelp_cookie", Tag::Byte(1)),
                         ("slimefun:other_setting", Tag::Int(4)),
                     ]),
                 ),
@@ -175,9 +269,15 @@ fn main() {
                 result.get(&"slimefun:other_setting".into()),
                 Some(&Tag::Int(4))
             );
-            assert!(!result.contains_key(&"slimefun:lumps".into()));
+            assert!(!result.contains_key(&"slimefun:kelp_cookie".into()));
             assert!(!result.contains_key(&"unrelated_root".into()));
             let received = stage("slimefun", owner, 1, &captured).unwrap().unwrap();
+            assert!(!received.contains_key(&"slimefun:kelp_cookie".into()));
+            assert_eq!(received.get(&"slimefun:lumps".into()), Some(&Tag::Byte(1)));
+            assert_eq!(
+                received.get(&"slimefun:other_setting".into()),
+                Some(&Tag::Int(4))
+            );
             assert_eq!(
                 received.get(&"slimefun:advanced_circuit_board".into()),
                 Some(&Tag::Byte(1))

@@ -21,14 +21,8 @@ fn write_native_project(dir: &Path, extra_cargo: &str, extra_manifest: &str) {
     fs::write(dir.join("src/lib.rs"), "// mod root\n").unwrap();
 }
 
-#[test]
-fn registry_stage_resolves_under_an_unrelated_workspace_without_local_test_sdk_paths() {
-    let tmp = tempfile::tempdir().unwrap();
-    let stage = tmp.path().join("target/native/server/stage/mod");
-    fs::write(tmp.path().join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
-    fs::create_dir_all(stage.join("src")).unwrap();
-    fs::write(stage.join("src/lib.rs"), "").unwrap();
-    let mut cargo: toml::Table = toml::from_str(r#"
+fn registry_manifest() -> toml::Table {
+    toml::from_str(r#"
         [package]
         name = "staged"
         version = "1.0.0"
@@ -39,7 +33,44 @@ fn registry_stage_resolves_under_an_unrelated_workspace_without_local_test_sdk_p
         horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api", features = ["testing"] }
         [target.'cfg(unix)'.dev-dependencies]
         api = { package = "horizon-mod-api", path = ".horizon/sdk/api/crates/horizon-mod-api" }
-    "#).unwrap();
+    "#).unwrap()
+}
+
+#[test]
+fn registry_stage_removes_only_sdk_dependencies_and_keeps_workspace_options() {
+    let mut cargo = registry_manifest();
+    cargo.insert(
+        "workspace".into(),
+        toml::from_str("resolver = '3'").unwrap(),
+    );
+    let deps = cargo
+        .get_mut("dependencies")
+        .unwrap()
+        .as_table_mut()
+        .unwrap();
+    deps.insert("serde".into(), "1".into());
+    prepare_registry_manifest(&mut cargo);
+    assert_eq!(cargo["workspace"]["resolver"].as_str(), Some("3"));
+    assert_eq!(cargo["dependencies"]["serde"].as_str(), Some("1"));
+    assert_eq!(cargo["dependencies"].as_table().unwrap().len(), 1);
+    assert!(cargo["dev-dependencies"].as_table().unwrap().is_empty());
+    assert!(
+        cargo["target"]["cfg(unix)"]["dev-dependencies"]
+            .as_table()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn registry_stage_resolves_under_an_unrelated_workspace_without_local_test_sdk_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stage = tmp.path().join("target/native/server/stage/mod");
+    fs::write(tmp.path().join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+    fs::create_dir_all(stage.join("src")).unwrap();
+    fs::write(stage.join("src/lib.rs"), "").unwrap();
+    let mut cargo = registry_manifest();
     prepare_registry_manifest(&mut cargo);
     fs::write(stage.join("Cargo.toml"), cargo.to_string()).unwrap();
     let result = Command::new(env!("CARGO"))
@@ -336,6 +367,7 @@ fn parse_rustc_vv_extracts_release_and_host() {
 fn rustc_plan_injects_sdk_args_only_for_target_mod_crate() {
     let tmp = tempfile::tempdir().unwrap();
     let plan = RustcPlan {
+        mod_id: "purtmarsarea".into(),
         rustc: "/pinned/rustc".into(),
         target: "x86_64-unknown-linux-gnu".into(),
         cache_wrapper: None,
@@ -371,6 +403,24 @@ fn rustc_plan_injects_sdk_args_only_for_target_mod_crate() {
     let text = fs::read_to_string(argfile).unwrap();
     assert!(text.contains("--extern\nmod_api=/sdk/deps/libmod_api.so"));
 
+    let namespace = OsString::from("-Cmetadata=horizon-native-purtmarsarea");
+    assert!(out.contains(&namespace));
+
+    let mut dependency = args.clone();
+    dependency[4] = "lib".into();
+    dependency.push("-Cmetadata=from-cargo".into());
+    let (_, dep_out) = plan
+        .arguments(dependency, Some("/registry/bitflags".into()), tmp.path())
+        .unwrap();
+    assert!(dep_out.contains(&namespace));
+    assert!(dep_out.contains(&OsString::from("-Cmetadata=from-cargo")));
+    assert!(!dep_out.iter().any(|a| a.to_string_lossy().starts_with('@')));
+
+    // Build scripts and compiler probes are not target crates.
+    let host = vec![OsString::from("/pinned/rustc"), "--version".into()];
+    let (_, host_out) = plan.arguments(host, None, tmp.path()).unwrap();
+    assert_eq!(host_out, [OsString::from("--version")]);
+
     // Proc-macro crate does not get SDK args.
     let pm_args: Vec<OsString> = [
         "/pinned/rustc",
@@ -385,5 +435,6 @@ fn rustc_plan_injects_sdk_args_only_for_target_mod_crate() {
     let (_, pm_out) = plan
         .arguments(pm_args, Some("/mod".into()), tmp.path())
         .unwrap();
+    assert!(!pm_out.contains(&namespace));
     assert!(!pm_out.iter().any(|a| a.to_string_lossy().starts_with('@')));
 }

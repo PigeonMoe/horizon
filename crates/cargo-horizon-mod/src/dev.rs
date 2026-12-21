@@ -801,6 +801,7 @@ fn compile_registry(
     let stage_canonical =
         dunce::canonicalize(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
     let plan = RustcPlan {
+        mod_id: project.manifest.id.clone(),
         rustc: toolchain.rustc.clone(),
         target: toolchain.host.clone(),
         cache_wrapper: std::env::var_os("RUSTC_WRAPPER").map(PathBuf::from),
@@ -1265,6 +1266,7 @@ pub(crate) fn run_native(
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RustcPlan {
+    mod_id: String,
     rustc: PathBuf,
     target: String,
     cache_wrapper: Option<PathBuf>,
@@ -1314,10 +1316,15 @@ impl RustcPlan {
         };
         let target = value("--target");
         let kind = value("--crate-type");
-        if target.as_deref() == Some(std::ffi::OsStr::new(&self.target))
-            && kind.as_deref() != Some(std::ffi::OsStr::new("proc-macro"))
-            && let Some(bindings) = manifest.as_ref().and_then(|p| self.crates.get(p))
-        {
+        let target_crate = target.as_deref() == Some(std::ffi::OsStr::new(&self.target))
+            && kind.as_ref().is_some_and(|kind| kind != "proc-macro");
+        if target_crate {
+            // A dependency built privately by the mod (e.g. bitflags through tempfile)
+            // can have the SDK's StableCrateId but different codegen flags. Keep Cargo's
+            // own disambiguator, and add a namespace to the whole mod-side target graph.
+            args.push(format!("-Cmetadata=horizon-native-{}", self.mod_id).into());
+        }
+        if target_crate && let Some(bindings) = manifest.as_ref().and_then(|p| self.crates.get(p)) {
             let mut sdk = Vec::new();
             for path in &self.search {
                 sdk.push(format!("-L\ndependency={}", path.display()));

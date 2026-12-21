@@ -7,6 +7,7 @@ cargo-horizon-mod bounded_manifest_commands test:bounded_reads daily child-proce
 cargo-horizon-mod bounded_special_manifests test:bounded_reads daily child-process
 cargo-horizon-mod bounded_update_old_catalog test:bounded_reads daily child-process
 cargo-horizon-mod compiler_wrapper_preserves_diagnostics_exit_code_and_signal test:wasm_rustc_status daily child-process
+cargo-horizon-mod dev::tests::registry_stage_resolves_under_an_unrelated_workspace_without_local_test_sdk_paths bin:cargo-horizon-mod daily child-process
 cargo-horizon-mod git_project_build_checks_only_the_files_it_packages test:content_project daily child-process
 cargo-horizon-mod internals_add_refuses_missing_gated_and_shape_only_paths_without_partial_edits test:internals daily child-process
 cargo-horizon-mod internals_add_requires_kind_for_ambiguous_paths_and_update_keeps_it test:internals daily child-process
