@@ -195,6 +195,10 @@ impl Game<'_> {
             && mod_api::__private::listened(mod_api::HookId::MobBlockChangePre);
         scratch.boat_cells.clear();
         for boat in &self.boats {
+            let at = boat.position;
+            if !entity_ticking(at.x.floor_i32(), at.z.floor_i32()) {
+                continue;
+            }
             let bounds = boat.bounds();
             let (lo, hi) = (bounds.min_position(), bounds.max_position());
             let mut kind = None;
@@ -700,6 +704,25 @@ impl Game<'_> {
         for fluids in [false, true] {
             let mut laps = horizon_client::spans::laps();
             let name = if fluids { "tb_fluids" } else { "tb_scheduled" };
+            // An empty collection would build three level views (begin, step,
+            // finish), each listing the players. Keep the normal path if
+            // flushing pending work could run callbacks. Recheck fluids
+            // after block ticks, which may have scheduled them for this tick.
+            let queue = if fluids {
+                &self.block_ticks.fluids
+            } else {
+                &self.block_ticks.blocks
+            };
+            if queue.can_skip_tick(self.world.game_time)
+                && self.level_events.is_empty()
+                && self.spill.is_empty()
+                && self.creatures.lan_particles.is_empty()
+                && self.creatures.lan_sounds.is_empty()
+            {
+                self.skip_level_call();
+                laps.lap(name);
+                continue;
+            }
             if !self.with_level(|b, level, ticks| b.scheduled_begin(level, ticks, fluids)) {
                 laps.lap(name);
                 continue;
@@ -873,3 +896,7 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "tests/entity_inside_tests.rs"]
+mod entity_inside_tests;

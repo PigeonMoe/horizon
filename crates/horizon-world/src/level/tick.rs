@@ -1898,6 +1898,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
 /// World operations for copper cleaning. Writes may be vetoed by the entity's host.
 pub trait LightningCopperWorld {
     fn block_state(&self, pos: BlockPos) -> BlockStateId;
+    fn stateful_block(&self, state: BlockStateId, pos: BlockPos) -> bool;
     fn random_index(&mut self, bound: i32) -> i32;
     fn clean_copper(&mut self, pos: BlockPos, from: BlockStateId, to: BlockStateId);
     fn emit_event(&mut self, event: LevelEvent);
@@ -1906,6 +1907,9 @@ pub trait LightningCopperWorld {
 impl<L: LevelAccess + ?Sized> LightningCopperWorld for Sim<'_, L> {
     fn block_state(&self, pos: BlockPos) -> BlockStateId {
         self.state(pos)
+    }
+    fn stateful_block(&self, state: BlockStateId, pos: BlockPos) -> bool {
+        self.level.has_mod_block_entity(pos) || self.level.has_native_block_entity(state)
     }
     fn random_index(&mut self, bound: i32) -> i32 {
         self.rand_int(bound)
@@ -1960,6 +1964,30 @@ impl Behaviours {
         let block = self.table.block_by_name(&name)?;
         Some(self.table.with_properties_of(block, state))
     }
+    /// Whether the block of `state` weathers (`instanceof WeatheringCopper`): a weathering copper
+    /// class, or a block of the world's `neoforge:oxidizables` map, so a mod's own chain
+    /// (Create's shingles and tiles) is cleaned as vanilla's copper is.
+    fn weathers(&self, world: &impl LightningCopperWorld, state: BlockStateId, pos: BlockPos) -> bool {
+        let b = self;
+        if b.data(state)
+            .implements(super::classes::Interface::WeatheringCopper)
+        {
+            return true;
+        }
+        // A block the map alone names is replaced by its earlier stage, which drops the block
+        // entity: leave a stateful one as it is rather than discard its data.
+        if b.has_flag(state, super::data::state_flags::BLOCK_ENTITY)
+            || world.stateful_block(state, pos)
+        {
+            return false;
+        }
+        b.read_block_maps(|maps| {
+            let name = &*b.table.info(b.block(state)).name;
+            (maps.previous_oxidation(name).is_some() || maps.next_oxidation(name).is_some())
+                .then_some(())
+        })
+        .is_some()
+    }
     /// `LightningBolt.clearCopperOnLightningStrike`: the struck copper goes
     /// back to unoxidized, then 3 to 5 random walks of up to 8 steps each
     /// scrape one step of oxidation off the weathering copper they land on.
@@ -1970,9 +1998,7 @@ impl Behaviours {
         struck: BlockPos,
     ) {
         let state = world.block_state(struck);
-        let weathering = self
-            .data(state)
-            .implements(super::classes::Interface::WeatheringCopper);
+        let weathering = self.weathers(world, state, struck);
         let waxed = self.table.name(state).starts_with("minecraft:waxed_");
         if !(weathering || waxed) {
             return;
@@ -1992,10 +2018,7 @@ impl Behaviours {
                     let z = at.z - 1 + world.random_index(3);
                     let candidate = BlockPos::new(x, y, z);
                     let state = world.block_state(candidate);
-                    if self
-                        .data(state)
-                        .implements(super::classes::Interface::WeatheringCopper)
-                    {
+                    if self.weathers(world, state, candidate) {
                         if let Some(previous) = self.copper_stepped(state, false) {
                             world.clean_copper(candidate, state, previous);
                         }

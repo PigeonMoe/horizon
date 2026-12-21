@@ -2481,14 +2481,17 @@ impl Hub {
     /// hidden from them from their lists and get back those they see again, with the entry the roster has. Their
     /// entities are never tracked here (regions whose views touch merge), so the lists are all there is.
     fn sync_hidden_far(&mut self) {
-        let far: Vec<u128> = self
-            .far_players()
-            .into_iter()
-            .map(|f| f.uuid)
-            .filter(|u| {
-                self.hidden.contains_key(u) || self.guests.iter().any(|g| g.tab_hidden.contains(u))
-            })
-            .collect();
+        if self.hidden.is_empty() && !self.guests.iter().any(|g| !g.tab_hidden.is_empty()) {
+            return;
+        }
+        let mut far = Vec::new();
+        self.for_each_far_player_id(|_, uuid| {
+            if self.hidden.contains_key(&uuid)
+                || self.guests.iter().any(|g| g.tab_hidden.contains(&uuid))
+            {
+                far.push(uuid);
+            }
+        });
         if far.is_empty() {
             return;
         }
@@ -2979,10 +2982,14 @@ impl Hub {
 
     /// Places the held player `uuid` whose record was imported without placing it
     /// (`player-confirm`). Returns whether the others were told it came, as the import asked.
+    /// Refuses placement once the server has begun to stop, leaving the arrival held.
     ///
     /// What the client did since the import was not acted on, so it is put back where the
     /// server has it: the position to confirm again and the inventory.
     pub fn confirm_arrival(&mut self, uuid: u128, id: u128) -> Result<bool, &'static str> {
+        if self.transfers.as_ref().is_some_and(|t| t.stopping) {
+            return Err(super::arrivals::STOPPING);
+        }
         let i = self.imported_arrival(uuid, id)?;
         let announce = self.guests[i].arrival_announce;
         self.resend_teleport(i, None);
@@ -3248,6 +3255,7 @@ impl Hub {
     /// ServerGamePacketListenerImpl.teleport: move the client and wait for its confirmation.
     pub fn teleport(&mut self, i: usize, position: Option<[f64; 3]>) {
         self.reset_flying_ticks(i);
+        self.anticheat_grace(i, horizon_anticheat::GraceReason::Teleport);
         self.teleport_relative(i, position, 0);
     }
 
@@ -3274,6 +3282,7 @@ impl Hub {
     /// (`Relative.DELTA` and `Relative.ROTATION`: an End gateway's).
     pub fn teleport_keeping_motion(&mut self, i: usize, position: [f64; 3]) {
         self.reset_flying_ticks(i);
+        self.anticheat_grace(i, horizon_anticheat::GraceReason::Teleport);
         use play::relative::{DELTA_X, DELTA_Y, DELTA_Z, ROTATE_DELTA, X_ROT, Y_ROT};
         let relatives = Y_ROT | X_ROT | DELTA_X | DELTA_Y | DELTA_Z | ROTATE_DELTA;
         self.teleport_relative(i, Some(position), relatives);
@@ -3296,6 +3305,7 @@ impl Hub {
             relatives |= DELTA_Z;
         }
         self.reset_flying_ticks(i);
+        self.anticheat_grace(i, horizon_anticheat::GraceReason::Teleport);
         self.teleport_relative(i, Some(position), relatives);
     }
 
@@ -3306,6 +3316,7 @@ impl Hub {
     /// (`Relative.DELTA`).
     pub fn teleport_rider(&mut self, i: usize, position: [f64; 3]) {
         self.reset_flying_ticks(i);
+        self.anticheat_grace(i, horizon_anticheat::GraceReason::Teleport);
         use play::relative::{DELTA_X, DELTA_Y, DELTA_Z};
         self.teleport_relative(i, Some(position), DELTA_X | DELTA_Y | DELTA_Z);
     }
@@ -7522,6 +7533,13 @@ impl Hub {
         self.lan.shared.roster_far_all(|c| self.guest(c).is_some())
     }
 
+    /// Visit `(entity_id, uuid)` of every player the other hubs hold without cloning [`super::FarPlayer`].
+    pub fn for_each_far_player_id(&self, visit: impl FnMut(u32, u128)) {
+        self.lan
+            .shared
+            .roster_far_ids(|c| self.guest(c).is_some(), visit);
+    }
+
     /// Hides `uuid` from the players below `level` (None: shows them again), for every hub of the server: this
     /// hub's lists follow at its tick (`sync_hidden`), the others' at theirs (`sync_shared_names`).
     /// Replaces any permission-node hide on `uuid` across every hub.
@@ -8027,6 +8045,7 @@ impl Hub {
         send_tree: bool,
     ) {
         let info = self.spawn_info(i, 0, ctx.sea_level);
+        self.anticheat_grace(i, horizon_anticheat::GraceReason::Respawn);
         let credits = self.guests[i].credits_pending;
         if !credits {
             self.prepare_respawn(i);
@@ -9729,5 +9748,64 @@ mod guest_lookup_and_sync_hidden_tests {
             dt_sync_new.as_secs_f64() * 1e3,
             dt_sync_old.as_secs_f64() / dt_sync_new.as_secs_f64().max(1e-9),
         );
+    }
+
+    #[test]
+    fn for_each_far_player_id_and_sync_hidden_far_track_remote_players() {
+        let mut hub = test_hub();
+        let (mut local, _rx_local) = make_guest(1, 10_001, "Local");
+        local.placed = true;
+        hub.guests.push(local);
+
+        let (tx_far, _rx_far) = channel();
+        let far_sender =
+            crate::lan::PlayerSender::new(tx_far, Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        for (conn, uuid, entity_id, name) in [
+            (1u32, 10_001u128, 100u32, "Local"),
+            (2u32, 20_002u128, 200u32, "RemoteA"),
+            (3u32, 30_003u128, 300u32, "RemoteB"),
+        ] {
+            hub.lan.shared.roster_set(crate::lan::RosterEntry {
+                conn,
+                uuid,
+                name: name.into(),
+                entity_id,
+                sender: far_sender.clone(),
+                info: play::PlayerInfo {
+                    uuid,
+                    name: Some(name.into()),
+                    properties: Vec::new(),
+                    chat_session: None,
+                    game_mode: Some(0),
+                    listed: Some(true),
+                    latency: Some(10),
+                    display_name: None,
+                    list_order: Some(0),
+                    show_hat: Some(true),
+                },
+                latency: Arc::new(std::sync::atomic::AtomicI32::new(10)),
+                permission: 0,
+                chat_visibility: 0,
+                scoreboard: None,
+                place: None,
+            });
+        }
+
+        let mut ids = Vec::new();
+        hub.for_each_far_player_id(|entity_id, uuid| ids.push((entity_id, uuid)));
+        assert_eq!(ids, vec![(200, 20_002), (300, 30_003)]);
+
+        // With nothing hidden, sync_hidden_far takes the fast path without touching tab_hidden.
+        hub.sync_hidden_far();
+        assert!(hub.guests[0].tab_hidden.is_empty());
+
+        // Hiding a far player hides them from the local guest; clearing hidden still runs
+        // sync_hidden_far while tab_hidden is non-empty and restores them cleanly.
+        hub.hidden.insert(20_002, 2);
+        hub.sync_hidden_far();
+        assert!(hub.guests[0].tab_hidden.contains(&20_002));
+        hub.hidden.remove(&20_002);
+        hub.sync_hidden_far();
+        assert!(hub.guests[0].tab_hidden.is_empty());
     }
 }
