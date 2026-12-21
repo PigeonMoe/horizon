@@ -1491,6 +1491,7 @@ mod tests {
             crate::motion::PlayerMotion::new(&resources, Vec3::new(4.5, 64.5, 4.5)).unwrap();
         FallDamageWorld::fall_on(
             &mut MotionWorld {
+                landing_equipment: None,
                 entities: &[],
                 player: &mut player,
                 scene: &mut scene,

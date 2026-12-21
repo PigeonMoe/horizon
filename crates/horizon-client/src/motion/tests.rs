@@ -2317,6 +2317,7 @@ fn a_wind_charge_burst_at_jump_touchdown_spares_the_landing() {
         .impulse
         .set_ignore_fall_damage(true, Some(Vec3::new(20.5, 4.0, 20.5)));
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),

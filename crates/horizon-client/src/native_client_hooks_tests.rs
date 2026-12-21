@@ -109,6 +109,12 @@ pub(crate) fn install() {
                     || (CANCEL_CARRIED.get()
                         && event.direction == mod_api::StackedOnOtherDirection::CarriedOnOther);
             },
+            player_footwear_listened: || false,
+            player_footwear_reaction: |_, _, _, _, _, _, _| {},
+            player_fall_reaction_listened: || false,
+            player_fall_reaction: |_, _, _, _, _, _, _| {},
+            player_gliding_impact_listened: || false,
+            player_gliding_impact: |_, _, _, _, _, _, _| {},
             living_heal: |context, _, amount, cancel| {
                 if context.setting("rules_mod", "stack").is_some() {
                     *cancel = true;
