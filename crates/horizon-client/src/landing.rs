@@ -24,6 +24,7 @@ use horizon_world::{
     movement_properties::MovementProperties,
     registry::BlockStateId,
 };
+use mod_api::{Compound, GameMode, ItemStack};
 use std::{collections::BTreeMap, fs, path::Path};
 
 /// Called on the server before a landing converts farmland to its base block.
@@ -37,6 +38,13 @@ pub fn native_farmland_trample(
     cancel: &mut bool,
 ) {
     crate::native_client_hooks::farmland_trample(context, entity, pos, state, distance, cancel);
+}
+
+#[derive(Clone, Copy)]
+pub struct FarmlandTramplePlayer<'a> {
+    pub uuid: u128,
+    pub name: &'a str,
+    pub permission_level: u8,
 }
 
 /// The policy dispatch shares the actual landing, after the original hook.
@@ -66,6 +74,335 @@ pub fn native_farmland_trample_pre(
         permission_level,
         cancel,
     );
+}
+
+/// Call the footwear policy only while the action owns the worn feet item.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn native_player_footwear_reaction(
+    context: &LoopContext,
+    action: &str,
+    actor: (u128, GameMode),
+    boots: &ItemStack,
+    persisted: Option<&Compound>,
+    sound: &mut Option<String>,
+    cancel: &mut bool,
+) {
+    crate::native_client_hooks::player_footwear_reaction(
+        context, action, actor, boots, persisted, sound, cancel,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn native_player_fall_reaction(
+    context: &LoopContext,
+    actor: (u128, GameMode),
+    boots: &ItemStack,
+    persisted: Option<&Compound>,
+    damage: f32,
+    effect: &mut (u128, Option<(String, f32)>),
+    cancel: &mut bool,
+) {
+    crate::native_client_hooks::player_fall_reaction(
+        context, actor, boots, persisted, damage, effect, cancel,
+    );
+}
+
+#[inline(never)]
+pub fn native_player_gliding_impact(
+    context: &LoopContext,
+    action: &str,
+    actor: (u128, GameMode),
+    helmet: &ItemStack,
+    persisted: Option<&Compound>,
+    reaction: &mut (Option<String>, bool),
+    cancel: &mut bool,
+) {
+    crate::native_client_hooks::player_gliding_impact(
+        context, action, actor, helmet, persisted, reaction, cancel,
+    );
+}
+
+/// Read-only, short-lived references to the authoritative player's worn feet and saved data.
+#[derive(Clone, Copy)]
+pub struct PlayerFootwear<'a> {
+    player: u128,
+    mode: mod_api::GameMode,
+    boots: &'a crate::items::ItemStack,
+    persisted: Option<&'a horizon_core::nbt::Compound>,
+}
+
+impl<'a> PlayerFootwear<'a> {
+    pub fn new(
+        uuid: Option<u128>,
+        mode: mod_api::GameMode,
+        boots: Option<&'a crate::items::ItemStack>,
+        saved: Option<&'a horizon_core::nbt::Tag>,
+    ) -> Option<Self> {
+        if !crate::native_client_hooks::player_footwear_listened()
+            && !crate::native_client_hooks::player_fall_reaction_listened()
+        {
+            return None;
+        }
+        let player = uuid?;
+        let boots = worn_stack(boots)?;
+        let persisted = player_persisted(saved);
+        Some(Self {
+            player,
+            mode,
+            boots,
+            persisted,
+        })
+    }
+
+    /// A canceled action and its optional, registry-validated level sound.
+    pub fn reaction(self, context: &LoopContext, action: &str) -> Option<Option<&'static str>> {
+        use horizon_world::native_load_context::LoopSide;
+        if context.side() != LoopSide::Server
+            || !crate::native_client_hooks::player_footwear_listened()
+        {
+            return None;
+        }
+        let mut sound = None;
+        let mut cancel = false;
+        let boots = crate::crafting::mod_kinds::to_api(self.boots)?;
+        native_player_footwear_reaction(
+            context,
+            action,
+            (self.player, self.mode),
+            &boots,
+            self.persisted,
+            &mut sound,
+            &mut cancel,
+        );
+        cancel.then(|| registered_sound(context, sound.as_deref()))
+    }
+
+    pub(crate) fn fall_reaction(
+        self,
+        context: &LoopContext,
+        damage: f32,
+    ) -> Option<LandingReaction> {
+        use horizon_world::native_load_context::LoopSide;
+        if context.side() != LoopSide::Server
+            || !crate::native_client_hooks::player_fall_reaction_listened()
+        {
+            return None;
+        }
+        let boots = crate::crafting::mod_kinds::to_api(self.boots)?;
+        let mut effect = (0, None);
+        let mut cancel = false;
+        native_player_fall_reaction(
+            context,
+            (self.player, self.mode),
+            &boots,
+            self.persisted,
+            damage,
+            &mut effect,
+            &mut cancel,
+        );
+        let (reaction, sound) = effect;
+        if !cancel || reaction == 0 {
+            return None;
+        }
+        let sound = sound.and_then(|(name, pitch)| {
+            pitch.is_finite().then_some(())?;
+            registered_sound(context, Some(&name)).map(|name| (name, pitch))
+        });
+        Some(LandingReaction::Effect {
+            player: self.player,
+            reaction,
+            damage,
+            sound,
+        })
+    }
+}
+
+fn worn_stack(stack: Option<&crate::items::ItemStack>) -> Option<&crate::items::ItemStack> {
+    stack.filter(|stack| stack.count > 0 && &*stack.item != "minecraft:air")
+}
+
+fn player_persisted(saved: Option<&horizon_core::nbt::Tag>) -> Option<&Compound> {
+    match saved?.get("NeoForgeData")?.get("PlayerPersisted")? {
+        horizon_core::nbt::Tag::Compound(data) => Some(data),
+        _ => None,
+    }
+}
+
+fn registered_sound(context: &LoopContext, id: Option<&str>) -> Option<&'static str> {
+    let id = id?;
+    context
+        .registry("minecraft:sound_event")?
+        .iter()
+        .any(|key| key == id)
+        .then(|| crate::mobs::entity_sounds::intern_full_id(id))
+}
+
+/// Equipment belonging to the player whose movement is executing now.
+pub struct LandingEquipment<'a> {
+    boots: Option<PlayerFootwear<'a>>,
+    helmet: Option<FlightHelmet<'a>>,
+    farmland_player: Option<(&'static str, FarmlandTramplePlayer<'a>)>,
+    origin: Option<Vec3>,
+    check_environment_damage: bool,
+    paused_fall: Option<Box<PausedFallDamage>>,
+}
+
+/// A landing hit admitted by vanilla, incoming damage listeners and the player's equipment.
+/// The hit borrows nothing, so its continuation can release the movement borrow for the host.
+pub struct PausedFallDamage {
+    pub damage: f32,
+    pub position: Vec3,
+    pub event_index: usize,
+    pub hit: crate::health::PausedHurt,
+}
+
+struct FlightHelmet<'a> {
+    actor: (u128, GameMode),
+    persisted: Option<&'a Compound>,
+    slot: &'a mut Option<crate::items::ItemStack>,
+    just_stopped_gliding: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct HelmetSource<'a> {
+    actor: (u128, GameMode),
+    persisted: Option<&'a Compound>,
+    item: &'a crate::items::ItemStack,
+}
+
+#[derive(Clone, Copy, Default)]
+#[doc(hidden)]
+pub enum LandingReaction {
+    #[default]
+    None,
+    Footwear(Option<&'static str>),
+    Helmet {
+        sound: Option<&'static str>,
+        wear: bool,
+    },
+    Effect {
+        player: u128,
+        reaction: u128,
+        damage: f32,
+        sound: Option<(&'static str, f32)>,
+    },
+}
+
+impl LandingReaction {
+    /// Describe the equipment's deferred level work at the accepted impact position.
+    pub fn effect_at(self, at: Vec3, dimensions: crate::pose::Dimensions) -> Option<MotionEvent> {
+        let Self::Effect {
+            player,
+            reaction,
+            damage,
+            sound,
+        } = self
+        else {
+            return None;
+        };
+        let bounds = dimensions.bounds(at);
+        use horizon_core::geometry::Axis;
+        let axes = [Axis::X, Axis::Y, Axis::Z];
+        Some(MotionEvent::Fall(FallEvent::EquipmentEffect {
+            player,
+            reaction,
+            origin: [at.x, at.y, at.z],
+            bounds: [
+                axes.map(|axis| bounds.min(axis)),
+                axes.map(|axis| bounds.max(axis)),
+            ],
+            eye: [at.x, at.y + f64::from(dimensions.eye_height), at.z],
+            damage,
+            sound,
+        }))
+    }
+}
+
+impl<'a> LandingEquipment<'a> {
+    pub fn new(
+        uuid: Option<u128>,
+        mode: GameMode,
+        armor: &'a mut [Option<crate::items::ItemStack>; 4],
+        saved: Option<&'a horizon_core::nbt::Tag>,
+        just_stopped_gliding: bool,
+        check_environment_damage: bool,
+        farmland_player: Option<(&'static str, FarmlandTramplePlayer<'a>)>,
+    ) -> Option<Self> {
+        let [head, _, _, feet] = armor;
+        let boots = PlayerFootwear::new(uuid, mode, feet.as_ref(), saved);
+        let helmet = if crate::native_client_hooks::player_gliding_impact_listened() {
+            uuid.map(|uuid| FlightHelmet {
+                actor: (uuid, mode),
+                persisted: player_persisted(saved),
+                slot: head,
+                just_stopped_gliding,
+            })
+        } else {
+            None
+        };
+        let check_environment_damage = uuid.is_some() && check_environment_damage;
+        (boots.is_some()
+            || helmet.is_some()
+            || check_environment_damage
+            || farmland_player.is_some())
+        .then_some(Self {
+            boots,
+            helmet,
+            farmland_player,
+            origin: None,
+            check_environment_damage,
+            paused_fall: None,
+        })
+    }
+
+    pub fn take_paused_fall(&mut self) -> Option<PausedFallDamage> {
+        self.paused_fall.take().map(|fall| *fall)
+    }
+
+    /// Position at the end of the physical move being replayed. The authoritative
+    /// player's position can already be at the end of a later move in that batch.
+    pub fn set_fall_origin(&mut self, origin: Vec3) {
+        self.origin = Some(origin);
+    }
+
+    fn helmet_at_impact(&self, gliding: bool) -> Option<HelmetSource<'_>> {
+        let helmet = self.helmet.as_ref()?;
+        if !gliding && !helmet.just_stopped_gliding {
+            return None;
+        }
+        Some(HelmetSource {
+            actor: helmet.actor,
+            persisted: helmet.persisted,
+            item: worn_stack(helmet.slot.as_ref())?,
+        })
+    }
+}
+
+impl HelmetSource<'_> {
+    pub(crate) fn reaction(self, context: &LoopContext, action: &str) -> Option<LandingReaction> {
+        use horizon_world::native_load_context::LoopSide;
+        if context.side() != LoopSide::Server {
+            return None;
+        }
+        let mut reaction = (None, false);
+        let mut cancel = false;
+        let helmet = crate::crafting::mod_kinds::to_api(self.item)?;
+        native_player_gliding_impact(
+            context,
+            action,
+            self.actor,
+            &helmet,
+            self.persisted,
+            &mut reaction,
+            &mut cancel,
+        );
+        cancel.then(|| LandingReaction::Helmet {
+            sound: registered_sound(context, reaction.0.as_deref()),
+            wear: reaction.1,
+        })
+    }
 }
 
 /// A living entity is about to handle a fall (`LivingFallEvent`). Mods may
@@ -214,6 +551,21 @@ pub enum FallEvent {
         position: BlockPos,
         state: BlockStateId,
     },
+    FootwearSound(&'static str),
+    HelmetSound {
+        name: &'static str,
+        eye: [f64; 3],
+    },
+    HelmetWorn,
+    EquipmentEffect {
+        player: u128,
+        reaction: u128,
+        origin: [f64; 3],
+        bounds: [[f64; 3]; 2],
+        eye: [f64; 3],
+        damage: f32,
+        sound: Option<(&'static str, f32)>,
+    },
     Broadcast(u8),
     Write {
         position: BlockPos,
@@ -241,6 +593,16 @@ pub enum FallEvent {
         data: i32,
     },
 }
+
+/// Consume the one equipment effect emitted by this call into the landing code.
+pub fn take_fall_reaction(events: &mut Vec<MotionEvent>, start: usize) -> Option<MotionEvent> {
+    let at = events
+        .get(start..)?
+        .iter()
+        .position(|event| matches!(event, MotionEvent::Fall(FallEvent::EquipmentEffect { .. })))?;
+    Some(events.remove(start + at))
+}
+
 impl FallEvent {
     /// Exact-bit diagnostic representation shared by the headless scene probe.
     pub fn trace(self) -> String {
@@ -300,6 +662,10 @@ impl FallEvent {
                 pitch.to_bits()
             ),
             Self::BlockFallSound { .. } => "block-fall-sound".into(),
+            Self::FootwearSound(name) => format!("footwear-sound {name}"),
+            Self::HelmetSound { name, .. } => format!("helmet-sound {name}"),
+            Self::HelmetWorn => "helmet-worn".into(),
+            Self::EquipmentEffect { .. } => "equipment-fall-reaction".into(),
             Self::Broadcast(event) => format!("broadcast {event}"),
             Self::Write {
                 position,
@@ -611,7 +977,31 @@ impl BlockLandingWorld for MotionWorld<'_, '_, '_> {
             distance,
             &mut cancel,
         );
+        if let Some((dimension, player)) = self
+            .landing_equipment
+            .as_ref()
+            .and_then(|equipment| equipment.farmland_player)
+        {
+            native_farmland_trample_pre(
+                self.loop_context,
+                dimension,
+                [position.x, position.y, position.z],
+                Some(player.uuid),
+                player.name,
+                player.permission_level,
+                &mut cancel,
+            );
+        }
         cancel
+            || self
+                .landing_equipment
+                .as_ref()
+                .and_then(|equipment| equipment.boots)
+                .is_some_and(|footwear| {
+                    footwear
+                        .reaction(self.loop_context, "farmland_trample")
+                        .is_some()
+                })
     }
     fn template_suppressed(&self, state: BlockStateId) -> bool {
         crate::block_contact::template_suppressed(self.assets.registry, state)
@@ -787,22 +1177,158 @@ impl LivingFallWorld for FallCall<'_, '_, '_, '_> {
             source: self.source,
             amount,
         });
-        let resources = self.world.health;
-        let rules = self.world.scene.health_rules;
-        self.world.player.hurt(
-            &mut crate::health::DamageLevel::of(
-                self.world.scene,
-                self.world.assets.registry,
-                self.world.tag_items,
-                self.world.block_registries,
-                self.world.damage_hooks,
-            ),
-            resources,
-            rules,
-            resources.landing_source(self.source),
-            amount,
-        )?;
+        let source = self.world.health.landing_source(self.source);
+        let action = matches!(self.source, LandingDamage::Fall).then_some("fall_damage");
+        self.world.impact_damage(source, amount, action)
+    }
+}
+
+impl MotionWorld<'_, '_, '_> {
+    /// The server's fall or gliding wall-hit damage boundary, before armor or health changes.
+    pub(crate) fn impact_damage(
+        &mut self,
+        source: horizon_world::damage_source::DamageTypeId,
+        amount: f32,
+        action: Option<&'static str>,
+    ) -> Result<()> {
+        let (boots, helmet) = action
+            .and_then(|action| self.landing_equipment.as_ref().map(|gear| (action, gear)))
+            .map_or((None, None), |(action, gear)| {
+                let boots = (action == "fall_damage").then_some(gear.boots).flatten();
+                (boots, gear.helmet_at_impact(self.player.fall_flying))
+            });
+        let reaction = std::cell::Cell::new(LandingReaction::None);
+        let rules = self.scene.health_rules;
+        let pause_at = self.landing_equipment.as_ref().and_then(|gear| {
+            (action == Some("fall_damage") && gear.check_environment_damage)
+                .then_some(gear.origin.unwrap_or(self.player.position))
+        });
+        let mut level = crate::health::DamageLevel::of(
+            self.scene,
+            self.assets.registry,
+            self.tag_items,
+            self.block_registries,
+            self.damage_hooks,
+        )
+        .with_landing_impact(
+            boots,
+            helmet,
+            self.loop_context,
+            action.unwrap_or(""),
+            &reaction,
+        );
+        let paused_fall = if let Some(position) = pause_at {
+            let mut hit = self.player.start_hurt(
+                &mut level,
+                self.health,
+                rules,
+                source,
+                amount,
+                None,
+                false,
+                0,
+                false,
+                false,
+                true,
+                None,
+                false,
+            )?;
+            match self
+                .player
+                .admitted_reaction_damage(&mut level, self.health, rules, &mut hit)?
+            {
+                Some(damage) if level.fall_equipment_cancels(damage) => None,
+                Some(damage) if damage > 0.0 => Some(PausedFallDamage {
+                    damage,
+                    position,
+                    event_index: self.player.events.len(),
+                    hit,
+                }),
+                _ => {
+                    self.player
+                        .finish_hurt(&mut level, self.health, rules, hit)?;
+                    None
+                }
+            }
+        } else {
+            self.player
+                .hurt(&mut level, self.health, rules, source, amount)?;
+            None
+        };
+        if let Some(fall) = paused_fall
+            && let Some(gear) = self.landing_equipment.as_mut()
+        {
+            gear.paused_fall = Some(Box::new(fall));
+        }
+        match reaction.get() {
+            LandingReaction::Footwear(Some(sound)) => {
+                self.fall_event(FallEvent::FootwearSound(sound))
+            }
+            LandingReaction::Helmet { sound, wear } => {
+                if let Some(name) = sound {
+                    self.helmet_sound(name);
+                }
+                if wear {
+                    self.wear_impact_helmet();
+                }
+            }
+            effect @ LandingReaction::Effect { .. } => {
+                let at = self
+                    .landing_equipment
+                    .as_ref()
+                    .and_then(|gear| gear.origin)
+                    .unwrap_or(self.player.position);
+                self.player
+                    .events
+                    .extend(effect.effect_at(at, self.player.dimensions));
+            }
+            _ => {}
+        }
         Ok(())
+    }
+
+    fn helmet_sound(&mut self, name: &'static str) {
+        let at = self.player.position;
+        let eye = [
+            at.x,
+            at.y + f64::from(self.player.dimensions.eye_height),
+            at.z,
+        ];
+        self.fall_event(FallEvent::HelmetSound { name, eye });
+    }
+
+    fn wear_impact_helmet(&mut self) {
+        let Some(gear) = self
+            .landing_equipment
+            .as_mut()
+            .and_then(|gear| gear.helmet.as_mut())
+        else {
+            return;
+        };
+        let Some(helmet) = gear.slot.as_mut().filter(|helmet| helmet.count != 0) else {
+            return;
+        };
+        let info = self.tag_items.and_then(|items| items.get(&helmet.item));
+        let max = info.map_or(0, |info| info.max_damage) as i32;
+        if gear.actor.1 == GameMode::Creative
+            || max <= 0
+            || helmet.carries_component(info, "minecraft:unbreakable")
+        {
+            return;
+        }
+        let level = helmet.tag_enchantment_level("minecraft:unbreaking");
+        if level > 0 && self.player.random.next_double() >= 0.6 + 0.4 / (f64::from(level) + 1.0) {
+            return;
+        }
+        let damage = helmet.effective_damage(info);
+        if damage >= max {
+            // ItemMeta wear consumes the item on the impact after reaching material max damage.
+            *gear.slot = None;
+            self.helmet_sound("minecraft:entity.item.break");
+        } else {
+            helmet.damage = (damage + 1) as u32;
+        }
+        self.fall_event(FallEvent::HelmetWorn);
     }
 }
 #[cfg(test)]
@@ -861,6 +1387,7 @@ mod tests {
                     .unwrap();
                 BlockLandingWorld::cause_fall_damage(
                     &mut MotionWorld {
+                        landing_equipment: None,
                         entities: &[],
                         player: &mut player,
                         scene: &mut scene,

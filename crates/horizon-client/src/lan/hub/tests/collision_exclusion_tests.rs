@@ -46,6 +46,7 @@ fn walk(
     (0..20)
         .map(|_| {
             MotionWorld {
+                landing_equipment: None,
                 entities: &[],
                 player: &mut client,
                 scene: &mut *scene,

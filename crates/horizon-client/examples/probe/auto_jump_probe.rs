@@ -115,6 +115,7 @@ pub fn main() -> Result<()> {
         );
         if ready {
             MotionWorld {
+                landing_equipment: None,
                 entities: &[],
                 player: &mut player,
                 scene: &mut scene,

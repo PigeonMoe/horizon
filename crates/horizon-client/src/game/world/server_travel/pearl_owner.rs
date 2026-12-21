@@ -87,7 +87,11 @@ impl Game<'_> {
                 self.acting_teleport_cause(origin, "ender_pearl");
             }
             if damage > 0.0 {
-                self.hurt_player_by("minecraft:ender_pearl", damage);
+                self.hurt_player_by_action(
+                    "minecraft:ender_pearl",
+                    damage,
+                    Some("ender_pearl_damage"),
+                );
             }
         }
         self.audio.play(

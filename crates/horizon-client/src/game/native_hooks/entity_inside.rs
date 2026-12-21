@@ -274,6 +274,7 @@ mod sweep_tests {
         let client_side = player.client_side;
         let sweep = |game: &mut Game<'_>| {
             let mut w = MotionWorld {
+                landing_equipment: None,
                 tag_items: None,
                 block_registries: Some(&game.pack.block_registries),
                 loop_context: &game.loop_context,

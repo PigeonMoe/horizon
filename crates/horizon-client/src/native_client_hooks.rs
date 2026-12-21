@@ -30,6 +30,12 @@ pub struct NativeClientHooks {
     /// and its reason. The connection thread calls it.
     pub player_login_start: fn(&str, &str, i32, &str, &mut bool, &mut Option<crate::text::Text>),
     pub farmland_trample: fn(&LoopContext, u32, [i32; 3], u32, f64, &mut bool),
+    pub player_footwear_listened: fn() -> bool,
+    pub player_footwear_reaction: PlayerFootwearHook,
+    pub player_fall_reaction_listened: fn() -> bool,
+    pub player_fall_reaction: PlayerFallReactionHook,
+    pub player_gliding_impact_listened: fn() -> bool,
+    pub player_gliding_impact: PlayerGlidingImpactHook,
     pub has_mods: fn() -> bool,
     pub player_name_format: fn(&LoopContext, &crate::text::Text, &mut crate::text::Text),
     pub player_tab_list_name_format: fn(&LoopContext, u128, &str, &mut Option<crate::text::Text>),
@@ -95,6 +101,107 @@ pub struct NativeClientHooks {
     /// `block_interaction_range`: whether `player` is within interaction reach of `pos`
     /// with `buffer`; `within` arrives with the game's answer.
     pub block_interaction_range: fn(&LoopContext, u128, BlockPos, f64, &mut bool),
+}
+
+pub type PlayerFootwearHook = fn(
+    &LoopContext,
+    &str,
+    (u128, mod_api::GameMode),
+    &mod_api::ItemStack,
+    Option<&horizon_core::nbt::Compound>,
+    &mut Option<String>,
+    &mut bool,
+);
+
+pub type PlayerGlidingImpactHook = fn(
+    &LoopContext,
+    &str,
+    (u128, mod_api::GameMode),
+    &mod_api::ItemStack,
+    Option<&horizon_core::nbt::Compound>,
+    &mut (Option<String>, bool),
+    &mut bool,
+);
+
+pub type PlayerFallReactionHook = fn(
+    &LoopContext,
+    (u128, mod_api::GameMode),
+    &mod_api::ItemStack,
+    Option<&horizon_core::nbt::Compound>,
+    f32,
+    &mut (u128, Option<(String, f32)>),
+    &mut bool,
+);
+
+pub(crate) fn player_fall_reaction_listened() -> bool {
+    HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.player_fall_reaction_listened)())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn player_fall_reaction(
+    context: &LoopContext,
+    actor: (u128, mod_api::GameMode),
+    boots: &mod_api::ItemStack,
+    persisted: Option<&horizon_core::nbt::Compound>,
+    damage: f32,
+    effect: &mut (u128, Option<(String, f32)>),
+    cancel: &mut bool,
+) {
+    if let Some(hooks) = HOOKS
+        .get()
+        .filter(|hooks| (hooks.player_fall_reaction_listened)())
+    {
+        (hooks.player_fall_reaction)(context, actor, boots, persisted, damage, effect, cancel);
+    }
+}
+
+pub(crate) fn player_gliding_impact_listened() -> bool {
+    HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.player_gliding_impact_listened)())
+}
+
+pub(crate) fn player_gliding_impact(
+    context: &LoopContext,
+    action: &str,
+    actor: (u128, mod_api::GameMode),
+    helmet: &mod_api::ItemStack,
+    persisted: Option<&horizon_core::nbt::Compound>,
+    reaction: &mut (Option<String>, bool),
+    cancel: &mut bool,
+) {
+    if let Some(hooks) = HOOKS
+        .get()
+        .filter(|hooks| (hooks.player_gliding_impact_listened)())
+    {
+        (hooks.player_gliding_impact)(context, action, actor, helmet, persisted, reaction, cancel);
+    }
+}
+
+pub(crate) fn player_footwear_listened() -> bool {
+    HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.player_footwear_listened)())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn player_footwear_reaction(
+    context: &LoopContext,
+    action: &str,
+    actor: (u128, mod_api::GameMode),
+    boots: &mod_api::ItemStack,
+    persisted: Option<&horizon_core::nbt::Compound>,
+    sound: &mut Option<String>,
+    cancel: &mut bool,
+) {
+    if let Some(hooks) = HOOKS
+        .get()
+        .filter(|hooks| (hooks.player_footwear_listened)())
+    {
+        (hooks.player_footwear_reaction)(context, action, actor, boots, persisted, sound, cancel);
+    }
 }
 
 static HOOKS: OnceLock<NativeClientHooks> = OnceLock::new();

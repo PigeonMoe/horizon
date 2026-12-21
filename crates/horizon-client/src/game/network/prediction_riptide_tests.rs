@@ -794,6 +794,7 @@ fn riptide_lift_leaves_the_client_airborne_before_jump() {
                 game.release_trident(10);
                 let lifted = game.player.clone().unwrap();
                 MotionWorld {
+                    landing_equipment: None,
                     entities: &[],
                     player: game.player.as_mut().unwrap(),
                     scene: &mut game.world,
@@ -831,6 +832,7 @@ fn riptide_lift_leaves_the_client_airborne_before_jump() {
             bench.launch(game, 3);
             game.player = None;
             MotionWorld {
+                landing_equipment: None,
                 entities: &[],
                 player: &mut bench.client,
                 scene: &mut game.world,

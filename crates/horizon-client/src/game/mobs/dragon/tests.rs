@@ -1030,6 +1030,7 @@ fn a_hit_that_would_make_the_dragon_take_off_asks_mods_but_dying_is_never_offere
                         invulnerability_checked: false,
                     },
                 )
+                .hurt()
             };
             // Perched and flaming: 60 damage is over a quarter of its health, so it
             // would take off (4); the listener keeps it on the fountain (5).
@@ -1121,6 +1122,7 @@ fn carry_dragon_dispatches_only_after_phase_and_source_guards() {
                         invulnerability_checked: false,
                     },
                 )
+                .hurt()
             };
             assert_eq!(hit(game, true, Some(&arrow)), Hurt::Shrugged);
             assert_eq!(heard.load(Ordering::SeqCst), 0);
@@ -1303,7 +1305,8 @@ fn deferred_killing_blow_clamps_health_until_handle_killing_blow() {
             None,
             true,
             false
-        ),
+        )
+        .hurt(),
         Hurt::Landed { full: true }
     );
     assert_eq!(d.health, 0.0);
@@ -1318,17 +1321,19 @@ fn deferred_killing_blow_clamps_health_until_handle_killing_blow() {
     let mut sitting = dragon(Phase::Flaming { ticks: 0 });
     sitting.health = 5.0;
     assert_eq!(
-        sitting.hurt_part_with(
-            level,
-            0,
-            10.0,
-            HIT,
-            DamageKind::PlayerAttack,
-            None,
-            None,
-            true,
-            false,
-        ),
+        sitting
+            .hurt_part_with(
+                level,
+                0,
+                10.0,
+                HIT,
+                DamageKind::PlayerAttack,
+                None,
+                None,
+                true,
+                false,
+            )
+            .hurt(),
         Hurt::Landed { full: true }
     );
     assert_eq!(sitting.health, 0.0);
@@ -1794,7 +1799,7 @@ fn a_crystal_destroyed_by_the_player_carries_them_into_its_blast() {
         game.crystals
             .push(Crystal::new(9000, Vec3::new(8.5, 64.0, 8.5), false, 0));
         let own = game.own_entity_id() as u32;
-        game.destroy_crystal(0, Some(FightWho::Host), CrystalDamage::Direct);
+        game.destroy_crystal(0, Some(FightWho::Host), CrystalDamage::Direct, None);
         assert!(game.crystals.is_empty(), "the crystal is destroyed");
         let events = std::mem::take(&mut game.player.as_mut().unwrap().events);
         game.record_combat(&events);

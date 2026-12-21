@@ -235,6 +235,229 @@ capabilities = ['registries']
 
 #[test]
 #[ignore = "daily"]
+fn player_entity_reaction_waits_for_protection_and_cooldown() {
+    use crate::game::native_guest_turn_tests::with_guests;
+    use horizon_client::health::{Attack, BlockOutcome};
+    use mod_api::{EntityDamageTargetPreEvent, Flow, PlayerEntityDamagePreEvent, ServerHost};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct Observed {
+        protect: AtomicBool,
+        react: AtomicBool,
+        hits: Mutex<Vec<(String, i32, bool, f32)>>,
+    }
+    struct Observe(Arc<Observed>);
+
+    #[mod_api::__subscriptions]
+    impl Hooks for Observe {
+        fn entity_damage_target_pre(
+            &self,
+            _: &mut dyn LevelRandomHost,
+            event: &mut EntityDamageTargetPreEvent<'_>,
+        ) -> Flow {
+            assert_eq!(event.target_kind, "minecraft:player");
+            if self.0.protect.load(Ordering::Relaxed) {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            }
+        }
+
+        fn player_entity_damage_pre(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut PlayerEntityDamagePreEvent<'_>,
+        ) -> Flow {
+            assert_eq!(event.player.uuid(), 12);
+            assert_eq!(event.player.selected_slot(host), Some(0));
+            self.0.hits.lock().unwrap().push((
+                event.source.damage_type.to_owned(),
+                event.source.direct,
+                event.projectile,
+                event.damage,
+            ));
+            if self.0.react.load(Ordering::Relaxed) {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            }
+        }
+    }
+
+    fn hit(game: &mut super::Game<'_>, kind: &str, amount: f32, attack: &Attack) -> BlockOutcome {
+        let source = game.health_resources.damage.id(kind).unwrap();
+        game.hurt_player_equipment(source, amount, None, false, 13, false, attack, None)
+            .unwrap()
+    }
+
+    let seen = Arc::new(Observed::default());
+    let mods = vec![mod_api::ModEntry::new(
+        "admitted_attack",
+        Box::new(Observe(seen.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        crate::entry::install_client_hooks();
+        with_guests(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.build_registries();
+            game.lan.as_mut().unwrap().hub.update_guest(12, |guest| {
+                guest.loaded = true;
+                guest.load_timeout = 0;
+            });
+            game.as_guest(12, |game| {
+                game.set_mode(GameMode::Survival);
+                game.selected = 0;
+                assert!(game.player.as_ref().unwrap().client_loaded);
+                let attack = game.attack_of(13);
+                let health = game.player.as_ref().unwrap().health.health();
+
+                seen.protect.store(true, Ordering::Relaxed);
+                assert!(hit(game, "minecraft:player_attack", 4.0, &attack).canceled);
+                assert!(seen.hits.lock().unwrap().is_empty());
+
+                seen.protect.store(false, Ordering::Relaxed);
+                seen.react.store(true, Ordering::Relaxed);
+                assert!(hit(game, "minecraft:player_attack", 4.0, &attack).canceled);
+                let projectile = Attack {
+                    projectile: Some(91),
+                    ..attack.clone()
+                };
+                assert!(hit(game, "minecraft:thrown", 0.0, &projectile).canceled);
+                assert_eq!(game.player.as_ref().unwrap().health.health(), health);
+
+                seen.react.store(false, Ordering::Relaxed);
+                assert!(!hit(game, "minecraft:thrown", 0.0, &projectile).hurt);
+                assert!(hit(game, "minecraft:player_attack", 4.0, &attack).hurt);
+                assert!(!hit(game, "minecraft:player_attack", 4.0, &attack).hurt);
+                assert_eq!(game.player.as_ref().unwrap().health.health(), health - 4.0);
+            })
+            .unwrap();
+        });
+    });
+    assert_eq!(
+        *seen.hits.lock().unwrap(),
+        [
+            ("minecraft:player_attack".into(), 13, false, 4.0),
+            ("minecraft:thrown".into(), 91, true, 0.0),
+            ("minecraft:thrown".into(), 91, true, 0.0),
+            ("minecraft:player_attack".into(), 13, false, 4.0),
+        ]
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn reflected_spectral_arrow_keeps_the_old_shooter_without_reinserting_the_old_arrow() {
+    use crate::game::native_guest_turn_tests::with_guests;
+    use horizon_client::{
+        arrows::Pickup,
+        chunk::Chunk,
+        items::ItemStack,
+        lan::playerdata::uuid_ints,
+        mobs::Who,
+        projectiles::{Hit, Projectile, ProjectileKind},
+    };
+    use mod_api::{Flow, PlayerEntityDamagePreEvent, ServerHost};
+
+    struct Return;
+    #[mod_api::__subscriptions]
+    impl Hooks for Return {
+        fn player_entity_damage_pre(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut PlayerEntityDamagePreEvent<'_>,
+        ) -> Flow {
+            assert_eq!(event.player.uuid(), 12);
+            assert!(event.projectile);
+            assert!(host.can_return_player_damage_projectile(event.player));
+            assert!(host.return_player_damage_projectile(event.player));
+            assert!(!host.return_player_damage_projectile(event.player));
+            Flow::Continue // the successful Host operation already canceled the damage
+        }
+    }
+    let mods = vec![mod_api::ModEntry::new("return-arrow", Box::new(Return))].into();
+    mod_platform::testing::with_mods(mods, || {
+        crate::entry::install_client_hooks();
+        with_guests(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.build_registries();
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            game.next_entity = 1000;
+            game.lan.as_mut().unwrap().hub.update_guest(12, |guest| {
+                guest.loaded = true;
+                guest.load_timeout = 0;
+            });
+            game.as_guest(12, |game| {
+                game.set_mode(GameMode::Survival);
+                assert!(game.player.as_ref().unwrap().client_loaded);
+                let health = game.player.as_ref().unwrap().health.health();
+                let player = game.native_acting_player().unwrap();
+                let [x, y, z] = game.entity_eye_position(player.entity()).unwrap();
+                game.yaw = 0.0;
+                game.pitch = 0.0;
+                let mut old = Projectile::new(
+                    ProjectileKind::Arrow {
+                        base_damage: 4.5,
+                        critical: true,
+                        effect: None,
+                    },
+                    Vec3::new(x, y, z + 0.25),
+                    Some(Who::Player),
+                );
+                old.id = 96;
+                old.guest = Some(13);
+                old.owner_uuid = Some(uuid_ints(13));
+                old.velocity = Vec3::new(0.0, 0.0, -2.0);
+                old.age = 15;
+                let arrow = old.arrow.as_mut().unwrap();
+                arrow.pickup = Pickup::CreativeOnly;
+                arrow.pierce = 2;
+                arrow.pickup_item = ItemStack::new("minecraft:spectral_arrow", 1);
+                arrow.fired_from_weapon = Some(ItemStack::new("minecraft:crossbow", 1));
+
+                game.projectile_hit(
+                    &old,
+                    Hit::Entity {
+                        who: Who::Player,
+                        at: old.position,
+                    },
+                )
+                .unwrap();
+                assert_eq!(game.player.as_ref().unwrap().health.health(), health);
+                assert!(!game.can_return_player_damage_projectile(player));
+                let mut spawned = game.creatures.projectiles.iter();
+                let returned = spawned.next().unwrap();
+                assert!(spawned.next().is_none());
+                assert_ne!(returned.id, old.id);
+                assert_eq!(returned.owner_uuid, Some(uuid_ints(13)));
+                assert_eq!(returned.guest, Some(13));
+                assert_eq!(returned.entity_type(), "minecraft:spectral_arrow");
+                assert_eq!(returned.position, Vec3::new(x, y, z + 2.0));
+                assert_eq!(returned.velocity.components(), [0.0, 0.0, 2.0]);
+                assert_eq!(returned.age, 0);
+                assert_eq!(
+                    returned.kind,
+                    ProjectileKind::Arrow {
+                        base_damage: 4.5,
+                        critical: false,
+                        effect: None,
+                    }
+                );
+                let arrow = returned.arrow.as_ref().unwrap();
+                assert_eq!((arrow.pickup, arrow.pierce), (Pickup::CreativeOnly, 2));
+                assert!(arrow.fired_from_weapon.is_none());
+            })
+            .unwrap();
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn damage_admission_checks_the_player_responsible_for_the_actual_hit() {
     struct Listener(Arc<Mutex<Vec<Option<u128>>>>);
 
@@ -906,6 +1129,261 @@ fn arrow_hits_name_the_projectile_on_players_mobs_and_the_dragon() {
 
 #[test]
 #[ignore = "daily"]
+fn an_admitted_arrow_contacts_a_crystal_before_it_explodes() {
+    use super::dragon::{CRYSTAL_IDS, Crystal};
+    use horizon_client::{
+        mobs::Who,
+        projectiles::{Hit, Projectile, ProjectileKind},
+    };
+    use mod_api::{ArrowContactPostEvent, ExplosionStartEvent, Flow, ServerHost};
+
+    #[derive(Debug, PartialEq)]
+    enum Reached {
+        Contact(u32, [f64; 3]),
+        Explosion,
+    }
+
+    struct CrystalProbe(Arc<Mutex<Vec<Reached>>>);
+
+    #[mod_api::__subscriptions]
+    impl Hooks for CrystalProbe {
+        fn arrow_contact_post(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut ArrowContactPostEvent<'_>,
+        ) {
+            assert_eq!(event.dimension, "minecraft:overworld");
+            assert_eq!(event.owner, 0);
+            assert_eq!(event.contact, "damage");
+            self.0
+                .lock()
+                .unwrap()
+                .push(Reached::Contact(event.projectile, event.at));
+        }
+
+        fn explosion_start(&self, _: &mut dyn ServerHost, _: &mut ExplosionStartEvent<'_>) -> Flow {
+            self.0.lock().unwrap().push(Reached::Explosion);
+            Flow::Cancel
+        }
+    }
+
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "crystal_arrow_probe",
+        Box::new(CrystalProbe(observed.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            let at = Vec3::new(8.5, 70.0, 8.5);
+            game.crystals.push(Crystal {
+                attachment_lifetime: Default::default(),
+                join: Default::default(),
+                id: 42,
+                fire_ticks: 0,
+                position: at,
+                show_bottom: false,
+                time: 0,
+                beam: None,
+                invulnerable: true,
+                fall: (false, 0.0),
+                motion: Vec3::ZERO,
+                rotation: [0.0; 2],
+            });
+            let mut arrow = Projectile::new(
+                ProjectileKind::Arrow {
+                    base_damage: 2.0,
+                    critical: false,
+                    effect: None,
+                },
+                Vec3::new(7.5, 70.5, 8.5),
+                None,
+            );
+            arrow.id = 81;
+            arrow.velocity = Vec3::new(2.0, 0.0, 0.0);
+            let hit = Hit::Entity {
+                who: Who::Mob(CRYSTAL_IDS),
+                at: arrow.position,
+            };
+
+            game.projectile_hit(&arrow, hit).unwrap();
+            assert_eq!(game.crystals.len(), 1);
+            assert!(observed.lock().unwrap().is_empty());
+
+            game.crystals[0].invulnerable = false;
+            arrow.id = 82;
+            game.projectile_hit(&arrow, hit).unwrap();
+            assert!(game.crystals.is_empty());
+            assert_eq!(
+                observed.lock().unwrap().as_slice(),
+                &[Reached::Contact(82, [7.5, 70.5, 8.5]), Reached::Explosion]
+            );
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn an_arrow_contacts_a_dragon_only_after_admitted_living_damage() {
+    use horizon_client::{
+        mobs::Who,
+        projectiles::{Hit, Projectile, ProjectileKind},
+    };
+    use mod_api::{ArrowContactPostEvent, EntityDamageTargetPreEvent, Flow, ServerHost};
+
+    const PLAYER: u32 = 225026;
+    const DRAGON: i32 = 225027;
+    const ZEROED_ARROW: u32 = 86;
+    const CONTACT: Vec3 = Vec3::new(7.5, 71.0, 8.5);
+
+    #[derive(Debug, PartialEq)]
+    enum Reached {
+        Damage(i32, f32, bool),
+        Contact(u32),
+    }
+
+    struct DragonProbe(Arc<Mutex<Vec<Reached>>>);
+
+    #[mod_api::__subscriptions]
+    impl Hooks for DragonProbe {
+        fn entity_damage_target_pre(
+            &self,
+            _: &mut dyn LevelRandomHost,
+            event: &mut EntityDamageTargetPreEvent<'_>,
+        ) -> Flow {
+            assert_eq!(event.target_kind, "minecraft:ender_dragon");
+            assert_eq!(
+                event.player.map(|player| player.uuid),
+                Some(u128::from(PLAYER))
+            );
+            if event.position[0] < 10.0 {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            }
+        }
+
+        fn living_damage_pre(
+            &self,
+            _: &mut dyn LevelRandomHost,
+            event: &mut LivingDamagePreEvent<'_>,
+        ) {
+            if event.source.direct == ZEROED_ARROW as i32 {
+                event.container.set_new_damage(0.0);
+            }
+        }
+
+        fn living_damage_post(
+            &self,
+            _: &mut dyn LevelRandomHost,
+            event: &mut LivingDamagePostEvent<'_>,
+        ) {
+            assert_eq!(event.entity, DRAGON);
+            self.0.lock().unwrap().push(Reached::Damage(
+                event.source.direct,
+                event.container.health_damage(),
+                event.container.should_cause_side_effects(),
+            ));
+        }
+
+        fn arrow_contact_post(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut ArrowContactPostEvent<'_>,
+        ) {
+            assert_eq!(event.owner, PLAYER);
+            assert_eq!(event.at, CONTACT.components());
+            assert_eq!(event.dimension, "minecraft:overworld");
+            assert_eq!(event.contact, "damage");
+            self.0
+                .lock()
+                .unwrap()
+                .push(Reached::Contact(event.projectile));
+        }
+    }
+
+    super::native_entity_refs::tests::run_on_guest_stack(|| {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let mods = vec![mod_api::ModEntry::new(
+            "dragon-arrow-probe",
+            Box::new(DragonProbe(observed.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                game.options.dedicated = Some(Vec::new());
+                survival_player(game, PLAYER);
+                let dragon = |x, flying| {
+                    let mut dragon = Dragon::new(Vec3::new(x, 70.0, 8.5), 0.0, 0);
+                    dragon.id = DRAGON as u32;
+                    if flying {
+                        dragon.set_native_phase(mod_api::DragonPhase::HoldingPattern);
+                    }
+                    dragon
+                };
+                let impact = |game: &mut super::Game<'_>, id, speed, owner, kind| {
+                    let mut projectile = Projectile::new(kind, CONTACT, owner);
+                    projectile.id = id;
+                    projectile.velocity = Vec3::new(speed, 0.0, 0.0);
+                    let hit = Hit::Entity {
+                        who: Who::Mob(SPECIAL),
+                        at: CONTACT,
+                    };
+                    game.projectile_hit(&projectile, hit).unwrap();
+                    game.dragon.as_ref().unwrap().health
+                };
+                let arrow = || ProjectileKind::Arrow {
+                    base_damage: 2.0,
+                    critical: false,
+                    effect: None,
+                };
+                let player = Some(Who::Player);
+
+                game.dragon.replace(dragon(8.5, true));
+                assert_eq!(impact(game, 80, 2.0, player, arrow()), 200.0);
+                game.dragon.replace(dragon(12.5, false));
+                assert_eq!(impact(game, 81, 2.0, player, arrow()), 200.0);
+                game.dragon.replace(dragon(12.5, true));
+                assert_eq!(impact(game, 82, 2.0, None, arrow()), 200.0);
+                assert!(observed.lock().unwrap().is_empty());
+
+                assert_eq!(impact(game, 83, 2.0, player, arrow()), 196.0);
+                assert_eq!(impact(game, 84, 1.0, player, arrow()), 196.0);
+                assert_eq!(impact(game, 85, 3.0, player, arrow()), 194.0);
+
+                game.dragon.replace(dragon(12.5, true));
+                assert_eq!(impact(game, ZEROED_ARROW, 2.0, player, arrow()), 200.0);
+                game.dragon.replace(dragon(12.5, true));
+                assert_eq!(
+                    impact(
+                        game,
+                        87,
+                        2.0,
+                        player,
+                        ProjectileKind::Trident { critical: false }
+                    ),
+                    192.0
+                );
+            });
+        });
+        assert_eq!(
+            observed.lock().unwrap().as_slice(),
+            &[
+                Reached::Damage(83, 4.0, true),
+                Reached::Contact(83),
+                Reached::Damage(85, 2.0, false),
+                Reached::Contact(85),
+                Reached::Damage(ZEROED_ARROW as i32, 0.0, true),
+                Reached::Contact(ZEROED_ARROW),
+                Reached::Damage(87, 8.0, true),
+            ]
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn snapshot_crosses_the_real_damage_hook_with_reductions() {
     let log = heard(|game| {
         let mut container = horizon_world::living_damage::DamageContainer::new(10.0);
@@ -1147,4 +1625,162 @@ fn a_damage_listener_reads_vanilla_and_datapack_damage_type_tags_across_reload()
             },
         ]
     );
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_flying_arrow_hurts_only_an_admitted_non_marker_armor_stand() {
+    use horizon_client::{
+        entities::ArmorStand,
+        mobs::Who,
+        projectiles::{Projectile, ProjectileKind},
+    };
+    use mod_api::{ArrowHitArmorStandPostEvent, Flow, ServerHost};
+
+    const PLAYER: u32 = 225040;
+    const DENIED: u32 = 225041;
+    const MARKER: u32 = 225042;
+    const ALLOWED: u32 = 225043;
+    struct Proof(Arc<Mutex<Vec<(u32, u32, [f64; 3], f32)>>>);
+
+    #[mod_api::__subscriptions]
+    impl Hooks for Proof {
+        fn entity_damage_target_pre(
+            &self,
+            _: &mut dyn LevelRandomHost,
+            event: &mut mod_api::EntityDamageTargetPreEvent<'_>,
+        ) -> Flow {
+            assert_eq!(event.target_kind, "minecraft:armor_stand");
+            assert_eq!(
+                event.player.map(|player| player.uuid),
+                Some(u128::from(PLAYER))
+            );
+            assert!(event.alive_kind);
+            if event.position[2] < 2.0 {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            }
+        }
+
+        fn arrow_hit_armor_stand_post(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut ArrowHitArmorStandPostEvent<'_>,
+        ) {
+            assert_eq!(event.dimension, "minecraft:overworld");
+            self.0
+                .lock()
+                .unwrap()
+                .push((event.stand, event.owner, event.position, event.damage));
+        }
+    }
+
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let during_hit = heard.clone();
+    crate::game::native_entity_refs::tests::run_on_guest_stack(move || {
+        let mods = vec![mod_api::ModEntry::new(
+            "arrow-stand",
+            Box::new(Proof(during_hit)),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                survival_player(game, PLAYER);
+                game.options.dedicated = Some(Vec::new());
+                game.build_registries();
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+                for (id, x, z) in [(DENIED, 4., 0.5), (MARKER, 2., 4.5), (ALLOWED, 4., 4.5)] {
+                    let mut stand = ArmorStand::new(id, Vec3::new(x, 64., z), 0.);
+                    stand.marker = id == MARKER;
+                    game.armor_stands.push(stand);
+                }
+                for z in [0.5, 4.5] {
+                    let mut arrow = Projectile::new(
+                        ProjectileKind::Arrow {
+                            base_damage: 2.,
+                            critical: false,
+                            effect: None,
+                        },
+                        Vec3::new(1., 64.75, z),
+                        Some(Who::Player),
+                    );
+                    arrow.velocity = Vec3::new(4., 0., 0.);
+                    game.spawn_mob_projectile(arrow);
+                }
+                for _ in 0..3 {
+                    game.tick_projectiles_now().unwrap();
+                }
+                assert!(
+                    game.armor_stands
+                        .iter()
+                        .any(|stand| stand.id == DENIED && stand.health == 20.)
+                );
+                assert!(game.armor_stands.iter().any(|stand| stand.id == MARKER));
+                assert!(!game.armor_stands.iter().any(|stand| stand.id == ALLOWED));
+            })
+        });
+    });
+    let observed = heard.lock().unwrap();
+    let [(stand, owner, position, raw)] = &observed[..] else {
+        panic!("one admitted stand hit")
+    };
+    assert_eq!(
+        (*stand, *owner, *position),
+        (ALLOWED, PLAYER, [4., 64., 4.5])
+    );
+    assert!(raw.is_finite() && *raw > 0.);
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_player_damage_permission_query_reports_the_actual_cross_dimension_shooter() {
+    struct Protect;
+    #[mod_api::__subscriptions]
+    impl Hooks for Protect {
+        fn entity_damage_target_pre(
+            &self,
+            _: &mut dyn LevelRandomHost,
+            event: &mut mod_api::EntityDamageTargetPreEvent<'_>,
+        ) -> mod_api::Flow {
+            assert_eq!(event.dimension, "minecraft:overworld");
+            let player = event.player.expect("the online original shooter");
+            assert_eq!(
+                (player.uuid, player.dimension.as_str()),
+                (12, "minecraft:the_nether")
+            );
+            assert_eq!(player.position, [7., 69., 3.]);
+            mod_api::Flow::Cancel
+        }
+    }
+    crate::game::native_entity_refs::tests::run_on_guest_stack(|| {
+        let mods = vec![mod_api::ModEntry::new(
+            "cross-world-splash",
+            Box::new(Protect),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            super::native_guest_turn_tests::with_guests(|game| {
+                game.build_registries();
+                game.lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(12, |guest| {
+                        guest.dimension = "minecraft:the_nether".into();
+                        guest.position = [7., 69., 3.];
+                    })
+                    .unwrap();
+                let shooter = game.player(12).unwrap();
+                let id = 225044;
+                let pig = mob(game, id, "minecraft:pig");
+                game.mobs.push(pig);
+                let target = game.entity(id).unwrap();
+                assert_eq!(target.allows_player_damage(game, shooter), Some(false));
+                assert_eq!(game.mobs.last().unwrap().health, 10.);
+            });
+        });
+    });
 }

@@ -418,6 +418,11 @@ pub struct ArrowScene<'a, 'r> {
 }
 /// `EntityReference.getEntity` for an owner the arrow only knows by UUID.
 pub trait OwnerLookup {
+    /// The real player owner can interact with this block, if it resolves.
+    fn player_may_interact(&self, _uuid: [i32; 4], _pos: BlockPos) -> Option<bool> {
+        None
+    }
+
     /// A loaded entity other than a player has this UUID.
     fn non_player_entity(&self, uuid: [i32; 4]) -> bool;
 }
@@ -1251,7 +1256,7 @@ impl Ticker<'_, '_, '_, '_> {
         // Projectile.onHitBlock: BlockState.onProjectileHit.
         if !self.client
             && self.st.on_fire()
-            && let Some(reaction) = self.block_reaction(state)
+            && let Some(reaction) = self.block_reaction(pos, state)
         {
             self.st.events.push(ArrowEvent::Block {
                 pos,
@@ -1291,7 +1296,19 @@ impl Ticker<'_, '_, '_, '_> {
     /// mod's yes for the owner (NeoForge's `canEntityGrief(level, owner)`).
     /// A player's (`ServerPlayer.mayInteract`: spawn protection and the world
     /// border) is asked where the event lands, which knows the player.
-    fn may_interact(&self) -> bool {
+    fn may_interact(&self, pos: BlockPos) -> bool {
+        if let Some(allowed) = self
+            .p
+            .owner_uuid
+            .and_then(|u| self.scene.owners.player_may_interact(u, pos))
+        {
+            return allowed;
+        }
+        if self.p.guest.is_some() {
+            // The collision code can temporarily identify the guest as a mob.
+            // ArrowEvent::Block checks the connection again before the write.
+            return true;
+        }
         match self.p.owner {
             Some(Who::Mob(owner)) => match self.scene.mob_hooks {
                 Some(hooks) => hooks.can_grief(owner, self.scene.mob_griefing),
@@ -1308,7 +1325,7 @@ impl Ticker<'_, '_, '_, '_> {
         }
     }
     /// `onProjectileHit` of the blocks a burning projectile lights.
-    fn block_reaction(&self, state: BlockStateId) -> Option<BlockReaction> {
+    fn block_reaction(&self, pos: BlockPos, state: BlockStateId) -> Option<BlockReaction> {
         let name = self.scene.registry.state(state)?.name.as_str();
         let flag = |key: &str| self.scene.property(state, key) == Some("true");
         let lit = || {
@@ -1317,11 +1334,11 @@ impl Ticker<'_, '_, '_, '_> {
             self.scene.registry.id(&definition)
         };
         match name {
-            "minecraft:tnt" if self.may_interact() && self.scene.tnt_explodes => {
+            "minecraft:tnt" if self.may_interact(pos) && self.scene.tnt_explodes => {
                 Some(BlockReaction::PrimeTnt)
             }
             "minecraft:campfire" | "minecraft:soul_campfire"
-                if self.may_interact() && !flag("lit") && !flag("waterlogged") =>
+                if self.may_interact(pos) && !flag("lit") && !flag("waterlogged") =>
             {
                 lit().map(BlockReaction::Light)
             }

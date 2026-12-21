@@ -72,17 +72,24 @@ impl MotionWorld<'_, '_, '_> {
     }
     /// Lava contact and burn damage from `LivingEntity.baseTick`.
     pub fn tick_lava_damage(&mut self) -> Result<()> {
-        if self.player.is_in_lava() {
-            self.player.ignite_for_ticks(300)?;
-            if self.environment_hurt("minecraft:lava", 4.0)? {
-                // Entity.lavaHurt: GENERIC_BURN at 0.4 and
-                // 2.0 + random.nextFloat() * 0.4, the entity's own random.
-                let pitch = 2.0 + self.player.random.next_float() * 0.4;
-                self.player.events.push(MotionEvent::LavaBurn { pitch });
-            }
+        if let Some(damage) = self.prepare_lava_contact()? {
+            self.hurt_in_lava(damage)?;
         }
         Ok(())
     }
+
+    pub(super) fn hurt_in_lava(&mut self, damage: f32) -> Result<()> {
+        if self.environment_hurt("minecraft:lava", damage)? {
+            self.broadcast_lava_burn();
+        }
+        Ok(())
+    }
+
+    pub fn broadcast_lava_burn(&mut self) {
+        let pitch = 2.0 + self.player.random.next_float() * 0.4;
+        self.player.events.push(MotionEvent::LavaBurn { pitch });
+    }
+
     /// Decide `LivingEntity.baseTick`'s air update for the server's copy of the player.
     pub fn decide_air(&mut self) -> Result<AirStep> {
         let eye = BlockPos::containing(self.player.position.add_vector(Vec3::new(
@@ -140,6 +147,14 @@ impl MotionWorld<'_, '_, '_> {
     }
     /// Apply `answer` to a decided [`AirStep`] on the server's copy of the player.
     pub fn apply_air(&mut self, step: AirStep, answer: Breath) -> Result<()> {
+        if let Some(damage) = self.prepare_air_damage(step, answer)? {
+            self.environment_hurt("minecraft:drown", damage)?;
+        }
+        Ok(())
+    }
+
+    /// Settle air usage and bubbles before the server admits the damage.
+    pub fn prepare_air_damage(&mut self, step: AirStep, answer: Breath) -> Result<Option<f32>> {
         // LivingDrownEvent. A player's getMaxAirSupply is Entity's 300.
         if let Some(drowning) = step.finish(
             self.loop_context,
@@ -156,10 +171,19 @@ impl MotionWorld<'_, '_, '_> {
                 self.player.events.push(MotionEvent::Health(
                     crate::health::HealthEvent::DrownDamage(damage),
                 ));
-                self.environment_hurt("minecraft:drown", damage)?;
             }
+            return Ok(drowning.damage);
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Lava contact ignites independently of whether the damage is admitted.
+    pub fn prepare_lava_contact(&mut self) -> Result<Option<f32>> {
+        if self.player.is_in_lava() {
+            self.player.ignite_for_ticks(300)?;
+            return Ok(Some(4.0));
+        }
+        Ok(None)
     }
     /// What a server's `LivingEntity.baseTick` adds for a player it hosts:
     /// the void (`Entity.checkBelowWorld`, 4 a tick, which creative players
@@ -193,9 +217,18 @@ impl MotionWorld<'_, '_, '_> {
         Ok(())
     }
     pub fn apply_fire_contact(&mut self) -> Result<()> {
+        if let Some(damage) = self.prepare_fire_contact()? {
+            self.environment_hurt("minecraft:in_fire", damage)?;
+        }
+        Ok(())
+    }
+
+    /// Apply the vanilla ignition of contacting a fire block and report its
+    /// damage if the authoritative caller needs to run a reaction in place.
+    pub fn prepare_fire_contact(&mut self) -> Result<Option<f32>> {
         if self.player.spectator {
             self.player.fire_ticks = 0;
-            return Ok(());
+            return Ok(None);
         }
         let damage = fire_contact(self.scene, self.assets.registry, self.player.bounds());
         if damage > 0.0 {
@@ -210,11 +243,71 @@ impl MotionWorld<'_, '_, '_> {
                 );
                 self.player.set_remaining_fire_ticks(ticks);
             }
-            self.environment_hurt("minecraft:in_fire", damage)?;
-        } else if self.player.fire_ticks <= 0 {
+            return Ok(Some(damage));
+        }
+        if self.player.fire_ticks <= 0 {
             self.player.fire_ticks = -20;
         }
-        Ok(())
+        Ok(None)
+    }
+
+    pub fn start_environment_hurt(
+        &mut self,
+        damage_type: &str,
+        damage: f32,
+    ) -> Result<Option<(crate::health::PausedHurt, Option<f32>)>> {
+        if self.player.invulnerable || self.player.spectator {
+            return Ok(None);
+        }
+        let source = self
+            .health
+            .damage
+            .id(damage_type)
+            .ok_or("missing environment damage type")?;
+        let rules = self.scene.health_rules;
+        let mut level = crate::health::DamageLevel::of(
+            self.scene,
+            self.assets.registry,
+            self.tag_items,
+            self.block_registries,
+            self.damage_hooks,
+        );
+        let mut hit = self.player.start_hurt(
+            &mut level,
+            self.health,
+            rules,
+            source,
+            damage,
+            None,
+            false,
+            0,
+            false,
+            false,
+            true,
+            None,
+            false,
+        )?;
+        let admitted =
+            self.player
+                .admitted_reaction_damage(&mut level, self.health, rules, &mut hit)?;
+        Ok(Some((hit, admitted)))
+    }
+
+    pub fn finish_environment_hurt(&mut self, hit: crate::health::PausedHurt) -> Result<bool> {
+        let rules = self.scene.health_rules;
+        let outcome = self.player.finish_hurt(
+            &mut crate::health::DamageLevel::of(
+                self.scene,
+                self.assets.registry,
+                self.tag_items,
+                self.block_registries,
+                self.damage_hooks,
+            ),
+            self.health,
+            rules,
+            hit,
+        )?;
+        Ok(outcome.hurt)
     }
 }
 /// `BaseFireBlock.entityInside` for the player's box (deflated by `1.0E-5`, as in
@@ -531,6 +624,7 @@ mod below_world_tests {
         scene.shape = shape;
         let mut player = PlayerMotion::new(&resources, Vec3::new(0.5, y, 0.5)).unwrap();
         MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),

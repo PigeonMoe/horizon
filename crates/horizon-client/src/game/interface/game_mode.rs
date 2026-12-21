@@ -798,6 +798,7 @@ mod tests {
             let mut player = game.player.take().unwrap();
             for _ in 0..5 {
                 horizon_client::motion::MotionWorld {
+                    landing_equipment: None,
                     entities: &[],
                     player: &mut player,
                     scene: &mut game.world,

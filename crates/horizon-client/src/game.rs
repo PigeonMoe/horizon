@@ -44,6 +44,58 @@ macro_rules! world_climbing {
         }
     };
 }
+/// Borrow the exact currently installed body, including a guest temporarily acting as player.
+macro_rules! acting_footwear {
+    ($game:ident) => {
+        horizon_client::landing::PlayerFootwear::new(
+            $game.lan_acting_uuid.or_else(|| {
+                $game
+                    .level
+                    .player_uuid
+                    .map(horizon_client::lan::playerdata::ints_uuid)
+            }),
+            $game.mode,
+            $game.armor[3].as_ref(),
+            $game.level.player_extra.as_ref(),
+        )
+    };
+}
+macro_rules! acting_landing_equipment {
+    ($game:ident, $stopped_gliding:expr) => {
+        horizon_client::landing::LandingEquipment::new(
+            $game.lan_acting_uuid.or_else(|| {
+                $game
+                    .level
+                    .player_uuid
+                    .map(horizon_client::lan::playerdata::ints_uuid)
+            }),
+            $game.mode,
+            &mut $game.armor,
+            $game.level.player_extra.as_ref(),
+            $stopped_gliding,
+            mod_api::__private::listened(mod_api::HookId::PlayerEnvironmentDamagePre),
+            match (
+                $game.lan_acting_uuid,
+                $game.lan_acting_name.as_deref(),
+                $game.lan_acting_permission,
+            ) {
+                (Some(uuid), Some(name), Some(permission_level))
+                    if mod_api::__private::listened(mod_api::HookId::FarmlandTramplePre) =>
+                {
+                    Some((
+                        $game.dim.id(),
+                        horizon_client::landing::FarmlandTramplePlayer {
+                            uuid,
+                            name,
+                            permission_level,
+                        },
+                    ))
+                }
+                _ => None,
+            },
+        )
+    };
+}
 macro_rules! world_recipes {
     ($s:ident) => {
         match &$s.world_tables {

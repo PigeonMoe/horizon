@@ -111,6 +111,7 @@ impl Game<'_> {
             };
             player.client_side = true;
             let moved = horizon_client::motion::MotionWorld {
+                landing_equipment: None,
                 entities: &entities,
                 player,
                 scene: &mut game.world,
@@ -427,6 +428,7 @@ mod motion_tests {
             let entities = game.player_entity_collisions();
             let player = game.player.as_mut().unwrap();
             horizon_client::motion::MotionWorld {
+                landing_equipment: None,
                 entities: &entities,
                 player,
                 scene: &mut game.world,

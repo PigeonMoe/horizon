@@ -2436,9 +2436,9 @@ impl Game<'_> {
         owner: Option<Who>,
         guest: Option<u32>,
         arrow_id: u32,
-    ) {
+    ) -> bool {
         if i >= self.carts.len() {
-            return;
+            return false;
         }
         if burning && self.carts[i].kind == CartKind::Tnt {
             let mut c = self.carts[i].clone();
@@ -2450,11 +2450,11 @@ impl Game<'_> {
                 None => self.cart_ignition(crate::game::commands::Target::Projectile(arrow_id)),
             };
             if self.explode_cart(&mut c, arrow_velocity.length_squared(), igniter) {
-                return;
+                return true;
             }
         }
         let hit = CartHit::arrow(owner, guest, arrow_id);
-        self.hurt_cart(i, damage, creative, false, hit);
+        self.hurt_cart_result(i, damage, creative, false, hit)
     }
     /// `Containers.dropContents(level, entity, container)` at a vehicle's
     /// position `at`: each slot (an empty one too) from a spot in its block,

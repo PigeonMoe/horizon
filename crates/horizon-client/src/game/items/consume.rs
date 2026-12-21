@@ -304,6 +304,7 @@ impl Game<'_> {
         };
         let bounds = player.dimensions.bounds(at);
         let free = horizon_client::motion::MotionWorld {
+            landing_equipment: None,
             entities: &entities,
             player,
             scene: &mut self.world,

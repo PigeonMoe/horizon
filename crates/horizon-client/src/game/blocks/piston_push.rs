@@ -208,6 +208,7 @@ impl Game<'_> {
         player.is_passenger = riding;
         let before = player.position;
         MotionWorld {
+            landing_equipment: None,
             entities: &entities,
             player,
             scene: &mut self.world,
@@ -897,7 +898,8 @@ impl Game<'_> {
         let entities = self.player_entity_collisions();
         self.with_local_player_section_observer(|game| {
             if let Some(player) = game.player.as_mut() {
-                let _ = MotionWorld {
+                let mut motion = MotionWorld {
+                    landing_equipment: acting_landing_equipment!(game, false),
                     entities: &entities,
                     player,
                     scene: &mut game.world,
@@ -909,8 +911,15 @@ impl Game<'_> {
                     damage_hooks: &game.damage_hooks,
                     tag_items: Some(world_items!(game)),
                     block_registries: Some(&game.pack.block_registries),
+                };
+                let _ = motion.lid_push(mover, movement);
+                if let Some(fall) = motion
+                    .landing_equipment
+                    .as_mut()
+                    .and_then(|gear| gear.take_paused_fall())
+                {
+                    game.resolve_player_fall_damage(fall);
                 }
-                .lid_push(mover, movement);
             }
         });
     }

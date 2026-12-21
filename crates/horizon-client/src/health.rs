@@ -136,6 +136,7 @@ pub struct DamageLevel<'a> {
     /// Who attacks in this hit and what they hold: the facts of the site that built the level.
     attack: &'a Attack,
     explosion_target: Option<ExplosionTarget<'a>>,
+    landing_impact: Option<LandingImpact<'a>>,
     /// Whether this is a client's level, for a hook asked on both sides ([`Self::on_client`]).
     client_side: bool,
     /// Which entry of `LivingEntity.knockback` a push in progress came through, for
@@ -162,6 +163,14 @@ struct ExplosionTarget<'a> {
     canceled: &'a Cell<bool>,
 }
 
+#[derive(Clone, Copy)]
+struct LandingImpact<'a> {
+    boots: Option<crate::landing::PlayerFootwear<'a>>,
+    helmet: Option<crate::landing::HelmetSource<'a>>,
+    context: &'a horizon_world::native_load_context::LoopContext,
+    action: &'static str,
+    reaction: &'a std::cell::Cell<crate::landing::LandingReaction>,
+}
 impl<'a> DamageLevel<'a> {
     /// The level of `world`, whose blocks `registry` names.
     pub fn of(
@@ -194,6 +203,7 @@ impl<'a> DamageLevel<'a> {
             hooks,
             attack: &NO_ATTACK,
             explosion_target: None,
+            landing_impact: None,
             client_side: false,
             knock_entry: mod_api::KnockbackEntry::Full,
             attributes: None,
@@ -227,6 +237,7 @@ impl<'a> DamageLevel<'a> {
             hooks,
             attack: &NO_ATTACK,
             explosion_target: None,
+            landing_impact: None,
             client_side: false,
             knock_entry: mod_api::KnockbackEntry::Full,
             attributes: None,
@@ -252,6 +263,7 @@ impl<'a> DamageLevel<'a> {
         Self {
             dimension: None,
             explosion_target: None,
+            landing_impact: None,
             shape: world.shape,
             chunks: &world.chunks,
             air: world.air,
@@ -289,6 +301,7 @@ impl<'a> DamageLevel<'a> {
             hooks: self.hooks,
             attack: self.attack,
             explosion_target: self.explosion_target,
+            landing_impact: self.landing_impact,
             client_side: self.client_side,
             knock_entry: self.knock_entry,
             attributes: self.attributes,
@@ -318,6 +331,7 @@ impl<'a> DamageLevel<'a> {
             hooks: self.hooks,
             attack: self.attack,
             explosion_target: self.explosion_target,
+            landing_impact: self.landing_impact,
             client_side: self.client_side,
             knock_entry: self.knock_entry,
             attributes: self.attributes,
@@ -327,6 +341,82 @@ impl<'a> DamageLevel<'a> {
             causing_body: self.causing_body,
             player_extra: self.player_extra,
         }
+    }
+    /// Borrow equipment for this particular player hit. Ordinary damage sites have none.
+    pub(crate) fn with_landing_impact(
+        mut self,
+        boots: Option<crate::landing::PlayerFootwear<'a>>,
+        helmet: Option<crate::landing::HelmetSource<'a>>,
+        context: &'a horizon_world::native_load_context::LoopContext,
+        action: &'static str,
+        reaction: &'a std::cell::Cell<crate::landing::LandingReaction>,
+    ) -> Self {
+        self.landing_impact = (boots.is_some() || helmet.is_some()).then_some(LandingImpact {
+            boots,
+            helmet,
+            context,
+            action,
+            reaction,
+        });
+        self
+    }
+
+    pub fn with_footwear(
+        self,
+        boots: crate::landing::PlayerFootwear<'a>,
+        context: &'a horizon_world::native_load_context::LoopContext,
+        action: &'static str,
+        reaction: &'a std::cell::Cell<crate::landing::LandingReaction>,
+    ) -> Self {
+        self.with_landing_impact(Some(boots), None, context, action, reaction)
+    }
+
+    pub fn has_landing_impact(&self) -> bool {
+        self.landing_impact.is_some()
+    }
+
+    /// Called only after the ordinary protection and incoming damage hooks allow the hit.
+    pub fn landing_impact_cancels(&self) -> bool {
+        let Some(impact) = self.landing_impact else {
+            return false;
+        };
+        let reaction = impact
+            .helmet
+            .and_then(|helmet| helmet.reaction(impact.context, impact.action))
+            .or_else(|| {
+                impact
+                    .boots?
+                    .reaction(impact.context, impact.action)
+                    .map(crate::landing::LandingReaction::Footwear)
+            });
+        let Some(reaction) = reaction else {
+            return false;
+        };
+        impact.reaction.set(reaction);
+        true
+    }
+
+    fn fall_equipment(&self) -> Option<LandingImpact<'a>> {
+        self.landing_impact.filter(|impact| {
+            impact.action == "fall_damage"
+                && impact.boots.is_some()
+                && crate::native_client_hooks::player_fall_reaction_listened()
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn fall_equipment_cancels(&self, damage: f32) -> bool {
+        let Some(impact) = self.fall_equipment() else {
+            return false;
+        };
+        let Some(reaction) = impact
+            .boots
+            .and_then(|boots| boots.fall_reaction(impact.context, damage))
+        else {
+            return false;
+        };
+        impact.reaction.set(reaction);
+        true
     }
     /// Runs `push` as the short entry of `LivingEntity.knockback` (power and direction), which
     /// delegates to the full entry: the knockback hook, fired once inside the full entry, tells
@@ -1244,7 +1334,7 @@ impl PlayerMotion {
         causing: i32,
         creative_source: bool,
     ) -> Result<BlockOutcome> {
-        let hit = self.start_hurt(
+        let mut hit = self.start_hurt(
             level,
             resources,
             rules,
@@ -1257,15 +1347,52 @@ impl PlayerMotion {
             false,
             true,
             None,
+            false,
         )?;
+        if level.fall_equipment().is_some()
+            && let Some(damage) =
+                self.admitted_reaction_damage(level, resources, rules, &mut hit)?
+            && level.fall_equipment_cancels(damage)
+        {
+            return Ok(BlockOutcome {
+                canceled: true,
+                ..BlockOutcome::default()
+            });
+        }
         self.finish_hurt(level, resources, rules, hit)
     }
+
+    /// A Paper-style reaction can see a hit after the ordinary protection and
+    /// cooldown gates, before the unmodified health/armor continuation.
+    #[doc(hidden)]
+    pub fn admitted_reaction_damage(
+        &mut self,
+        level: &mut DamageLevel<'_>,
+        resources: &HealthResources,
+        rules: HealthRules,
+        hit: &mut PausedHurt,
+    ) -> Result<Option<f32>> {
+        let Some(pending) = hit.pending.clone() else {
+            return Ok(None);
+        };
+        let damage = pending.damage_before_reductions();
+        self.in_combat(level, resources, rules, hit, |combat, state| {
+            Ok(horizon_world::living_hurt::equipment_hurt_admitted(
+                &mut state.clone(),
+                combat,
+                &pending,
+            )?
+            .then_some(damage))
+        })
+    }
+
     /// `hurtServer` up to `hurtHelmet`, for a player who wears a `helmet`; the arguments are
     /// `hurt_caused_by`'s. The caller has the player and the level back to wear the helmet
     /// with ([`PausedHurt::helmet_damage`]), and ends the hit with [`Self::finish_hurt`].
     /// `can_harm_player` is the server PvP decision, applied after the invulnerability
     /// observation. Non-PvP damage passes true. The base observation is retained across
     /// all continuations belonging to this hit.
+    /// `observe_zero_damage` lets a projectile reaction see an otherwise admitted zero hit.
     pub fn start_hurt(
         &mut self,
         level: &mut DamageLevel<'_>,
@@ -1280,6 +1407,63 @@ impl PlayerMotion {
         helmet: bool,
         can_harm_player: bool,
         armor_weapon: Option<ArmorWeapon>,
+        observe_zero_damage: bool,
+    ) -> Result<PausedHurt> {
+        self.start_hurt_with(
+            level,
+            resources,
+            rules,
+            source,
+            amount,
+            blocking,
+            living_cause,
+            causing,
+            creative_source,
+            helmet,
+            can_harm_player,
+            armor_weapon,
+            false,
+            observe_zero_damage,
+        )
+    }
+
+    /// Start a FoodData starvation hit, preserving its combat flags, and ask
+    /// whether damage reaches the Paper environment reaction.
+    pub fn start_starvation_hurt(
+        &mut self,
+        level: &mut DamageLevel<'_>,
+        resources: &HealthResources,
+        rules: HealthRules,
+        amount: f32,
+    ) -> Result<(PausedHurt, Option<f32>)> {
+        let source = resources
+            .damage
+            .id("minecraft:starve")
+            .expect("validated starvation source");
+        let mut hit = self.start_hurt_with(
+            level, resources, rules, source, amount, None, false, 0, false, false, true, None,
+            true, false,
+        )?;
+        let admitted = self.admitted_reaction_damage(level, resources, rules, &mut hit)?;
+        Ok((hit, admitted))
+    }
+
+    fn start_hurt_with(
+        &mut self,
+        level: &mut DamageLevel<'_>,
+        resources: &HealthResources,
+        rules: HealthRules,
+        source: DamageTypeId,
+        amount: f32,
+        blocking: Option<Blocking>,
+        living_cause: bool,
+        causing: i32,
+        creative_source: bool,
+        helmet: bool,
+        can_harm_player: bool,
+        armor_weapon: Option<ArmorWeapon>,
+        starvation: bool,
+        observe_zero_damage: bool,
     ) -> Result<PausedHurt> {
         let mut hit = PausedHurt {
             pending: None,
@@ -1298,9 +1482,10 @@ impl PlayerMotion {
             armor_weapon,
             // The invulnerability refusal's inputs (arismoko/horizon#916), kept as the hit
             // was, for the Environment the pipeline's own rule reads.
-            invulnerable: self.invulnerable,
-            permanently_invulnerable: self.health.permanently_invulnerable,
-            invulnerable_time: self.health.invulnerable_time > 0,
+            invulnerable: self.invulnerable || (starvation && self.spectator),
+            permanently_invulnerable: !starvation && self.health.permanently_invulnerable,
+            invulnerable_time: !starvation && self.health.invulnerable_time > 0,
+            starvation,
             creative_source,
             blocking,
             blocked: 0.0,
@@ -1325,7 +1510,7 @@ impl PlayerMotion {
             .name
             .clone();
         hit.pending = self.in_combat(level, resources, rules, &mut hit, |combat, state| {
-            Ok(combat.hurt_until_helmet(state, amount)?)
+            Ok(combat.hurt_until_helmet(state, amount, observe_zero_damage)?)
         })?;
         Ok(hit)
     }
@@ -1522,8 +1707,8 @@ impl PlayerMotion {
             fully_blocked: hit.fully_blocked,
             block_sound: hit.block_sound,
             knocked: hit.knocked,
-            totem: h.totem_ready,
-            totem_off_hand: h.totem_off_hand,
+            totem: !hit.starvation && h.totem_ready,
+            totem_off_hand: !hit.starvation && h.totem_off_hand,
             totem_fired: hit.totem_fired,
             totem_item: hit.totem_item.take(),
             canceled: hit.canceled,
@@ -1695,6 +1880,8 @@ pub struct PausedHurt {
     permanently_invulnerable: bool,
     /// `Entity.invulnerableTime > 0` at the hit's start (arismoko/horizon#916).
     invulnerable_time: bool,
+    /// The food tick does not lend a held totem to its raw starvation hit.
+    starvation: bool,
     /// The hit is a creative player's (`isCreativePlayer`, arismoko/horizon#916).
     creative_source: bool,
     blocking: Option<Blocking>,
@@ -1713,6 +1900,30 @@ pub struct PausedHurt {
     shoulders_to_remove: bool,
 }
 impl PausedHurt {
+    /// Drop a zero-damage probe without applying damage-side effects. Preserve a protection veto.
+    pub fn refused_outcome(self) -> BlockOutcome {
+        BlockOutcome {
+            canceled: self.canceled,
+            ..Default::default()
+        }
+    }
+
+    /// The incoming damage after the cooldown admitted the hit, before armor.
+    pub fn selected_damage(&self) -> Option<f32> {
+        if self.inner != Some(false) {
+            return None;
+        }
+        self.selected.as_ref().map(|selected| selected.damage)
+    }
+
+    /// Zero the damage of an admitted hit and retain its ordinary continuation.
+    pub fn suppress_selected_damage(&mut self, state: &mut State) {
+        if let Some(selected) = self.selected.as_mut() {
+            selected.suppress_damage();
+            state.last_hurt = 0.0;
+        }
+    }
+
     /// What `hurtHelmet` is given, if this hit wears the helmet.
     pub fn helmet_damage(&self) -> Option<f32> {
         self.pending.as_ref()?.helmet_damage()

@@ -192,6 +192,7 @@ impl Game<'_> {
                         self.res.collision(),
                     );
                     MotionWorld {
+                        landing_equipment: None,
                         entities: &[],
                         player: body,
                         scene: &mut self.world,
@@ -312,6 +313,7 @@ impl Game<'_> {
                 .any(|at| {
                     probe.position = at;
                     let _ = MotionWorld {
+                        landing_equipment: None,
                         entities: &[],
                         player: &mut probe,
                         scene: &mut game.world,

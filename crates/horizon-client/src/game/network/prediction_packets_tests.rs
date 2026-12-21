@@ -815,6 +815,7 @@ impl Bench {
         }
         let before = self.client.position;
         MotionWorld {
+            landing_equipment: None,
             entities: &[],
             player: &mut self.client,
             scene: &mut self.world,
@@ -910,6 +911,7 @@ impl Bench {
         c.auto_spin_attack_ticks = 20;
         if c.ground.on_ground {
             MotionWorld {
+                landing_equipment: None,
                 entities: &[],
                 player: c,
                 scene: &mut self.world,

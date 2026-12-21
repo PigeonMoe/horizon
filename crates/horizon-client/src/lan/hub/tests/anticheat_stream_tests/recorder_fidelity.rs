@@ -69,6 +69,7 @@ fn turn(bench: &mut Bench) -> Option<Over> {
                 NUDGED.set(NUDGED.get() + 1);
             }
             MotionWorld {
+                landing_equipment: None,
                 entities: &[],
                 player: body,
                 scene: &mut *world,
@@ -1153,6 +1154,7 @@ fn a_body_read_back_moves_as_the_one_written() {
             let tick = |world: &mut World, body: &mut PlayerMotion, input: u8, yaw: f32| {
                 body.yaw = yaw;
                 MotionWorld {
+                    landing_equipment: None,
                     entities: &[],
                     player: body,
                     scene: world,

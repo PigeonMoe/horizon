@@ -109,6 +109,7 @@ fn motion(game: &mut Game<'_>, side: LoopSide, fluid: &str, resistant: bool) -> 
     let player = game.player.as_mut().unwrap();
     assert_eq!(player.status.fire_resistance, resistant);
     let mut world = MotionWorld {
+        landing_equipment: None,
         entities: &[],
         player,
         scene: &mut game.world,

@@ -68,6 +68,7 @@ mod tests {
                     original: Some(delta),
                 });
             let mut w = MotionWorld {
+                landing_equipment: None,
                 tag_items: None,
                 block_registries: None,
                 loop_context: crate::test_resources::server_loop_context(),
@@ -111,6 +112,7 @@ mod tests {
 
         let full_check = |p: &mut PlayerMotion, s: &mut World, ents: &[Aabb], b: Aabb| -> bool {
             let w = MotionWorld {
+                landing_equipment: None,
                 tag_items: None,
                 block_registries: None,
                 loop_context: crate::test_resources::server_loop_context(),
@@ -138,6 +140,7 @@ mod tests {
         };
         let fast_check = |p: &mut PlayerMotion, s: &mut World, ents: &[Aabb], b: Aabb| -> bool {
             MotionWorld {
+                landing_equipment: None,
                 tag_items: None,
                 block_registries: None,
                 loop_context: crate::test_resources::server_loop_context(),

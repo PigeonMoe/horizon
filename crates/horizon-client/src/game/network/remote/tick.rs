@@ -374,6 +374,7 @@ impl Game<'_> {
                         return Ok(());
                     };
                     let mut motion = MotionWorld {
+                        landing_equipment: None,
                         entities: &entity_collisions,
                         player,
                         scene: &mut game.world,

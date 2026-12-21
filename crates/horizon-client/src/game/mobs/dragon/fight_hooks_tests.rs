@@ -160,7 +160,7 @@ fn end_fight_hooks_cancel_track_stages_crystals_and_level_reads() {
 
             // Destroying a non-respawn spike crystal fires `end_crystal_destroyed(..., false)`
             // after recounting spike crystals.
-            game.destroy_crystal(0, None, CrystalDamage::Explosion);
+            game.destroy_crystal(0, None, CrystalDamage::Explosion, None);
             assert_eq!(end_level.dragon_fight(game).unwrap().alive_crystals, 0);
             assert_eq!(
                 *rec.crystals.lock().unwrap(),
@@ -214,7 +214,7 @@ fn end_fight_hooks_cancel_track_stages_crystals_and_level_reads() {
             // Destroying a portal crystal aborts the respawn, fires no stage, and hears
             // `end_crystal_destroyed(..., true)`.
             let abort_pos = game.crystals[0].position;
-            game.destroy_crystal(0, None, CrystalDamage::Explosion);
+            game.destroy_crystal(0, None, CrystalDamage::Explosion, None);
             assert_eq!(end_level.dragon_fight(game).unwrap().respawn_stage, None);
             assert_eq!(
                 *rec.crystals.lock().unwrap(),
@@ -266,7 +266,7 @@ fn end_fight_hooks_cancel_track_stages_crystals_and_level_reads() {
             game.crystals.clear();
             game.crystals
                 .push(Crystal::new(900, Vec3::new(0.5, 70.0, 0.5), true, 0));
-            game.destroy_crystal(0, None, CrystalDamage::Explosion);
+            game.destroy_crystal(0, None, CrystalDamage::Explosion, None);
             assert!(
                 rec.crystals.lock().unwrap().is_empty(),
                 "Overworld crystal must not fire end_crystal_destroyed"

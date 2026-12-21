@@ -2,11 +2,15 @@
 //! from a block face, boosting a gliding player, the 1.15 horizontal
 //! acceleration and 0.04 lift, the flight-duration lifetime, explosion
 //! damage with line of sight, and the client explosion (`createFireworks`).
-use super::{Game, Hit, dragon::FightWho, item_draw::owner_at, view_vector};
+use super::{
+    Game, Hit, api_values::TryIntoApi, creatures::ProjectileHitter, dragon::FightWho,
+    item_draw::owner_at, view_vector,
+};
 use horizon_assets::item_model::DisplayContext;
 use horizon_client::{
     block_entity_render::vertex_light,
     collisions::SceneCollisions,
+    health::Attack,
     items::ItemStack,
     mesher::Vertex,
     mobs::{Damage, Mob, Species, Who},
@@ -493,6 +497,7 @@ impl Game<'_> {
             // (ProjectileDeflection.REVERSE), anything else sets it off.
             // onHitBlock: only a rocket with explosions (hasExplosion) goes
             // off on a block; a plain one flies on to its lifetime.
+            let mut block_hit = None;
             let deflector = match hit {
                 ProjectileHit::Entity {
                     who: Who::Mob(id), ..
@@ -530,8 +535,13 @@ impl Game<'_> {
                 r = rocket;
                 match hit {
                     ProjectileHit::Entity { .. } if !canceled => r.life = r.lifetime,
-                    ProjectileHit::Block { .. } if !canceled && !r.explosions.is_empty() => {
-                        r.life = r.lifetime;
+                    ProjectileHit::Block { pos, face, .. } if !canceled => {
+                        if face != [0; 3] {
+                            block_hit = Some(pos);
+                        }
+                        if !r.explosions.is_empty() {
+                            r.life = r.lifetime;
+                        }
                     }
                     _ => {}
                 }
@@ -548,8 +558,25 @@ impl Game<'_> {
             }
             r.life += 1;
             self.rocket_spark(&r);
-            if r.life > r.lifetime {
+            let expired = r.life > r.lifetime;
+            if expired {
                 self.explode_rocket(&r);
+            }
+            if let Some(pos) = block_hit {
+                let shot = ProjectileHitter {
+                    id: r.id,
+                    kind: "minecraft:firework_rocket",
+                    position: r.position,
+                    owner: r.owner,
+                    guest: r.guest,
+                    arrow: false,
+                };
+                if let Err(error) = self.projectile_tilts_dripleaf(&shot, pos) {
+                    log::error!("rocket block impact: {error}");
+                }
+                self.projectile_destructible_block_hit(&shot, r.owner_uuid, None, 0.0, pos);
+            }
+            if expired {
                 self.rockets.retire_extracted(r.id, r.join);
                 continue;
             }
@@ -575,19 +602,27 @@ impl Game<'_> {
         }
         // `this.gameEvent(GameEvent.EXPLODE, this.getOwner())`, before the blast.
         self.rocket_explode_event(r.owner, r.guest, at);
-        if !r.explosions.is_empty() {
+        if !r.explosions.is_empty() && self.rocket_damage_allowed(r, at) {
             let damage = 5.0 + r.explosions.len() as f32 * 2.0;
             let from = r.position;
+            let owner = self.rocket_owner(r);
+            let owner_id = match owner {
+                Some(Who::Player) => self.own_entity_id(),
+                Some(Who::Mob(id)) => id as i32,
+                None => 0,
+            };
+            let mut attack = self.attack_of(owner_id);
+            attack.projectile = Some(r.id as i32);
             // `attachedToEntity` takes the full damage, a guest as well; every
             // other player in range and in sight takes the blast.
             let boosted = r.guest.filter(|_| r.attached);
             if r.attached && boosted.is_none() {
-                self.rocket_hurt_player(from, damage);
+                self.rocket_hurt_player(from, damage, &attack);
             } else {
-                self.rocket_blast_player(from, damage);
+                self.rocket_blast_player(from, damage, &attack);
             }
             if let Some(conn) = boosted {
-                self.as_guest(conn, |g| g.rocket_hurt_player(from, damage));
+                self.as_guest(conn, |g| g.rocket_hurt_player(from, damage, &attack));
             }
             // Every other player in the level (LAN guests, the players of a
             // server thread), each swapped in as the player.
@@ -600,7 +635,7 @@ impl Game<'_> {
                     .collect()
             });
             for conn in guests {
-                self.as_guest(conn, |g| g.rocket_blast_player(from, damage));
+                self.as_guest(conn, |g| g.rocket_blast_player(from, damage, &attack));
             }
             let hits: Vec<(u32, f32)> = {
                 let world = self.mob_world_base(&[]);
@@ -626,37 +661,26 @@ impl Game<'_> {
             };
             // damageSources().fireworks(this, getOwner()): a guest's rocket
             // hurts as theirs, and the mobs it hit answer to them.
-            let owner = r.owner;
-            if let Some(conn) = r.guest.filter(|_| owner.is_some()) {
-                let ran = self
-                    .as_guest(conn, |g| g.rocket_hurt_mobs(r.id, &hits, owner, at))
-                    .is_some();
-                if ran
-                    && let Some(host) = self.lan.as_mut()
-                    && host
-                        .hub
-                        .guest(conn)
-                        .is_some_and(|guest| guest.participates_online())
-                {
-                    for (id, _) in &hits {
-                        if self.mobs.iter().any(|m| m.id == *id) {
-                            host.mob_players.insert(*id, conn);
-                        }
-                    }
-                }
-                if !ran {
-                    self.rocket_hurt_mobs(r.id, &hits, None, at);
-                }
-            } else {
-                self.rocket_hurt_mobs(r.id, &hits, owner, at);
+            let guest_owner = r
+                .guest
+                .filter(|_| r.owner == Some(Who::Player) && owner.is_some());
+            let ran_in_owner_turn = guest_owner.is_some_and(|conn| {
+                self.as_guest(conn, |g| {
+                    g.rocket_hurt_mobs(&hits, Some(Who::Player), at, &attack);
+                })
+                .is_some()
+            });
+            if !ran_in_owner_turn {
+                self.rocket_hurt_mobs(&hits, owner, at, &attack);
             }
             // The dragon is a living entity of its own, not one of `mobs`.
             let reach = r.bounds().inflate(Vec3::new(5.0, 5.0, 5.0));
-            let by = (owner == Some(Who::Player)).then(|| {
-                r.guest
-                    .map_or_else(|| self.acting_player(), FightWho::Guest)
+            let by = guest_owner
+                .map(FightWho::Guest)
+                .or_else(|| (owner == Some(Who::Player)).then(|| self.acting_player()));
+            self.with_attack(attack, |game| {
+                game.rocket_blast_dragon(from, damage, reach, by, r.id);
             });
-            self.rocket_blast_dragon(from, damage, reach, by);
         }
         let camera = self.eye_position().unwrap_or(at);
         let v = [r.velocity.x, r.velocity.y, r.velocity.z];
@@ -664,6 +688,23 @@ impl Game<'_> {
             .fireworks(at, v, r.explosions.clone(), camera, !r.silent);
         self.native_firework_explode(r.id, at, r.explosions.len());
     }
+    fn rocket_damage_allowed(&mut self, rocket: &Rocket, pos: [f64; 3]) -> bool {
+        if !mod_api::__private::listened(mod_api::HookId::FireworkDamagePre) {
+            return true;
+        }
+        let Ok(item) = rocket.item.try_into_api() else {
+            return true;
+        };
+        let mut cancel = false;
+        self.native_firework_damage_pre(mod_api::__private::FireworkDamagePreCall {
+            entity: rocket.id,
+            pos,
+            item: &item,
+            cancel: &mut cancel,
+        });
+        !cancel
+    }
+
     /// `FireworkRocketEntity.explode`'s game event: EXPLODE at the rocket, from
     /// its owner (`Projectile.getOwner`), a guest's rocket as theirs.
     fn rocket_explode_event(&mut self, mut owner: Option<Who>, guest: Option<u32>, at: [f64; 3]) {
@@ -685,18 +726,15 @@ impl Game<'_> {
     }
     fn rocket_hurt_mobs(
         &mut self,
-        rocket: u32,
         hits: &[(u32, f32)],
         attacker: Option<Who>,
         at: [f64; 3],
+        attack: &Attack,
     ) {
-        let mut attack =
-            attacker.map_or_else(Default::default, |who| self.attack_of_who(Some(who)));
-        attack.projectile = Some(rocket as i32);
         for &(id, amount) in hits {
             if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
                 let hurt = m.damage(
-                    crate::game::entity::damage_level_of!(self, &attack),
+                    crate::game::entity::damage_level_of!(self, attack),
                     amount,
                     Damage::fireworks(attacker, at),
                 );
@@ -706,6 +744,15 @@ impl Game<'_> {
                 // message names them and their item.
                 if hurt && attacker == Some(Who::Player) {
                     self.remember_mob_player_credit(id);
+                    if let Some(conn) = self.lan_acting
+                        && let Some(host) = self.lan.as_mut()
+                        && host
+                            .hub
+                            .guest(conn)
+                            .is_some_and(|g| g.participates_online())
+                    {
+                        host.mob_players.insert(id, conn);
+                    }
                 }
             }
         }
@@ -799,7 +846,7 @@ impl Game<'_> {
     /// `FireworkRocketEntity.dealExplosionDamage` on a player that is not the rocket's
     /// `attachedToEntity`: within 5 blocks, when the rocket sees its feet or
     /// its middle (`ClipContext.Block.COLLIDER`, no fluids).
-    fn rocket_blast_player(&mut self, from: Vec3, damage: f32) {
+    fn rocket_blast_player(&mut self, from: Vec3, damage: f32, attack: &Attack) {
         // The splash query uses EntitySelector.NO_SPECTATORS. The attached
         // target is hurt directly, without that query's exclusion.
         if self.spectator() {
@@ -822,14 +869,14 @@ impl Game<'_> {
             })
         };
         if sees {
-            self.rocket_hurt_player(from, blast_damage(damage, from, feet));
+            self.rocket_hurt_player(from, blast_damage(damage, from, feet), attack);
         }
     }
     /// `hurtServer` with `damageSources().fireworks` from the rocket at
     /// `from`: the rocket is the direct entity, so the player is knocked away
     /// from it and the death message names it; creative and spectator
     /// players are immune.
-    fn rocket_hurt_player(&mut self, from: Vec3, amount: f32) {
+    fn rocket_hurt_player(&mut self, from: Vec3, amount: f32, attack: &Attack) {
         // Ability, spectator and death refusals belong to hurtServer, after
         // its invulnerability observation (also for an attached target).
         // No mob ever owns a rocket.
@@ -838,7 +885,10 @@ impl Game<'_> {
         self.combat.projectile_direct =
             Some(Text::translate("entity.minecraft.firework_rocket", &[]));
         let at = [from.x, from.y, from.z];
-        self.hurt_player_from(amount, Some(at), "minecraft:fireworks", Some(None), false);
+        let owner = (attack.attacker != 0).then_some(attack.attacker as u32);
+        self.with_attack(attack.clone(), |game| {
+            game.hurt_player_from(amount, Some(at), "minecraft:fireworks", Some(owner), false);
+        });
     }
     /// `FireworkEntityRenderer.submit`: the item (GROUND) facing the camera,
     /// lit at the rocket's light probe.

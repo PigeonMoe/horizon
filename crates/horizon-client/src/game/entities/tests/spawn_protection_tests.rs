@@ -120,6 +120,7 @@ fn land_as_guest(game: &mut Game<'_>, pos: [i32; 3]) {
         let state = game.world.block(pos[0], pos[1], pos[2]);
         let player = game.player.as_mut().expect("the guest's body");
         let mut w = MotionWorld {
+            landing_equipment: None,
             entities: &[],
             player,
             scene: &mut game.world,

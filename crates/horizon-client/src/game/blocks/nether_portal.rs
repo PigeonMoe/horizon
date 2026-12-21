@@ -1562,6 +1562,9 @@ impl Game<'_> {
         self.portals.sections = portal_sections;
         self.portals.boat_end_contacts.retain(keep_other_contacts);
         for (id, pos, delay) in inside {
+            if !self.note_arrow_portal_contact(id) {
+                continue;
+            }
             self.portals
                 .entities
                 .entry(id)

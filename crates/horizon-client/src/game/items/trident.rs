@@ -245,6 +245,7 @@ impl Game<'_> {
                 let player = self.player.as_mut().expect("grounded player");
                 let before = player.position;
                 let _ = horizon_client::motion::MotionWorld {
+                    landing_equipment: None,
                     entities: &entities,
                     player,
                     scene: &mut self.world,

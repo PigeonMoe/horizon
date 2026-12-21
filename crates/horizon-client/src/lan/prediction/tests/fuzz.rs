@@ -323,6 +323,7 @@ impl Sim<'_> {
         let fixture = self.f;
         let resources = &fixture.motion;
         f(&mut MotionWorld {
+            landing_equipment: None,
             entities: &[],
             player,
             scene: &mut self.world,

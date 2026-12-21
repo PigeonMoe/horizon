@@ -1174,7 +1174,9 @@ impl Game<'_> {
         let Some(player) = self.player.as_mut() else {
             return;
         };
-        let _ = MotionWorld {
+        let events_before = player.events.len();
+        let mut motion = MotionWorld {
+            landing_equipment: acting_landing_equipment!(self, false),
             entities: &[],
             player,
             scene: &mut self.world,
@@ -1186,8 +1188,23 @@ impl Game<'_> {
             damage_hooks: &self.damage_hooks,
             tag_items: Some(world_items!(self)),
             block_registries: Some(&self.pack.block_registries),
+        };
+        let _ = motion.cause_mount_fall(distance, modifier);
+        if let Some(fall) = motion
+            .landing_equipment
+            .as_mut()
+            .and_then(|gear| gear.take_paused_fall())
+        {
+            self.resolve_player_fall_damage(fall);
         }
-        .cause_mount_fall(distance, modifier);
+        let Some(player) = self.player.as_mut() else {
+            return;
+        };
+        if let Some(reaction) =
+            horizon_client::landing::take_fall_reaction(&mut player.events, events_before)
+        {
+            self.apply_fall_reaction(reaction);
+        }
     }
     /// `PlayerRideableJumping`: horses, camels and nautili (the dash).
     fn jumps(species: Species) -> bool {

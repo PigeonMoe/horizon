@@ -2583,7 +2583,11 @@ impl Game<'_> {
                 // A pearl hurts its owner after the move, in the level arrived
                 // in (`ThrownEnderpearl.onHit` hurts the returned player).
                 if let Some((damage_type, amount)) = t.hurt {
-                    g.hurt_player_by(damage_type, amount);
+                    g.hurt_player_by_action(
+                        damage_type,
+                        amount,
+                        (damage_type == "minecraft:ender_pearl").then_some("ender_pearl_damage"),
+                    );
                 }
             });
             self.server_trips.retain(|trip| !trip.is(t.conn));

@@ -19,6 +19,35 @@ impl Game<'_> {
         attack: &horizon_client::health::Attack,
         armor_weapon: Option<horizon_client::health::ArmorWeapon>,
     ) -> horizon_client::Result<horizon_client::health::BlockOutcome> {
+        self.hurt_player_equipment_for(
+            source,
+            amount,
+            blocking,
+            living_cause,
+            causing,
+            creative_source,
+            attack,
+            armor_weapon,
+            None,
+            None,
+        )
+    }
+
+    /// The committed pearl fall hit enters the same damage pipeline with its action loan.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hurt_player_equipment_for(
+        &mut self,
+        source: horizon_world::damage_source::DamageTypeId,
+        amount: f32,
+        blocking: Option<horizon_client::health::Blocking>,
+        living_cause: bool,
+        causing: i32,
+        creative_source: bool,
+        attack: &horizon_client::health::Attack,
+        armor_weapon: Option<horizon_client::health::ArmorWeapon>,
+        footwear_action: Option<&'static str>,
+        bee_sting: Option<mod_api::EntityRef>,
+    ) -> horizon_client::Result<horizon_client::health::BlockOutcome> {
         let rules = self.world.health_rules;
         let helmet = self.armor[0]
             .as_ref()
@@ -71,6 +100,7 @@ impl Game<'_> {
                     Some(&self.pack.block_registries),
                     &self.damage_hooks,
                 )
+                .in_dimension(self.dim.id())
                 .with_attributes(&self.motion.attributes)
                 .with_epoch(self.native_lifecycle.epoch())
                 .with_entity_attachments(&self.entity_attachments)
@@ -79,26 +109,130 @@ impl Game<'_> {
                 .attacked_by(attack)
             }};
         }
-        let mut hit = {
-            let mut level = player_hit_level!();
-            self.player
-                .as_mut()
-                .ok_or("missing damage target")?
-                .start_hurt(
-                    &mut level,
-                    &self.health_resources,
-                    rules,
-                    source,
-                    amount,
-                    blocking,
-                    living_cause,
-                    causing,
-                    creative_source,
-                    helmet,
-                    !self.combat.refuse_player_hit,
-                    armor_weapon,
-                )?
+        // Paper classifies these causes only when no direct entity is involved.
+        let ambient_damage = if attack.direct.unwrap_or(causing) == 0 {
+            match self
+                .health_resources
+                .damage
+                .definition(source)
+                .map(|definition| definition.name.as_str())
+            {
+                Some("minecraft:fall") => Some("minecraft:fall"),
+                Some("minecraft:lava") => Some("minecraft:lava"),
+                Some("minecraft:drown") => Some("minecraft:drown"),
+                _ => None,
+            }
+        } else {
+            None
         };
+        let ambient_fall = ambient_damage == Some("minecraft:fall");
+        let footwear_action = footwear_action.or(ambient_fall.then_some("fall_damage"));
+        let observes_entity_damage = self.native_authoritative()
+            && mod_api::__private::listened(mod_api::HookId::PlayerEntityDamagePre);
+        let observe_zero_damage = observes_entity_damage
+            && amount == 0.0
+            && attack.projectile.is_some()
+            && self
+                .health_resources
+                .damage
+                .definition(source)
+                .is_some_and(|definition| {
+                    let source = attack.player_source(&definition.name, causing);
+                    (source.direct != 0 && attack.projectile == Some(source.direct))
+                        || self.borrowed_player_damage_projectile(attack.projectile, &source)
+                });
+        let mut level = player_hit_level!();
+        let reaction = std::cell::Cell::new(horizon_client::landing::LandingReaction::None);
+        let footwear =
+            footwear_action.and_then(|action| acting_footwear!(self).map(|boots| (action, boots)));
+        let mut level = match footwear {
+            Some((action, boots)) => {
+                level
+                    .reborrow()
+                    .with_footwear(boots, &self.loop_context, action, &reaction)
+            }
+            None => level.reborrow(),
+        };
+        let mut hit = self
+            .player
+            .as_mut()
+            .ok_or("missing damage target")?
+            .start_hurt(
+                &mut level,
+                &self.health_resources,
+                rules,
+                source,
+                amount,
+                blocking,
+                living_cause,
+                causing,
+                creative_source,
+                helmet,
+                !self.combat.refuse_player_hit,
+                armor_weapon,
+                observe_zero_damage,
+            )?;
+        if let Some(damage_type) = ambient_damage {
+            let observes_environment =
+                mod_api::__private::listened(mod_api::HookId::PlayerEnvironmentDamagePre);
+            let resources = &self.health_resources;
+            let admitted = if footwear.is_some() || observes_environment {
+                self.player
+                    .as_mut()
+                    .ok_or("missing damage target")?
+                    .admitted_reaction_damage(&mut level, resources, rules, &mut hit)?
+            } else {
+                None
+            };
+            let footwear_canceled =
+                ambient_fall && admitted.is_some_and(|damage| level.fall_equipment_cancels(damage));
+            if !matches!(
+                reaction.get(),
+                horizon_client::landing::LandingReaction::None
+            ) {
+                self.direct_fall_footwear_effect(reaction.get());
+            }
+            if footwear_canceled
+                || admitted.is_some_and(|damage| {
+                    observes_environment
+                        && damage > 0.0
+                        && self.player_environment_damage_cancels(damage_type, damage)
+                })
+            {
+                return Ok(horizon_client::health::BlockOutcome {
+                    canceled: true,
+                    ..Default::default()
+                });
+            }
+        }
+        if observes_entity_damage
+            && (hit.source(attack).direct != 0
+                || self.borrowed_player_damage_projectile(attack.projectile, &hit.source(attack)))
+            && let Some(player) = self.native_acting_player()
+            && let Some(damage) = {
+                let mut reaction_level = player_hit_level!();
+                self.player
+                    .as_mut()
+                    .ok_or("missing damage target")?
+                    .admitted_reaction_damage(
+                        &mut reaction_level,
+                        &self.health_resources,
+                        rules,
+                        &mut hit,
+                    )?
+            }
+        {
+            let source = hit.source(attack);
+            if self.player_entity_damage_reacted(player, &source, attack.projectile, damage) {
+                return Ok(horizon_client::health::BlockOutcome {
+                    canceled: true,
+                    ..Default::default()
+                });
+            }
+        }
+        if observe_zero_damage {
+            return Ok(hit.refused_outcome());
+        }
         // `Player.hurtServer` offset 48, before difficulty scaling and
         // `super.hurtServer`: the shoulder parrots come off inside the hit,
         // before the helmet/armour wear and the finish that broadcasts the
@@ -118,7 +252,23 @@ impl Game<'_> {
                 .ok_or("missing damage target")?
                 .select_equipment_hurt(&mut level, &self.health_resources, rules, &mut hit)?
         };
-        if let Some(damage) = armor_damage {
+        let mut suppress_damage = false;
+        if let Some(bee) = bee_sting
+            && let Some(player) = self.native_acting_player()
+            && let Some(damage) = hit.selected_damage()
+        {
+            self.native_player_bee_sting(mod_api::__private::PlayerBeeStingCall {
+                player,
+                bee,
+                damage,
+                suppress_damage: &mut suppress_damage,
+            });
+        }
+        if suppress_damage {
+            let player = self.player.as_mut().ok_or("missing damage target")?;
+            hit.suppress_selected_damage(&mut player.health.hurt);
+            self.refresh_armor_protection();
+        } else if let Some(damage) = armor_damage {
             let hit_source = hit.source(attack);
             self.hurt_armor(&hit_source, damage);
             self.refresh_armor_protection();

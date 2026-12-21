@@ -4,8 +4,8 @@
 use crate::{
     Result,
     health::{
-        Attributes, DamageLevel, Environment, HealthEvent, HealthResources, HealthRules, State,
-        Updates,
+        Attributes, DamageLevel, Environment, HealthEvent, HealthResources, HealthRules,
+        PausedHurt, State, Updates,
     },
     motion::{MotionEvent, PlayerMotion},
 };
@@ -124,16 +124,41 @@ impl PlayerMotion {
         resources: &HealthResources,
         rules: HealthRules,
     ) -> Result<()> {
+        self.food_tick_inner(context, level, resources, rules, false)?;
+        Ok(())
+    }
+
+    /// Finish the FoodData tick and return the due starvation strike, if any,
+    /// so the authoritative game can lend the struck player's state to a hook.
+    pub fn plan_food_tick(
+        &mut self,
+        context: &LoopContext,
+        level: &mut DamageLevel<'_>,
+        resources: &HealthResources,
+        rules: HealthRules,
+    ) -> Result<Option<f32>> {
+        self.food_tick_inner(context, level, resources, rules, true)
+    }
+
+    fn food_tick_inner(
+        &mut self,
+        context: &LoopContext,
+        level: &mut DamageLevel<'_>,
+        resources: &HealthResources,
+        rules: HealthRules,
+        defer_starvation: bool,
+    ) -> Result<Option<f32>> {
         if self.client_side {
-            return Ok(());
+            return Ok(None);
         }
         if self.food_tick_idle(rules) {
             self.health.food.timer = 0;
-            return Ok(());
+            return Ok(None);
         }
-        self.food_tick_full(context, level, resources, rules)
+        self.food_tick_run(context, level, resources, rules, defer_starvation)
     }
     /// `food_tick` without the idle shortcut (the reference a test compares it with).
+    #[cfg(test)]
     pub(crate) fn food_tick_full(
         &mut self,
         context: &LoopContext,
@@ -141,6 +166,19 @@ impl PlayerMotion {
         resources: &HealthResources,
         rules: HealthRules,
     ) -> Result<()> {
+        self.food_tick_run(context, level, resources, rules, false)
+            .map(|_| ())
+    }
+
+    fn food_tick_run(
+        &mut self,
+        context: &LoopContext,
+        level: &mut DamageLevel<'_>,
+        resources: &HealthResources,
+        rules: HealthRules,
+        defer_starvation: bool,
+    ) -> Result<Option<f32>> {
+        let mut starvation = None;
         let victim = self.victim();
         let h = &mut self.health;
         let mut world = TickWorld {
@@ -168,6 +206,7 @@ impl PlayerMotion {
             status: &self.status,
             random: &mut self.random,
             shoulders_to_remove: false,
+            deferred_starvation: defer_starvation.then_some(&mut starvation),
         };
         let result = h.food.tick(&mut world);
         // `FoodData.tick`'s starvation `hurtServer` reached offset 48:
@@ -177,6 +216,21 @@ impl PlayerMotion {
         result?;
         if shoulders {
             self.shoulder_removal_pending = true;
+        }
+        Ok(starvation)
+    }
+
+    pub fn finish_starvation_hurt(
+        &mut self,
+        level: &mut DamageLevel<'_>,
+        resources: &HealthResources,
+        rules: HealthRules,
+        hit: PausedHurt,
+        amount: f32,
+    ) -> Result<()> {
+        if self.finish_hurt(level, resources, rules, hit)?.hurt {
+            self.events
+                .push(MotionEvent::Health(HealthEvent::StarvationDamage(amount)));
         }
         Ok(())
     }
@@ -214,6 +268,7 @@ struct TickWorld<'a> {
     /// Borrowed: the food tick runs for every player every tick, and only
     /// a starvation hurt needs its own copy.
     status: &'a crate::effects::StatusFlags,
+    deferred_starvation: Option<&'a mut Option<f32>>,
     random: &'a mut horizon_core::random::EntityRandom,
     /// A starvation hurt reached `removeEntitiesOnShoulder` (offset 48).
     shoulders_to_remove: bool,
@@ -275,6 +330,10 @@ impl FoodWorld for TickWorld<'_> {
             .expect("validated health field"))
     }
     fn hurt_starvation(&mut self, _: (), food: &mut FoodData, amount: f32) -> Result<()> {
+        if let Some(deferred) = &mut self.deferred_starvation {
+            **deferred = Some(amount);
+            return Ok(());
+        }
         let id = self
             .resources
             .damage

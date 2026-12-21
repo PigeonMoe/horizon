@@ -2,7 +2,7 @@
 //! End crystals, and the entities that are pickable (boats, minecarts, primed
 //! TNT, item frames, armor stands), with the hits on frames and stands.
 use super::super::Game;
-use super::super::commands::Target;
+use super::super::{api_values::TryIntoApi, commands::Target};
 use horizon_client::arrows::EntityHit;
 use horizon_client::mobs::Who;
 use horizon_client::projectiles::{Projectile, ProjectileKind};
@@ -110,9 +110,63 @@ impl Game<'_> {
             return false;
         }
         // AbstractArrow.onHitEntity rolls the arrow's damage (its crit) first.
+        let position = self
+            .armor_stands
+            .iter()
+            .find(|a| a.id == id)
+            .unwrap()
+            .position
+            .components();
         let mut arrow = p.clone();
-        self.shot_damage(&mut arrow, Some("minecraft:armor_stand"), Who::Mob(id));
-        let outcome = if self.command_damage_stand(id, damage_type, causing) {
+        let amount = self.shot_damage(&mut arrow, Some("minecraft:armor_stand"), Who::Mob(id));
+        let cause = p
+            .owner_uuid
+            .and_then(|uuid| self.target_by_uuid(horizon_client::lan::playerdata::ints_uuid(uuid)))
+            .filter(|&target| {
+                // A nearby saved owner can resolve by UUID. An owner in a different
+                // level must still be the same online player carried by the shot.
+                self.target_level(target) == self.dim
+                    || p.owner == Some(Who::Player)
+                        && self.network_entity_id(target).is_some_and(|id| {
+                            self.player_entity_id_by_connection(p.guest) == Some(id)
+                        })
+            });
+        let cause = cause.or_else(|| {
+            if p.owner_uuid.is_some() {
+                None
+            } else {
+                self.projectile_source(p.owner, p.guest).0
+            }
+        });
+        let owner = cause
+            .and_then(|target| self.network_entity_id(target))
+            .unwrap_or(0);
+        let hurt = self.command_damage_stand(id, damage_type, cause);
+        if hurt && p.entity_type() == "minecraft:arrow" {
+            if mod_api::__private::listened(mod_api::HookId::ArrowHitArmorStandPost) {
+                let weapon = p
+                    .arrow
+                    .as_ref()
+                    .and_then(|arrow| arrow.fired_from_weapon.as_ref())
+                    .try_into_api()
+                    .ok()
+                    .flatten();
+                self.native_arrow_hit_armor_stand_post(
+                    mod_api::__private::ArrowHitArmorStandPostCall {
+                        dimension: self.dim.id(),
+                        projectile: p.id,
+                        owner: u32::try_from(owner).unwrap_or(0),
+                        stand: id,
+                        position,
+                        damage: amount,
+                        weapon: weapon.as_ref(),
+                    },
+                );
+            }
+            self.note_arrow_contact(p, "damage");
+        }
+
+        let outcome = if hurt {
             EntityHit::Hurt
         } else {
             EntityHit::Refused
@@ -127,11 +181,18 @@ impl Game<'_> {
         if p.arrow.is_none() || !self.item_frames.iter().any(|f| f.id == id) {
             return false;
         }
-        let source = super::super::nonliving_hurt::projectile_by(p);
-        let creative = self.creative_source_of(source);
+        let (source, creative) = self.projectile_source(p.owner, p.guest);
         let damage_type =
             horizon_client::health::damage_type(self.projectile_damage_kind(p), source.is_some());
         let hurt = self.projectile_hurts_frame_from(id, source, creative, damage_type);
+        if hurt {
+            let contact = if self.item_frames.iter().any(|frame| frame.id == id) {
+                "damage"
+            } else {
+                "hanging_break"
+            };
+            self.note_arrow_contact(p, contact);
+        }
         let outcome = if hurt {
             EntityHit::Hurt
         } else {
@@ -143,6 +204,46 @@ impl Game<'_> {
     /// What a projectile can hit: the mobs, the player, the dragon's parts and
     /// the End crystals (under reserved ids, game/dragon.rs), and the vehicles
     /// and item frames.
+    pub(super) fn arrow_hits_painting(&mut self, p: &Projectile, id: u32) -> bool {
+        if p.arrow.is_none() {
+            return false;
+        }
+        let Some(index) = self.paintings.iter().position(|painting| painting.id == id) else {
+            return false;
+        };
+        let position = self.paintings[index].pos.map(|v| f64::from(v) + 0.5);
+        let (source, creative) = self.projectile_source(p.owner, p.guest);
+        let damage_type =
+            horizon_client::health::damage_type(self.projectile_damage_kind(p), source.is_some());
+        let player = self.arrow_decoration_actor(p);
+        let broken = !self.saved_refuses_damage(id, damage_type, creative)
+            && self.entity_target_damage_allowed(
+                "minecraft:painting",
+                position,
+                false,
+                player.as_ref(),
+            )
+            && self
+                .paintings
+                .iter()
+                .position(|painting| painting.id == id)
+                .is_some_and(|current| {
+                    self.break_painting_by(current, p.owner == Some(Who::Player), source)
+                });
+        if broken {
+            self.note_arrow_contact(p, "hanging_break");
+        }
+        self.finish_arrow_hit(
+            p.clone(),
+            if broken {
+                EntityHit::Hurt
+            } else {
+                EntityHit::Refused
+            },
+        );
+        true
+    }
+
     pub(in crate::game) fn projectile_targets(&self) -> Vec<(Who, Aabb)> {
         let mut targets: Vec<(Who, Aabb)> = self
             .mobs

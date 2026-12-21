@@ -878,6 +878,7 @@ pub(crate) mod test_scene {
                 &f.collision,
             );
             MotionWorld {
+                landing_equipment: None,
                 entities: &[],
                 player: body,
                 scene: &mut self.world,

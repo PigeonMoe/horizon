@@ -24,6 +24,7 @@ fn air_after_ten_ticks(client_side: bool) -> i32 {
         game.player = Some(player);
         let player = game.player.as_mut().unwrap();
         let mut world = MotionWorld {
+            landing_equipment: None,
             entities: &[],
             player,
             scene: &mut game.world,

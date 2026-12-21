@@ -763,6 +763,7 @@ impl Game<'_> {
         entities: &'a [Aabb],
     ) -> horizon_client::motion::MotionWorld<'a, 'a, 'a> {
         horizon_client::motion::MotionWorld {
+            landing_equipment: None,
             entities,
             player: self.player.as_mut().unwrap(),
             scene: &mut self.world,

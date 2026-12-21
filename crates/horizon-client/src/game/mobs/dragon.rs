@@ -698,6 +698,27 @@ pub(super) enum Hurt {
     Shrugged,
 }
 /// The dragon's body among its parts (head, neck, body, ...).
+/// Whether the part's hit reached the end of the parent's living-damage sequence.
+/// The part may spend an arrow even when the parent took no hit.
+#[derive(Clone, Copy)]
+enum DragonDamage {
+    Refused,
+    Shrugged,
+    Unapplied,
+    Applied { full: bool },
+}
+
+impl DragonDamage {
+    fn hurt(self) -> Hurt {
+        match self {
+            Self::Refused => Hurt::Refused,
+            Self::Shrugged => Hurt::Shrugged,
+            Self::Unapplied => Hurt::Landed { full: false },
+            Self::Applied { full } => Hurt::Landed { full },
+        }
+    }
+}
+
 const BODY: usize = 2;
 struct DragonHitOrigin<'a> {
     direct: Option<&'a ProjectileKind>,
@@ -1027,6 +1048,7 @@ impl Dragon {
             invulnerability_checked,
             true,
         )
+        .hurt()
     }
     /// `hurt_part_from` with `apply_killing_blow` deferred to `Game` when running
     /// `LivingEntity.die` hooks (`living_death`, `mob_died`, `living_death_post`).
@@ -1042,11 +1064,11 @@ impl Dragon {
         from: Option<Vec3>,
         invulnerability_checked: bool,
         apply_killing_blow: bool,
-    ) -> Hurt {
+    ) -> DragonDamage {
         // The game-level invulnerability hook includes the part's fire immunity in
         // vanilla's answer. Only the standalone test adapter still needs this guard.
         if is_fire(kind) && !invulnerability_checked {
-            return Hurt::Refused;
+            return DragonDamage::Refused;
         }
         self.hurt_from_with(
             level,
@@ -1109,6 +1131,7 @@ impl Dragon {
             invulnerability_checked,
             true,
         )
+        .hurt()
     }
     /// `EnderDragon.handleKillingBlow`: a non-sitting dragon flies its dying
     /// flight at health 1; a sitting dragon stays at 0 health for `tickDeath`.
@@ -1134,22 +1157,22 @@ impl Dragon {
         from: Option<Vec3>,
         invulnerability_checked: bool,
         apply_killing_blow: bool,
-    ) -> Hurt {
+    ) -> DragonDamage {
         if matches!(self.phase, Phase::Dying { .. }) || !self.alive() {
-            return Hurt::Refused;
+            return DragonDamage::Refused;
         }
         if arrow && self.phase.perched() {
-            return Hurt::Shrugged;
+            return DragonDamage::Shrugged;
         }
         let mut damage = damage;
         if part != 0 && part != 1 {
             damage = damage / 4.0 + damage.min(1.0);
         }
         if damage < 0.01 {
-            return Hurt::Refused;
+            return DragonDamage::Refused;
         }
         let Some(source) = counts else {
-            return Hurt::Landed { full: false };
+            return DragonDamage::Unapplied;
         };
         if !invulnerability_checked
             && level.invulnerability_check(
@@ -1157,7 +1180,7 @@ impl Dragon {
                 false,
             )
         {
-            return Hurt::Landed { full: false };
+            return DragonDamage::Unapplied;
         }
         let before = self.health;
         // reallyHurt: LivingEntity.hurtServer, past its guards: the hit's damage sequence
@@ -1179,7 +1202,7 @@ impl Dragon {
             .with_victim(self.living_body(max_health))
             .incoming_canceled(hurting, victim, &mut container)
         {
-            return Hurt::Landed { full: false };
+            return DragonDamage::Unapplied;
         }
         damage = container.new_damage();
         if damage < 0.0 {
@@ -1204,7 +1227,7 @@ impl Dragon {
         container.record_should_cause_side_effects(!window);
         let mut dealt = if window {
             if damage <= self.last_hurt {
-                return Hurt::Landed { full: false };
+                return DragonDamage::Unapplied;
             }
             container.reduce(
                 Reduction::Invulnerability,
@@ -1223,7 +1246,7 @@ impl Dragon {
             && source.damage_type != "minecraft:player_explosion"
             && level.target_damage_canceled(hurting, self.position.components())
         {
-            return Hurt::Landed { full: false };
+            return DragonDamage::Unapplied;
         }
         if window {
             container.set_post_attack_invulnerability_ticks(self.invulnerable);
@@ -1285,7 +1308,7 @@ impl Dragon {
                 });
             }
         }
-        Hurt::Landed { full }
+        DragonDamage::Applied { full }
     }
     fn living_body(&self, max_health: f32) -> horizon_client::health::LivingBody<'_> {
         horizon_client::health::LivingBody::Dragon(horizon_client::health::SimpleBody {
@@ -1924,7 +1947,13 @@ impl Game<'_> {
     }
     /// `EndCrystal.hurtServer`: remove it, blast only for non-explosion damage,
     /// then notify the dragon fight even when no blast was created.
-    fn destroy_crystal(&mut self, index: usize, by: Option<FightWho>, damage: CrystalDamage) {
+    fn destroy_crystal(
+        &mut self,
+        index: usize,
+        by: Option<FightWho>,
+        damage: CrystalDamage,
+        direct: Option<&Projectile>,
+    ) {
         if index >= self.crystals.len() || self.crystals[index].invulnerable {
             return;
         }
@@ -1934,6 +1963,11 @@ impl Game<'_> {
         let respawn_crystal =
             has_fight && self.fight.respawn.is_some() && self.is_respawn_crystal(&c);
         if damage == CrystalDamage::Direct {
+            // A crystal's accepted damage is reported before its blast, so
+            // a listener can react to the arrow separately from the explosion.
+            if let Some(projectile) = direct {
+                self.note_arrow_contact(projectile, "damage");
+            }
             let at = [c.position.x, c.position.y, c.position.z];
             // The blast's damage source carries the player, so the dragon
             // remembers them before the blast can kill it.
@@ -2127,7 +2161,7 @@ impl Game<'_> {
             let by = by_player.then(|| self.acting_player());
             // A listener may allow a hit on an otherwise invulnerable crystal.
             self.crystals[index].invulnerable = false;
-            self.destroy_crystal(index, by, CrystalDamage::Direct);
+            self.destroy_crystal(index, by, CrystalDamage::Direct, direct);
             Hurt::Landed { full: true }
         } else if id >= SPECIAL {
             let by = by_player.then(|| self.acting_player());
@@ -2256,7 +2290,7 @@ impl Game<'_> {
             },
         );
         // A shrugged-off arrow is `onHurt`'s 0: under 0.01, refused.
-        matches!(hurt, Hurt::Landed { .. })
+        matches!(hurt.hurt(), Hurt::Landed { .. })
     }
     /// `DamageCommand` on an End crystal: `EndCrystal.hurtServer`. `isInvulnerableToBase`
     /// refuses an `Invulnerable` crystal unless the type bypasses it or a creative player is
@@ -2310,7 +2344,7 @@ impl Game<'_> {
             CrystalDamage::Direct
         };
         let player = self.command_player(cause);
-        self.destroy_crystal(index, player, damage);
+        self.destroy_crystal(index, player, damage, None);
         true
     }
     /// `hurt_dragon_part` with no projectile behind the hit.
@@ -2340,7 +2374,7 @@ impl Game<'_> {
         let from = (matches!(kind, DamageKind::PlayerAttack | DamageKind::Thorns))
             .then(|| self.player.as_ref().map(|p| p.position))
             .flatten();
-        self.hurt_dragon_part_at(
+        let outcome = self.hurt_dragon_part_at(
             part,
             damage,
             counts,
@@ -2352,7 +2386,13 @@ impl Game<'_> {
                 from,
                 invulnerability_checked: false,
             },
-        )
+        );
+        if matches!(outcome, DragonDamage::Applied { .. })
+            && let Some(projectile) = direct
+        {
+            self.note_arrow_contact(projectile, "damage");
+        }
+        outcome.hurt()
     }
     /// `hurt_dragon_part` with the position a full hit's knockback pushes away from.
     fn hurt_dragon_part_at(
@@ -2363,14 +2403,14 @@ impl Game<'_> {
         by: Option<FightWho>,
         kind: DamageKind,
         origin: DragonHitOrigin<'_>,
-    ) -> Hurt {
+    ) -> DragonDamage {
         let by_id = by.map(|who| self.fight_entity(who));
         let hit_source = hurt_source(kind, by_id, origin.entity_id);
         let source = counts.then_some(hit_source);
         // Part fire immunity is independent of LivingEntity's base check.
         // Commands call the dragon itself and have already checked that base.
         if is_fire(kind) && !origin.invulnerability_checked {
-            return Hurt::Refused;
+            return DragonDamage::Refused;
         }
         if !origin.invulnerability_checked
             && self
@@ -2379,7 +2419,7 @@ impl Game<'_> {
                 .is_some_and(|d| d.reaches_base_check(part, damage, counts, shrugs(origin.direct)))
         {
             let Some(id) = self.dragon.as_ref().map(|d| d.id) else {
-                return Hurt::Refused;
+                return DragonDamage::Refused;
             };
             let attacker = by.map(|who| match who {
                 FightWho::Host => Target::Player,
@@ -2393,16 +2433,16 @@ impl Game<'_> {
                 horizon_client::health::Hurting::Dragon(id as i32, hit_source),
                 vanilla,
             ) {
-                return Hurt::Refused;
+                return DragonDamage::Refused;
             }
         }
         let Some(d) = self.dragon.as_mut() else {
-            return Hurt::Refused;
+            return DragonDamage::Refused;
         };
         let was_down = d.down();
         let (cooldown, last_hurt) = (d.invulnerable, d.last_hurt);
         let level = super::entity::damage_level_of!(self, scoped);
-        let hurt = d.hurt_part_with(
+        let outcome = d.hurt_part_with(
             level,
             part,
             damage,
@@ -2413,8 +2453,9 @@ impl Game<'_> {
             true,
             false,
         );
+        let hurt = outcome.hurt();
         let Some(d) = self.dragon.as_mut() else {
-            return hurt;
+            return outcome;
         };
         // LivingEntity.hurtServer: damage that is applied sets lastHurtByPlayer
         // (100 ticks); a hit the damage cooldown absorbs returns before that.
@@ -2434,7 +2475,7 @@ impl Game<'_> {
         }
         let silent = self.dragon_silent();
         let Some(d) = self.dragon.as_mut() else {
-            return hurt;
+            return outcome;
         };
         if hurt == (Hurt::Landed { full: true }) {
             // Mob.playHurtSound: the ambient sound clock starts again.
@@ -2460,7 +2501,7 @@ impl Game<'_> {
                 d.last_source = Some(("minecraft:generic", None, None));
             }
         }
-        hurt
+        outcome
     }
     /// `LivingEntity.die` for the ender dragon: fires `living_death` (and
     /// `mob_died` if not cancelled) before kill credit and `handleKillingBlow`,
@@ -4564,6 +4605,7 @@ impl Game<'_> {
         damage: f32,
         reach: Aabb,
         by: Option<FightWho>,
+        rocket: u32,
     ) {
         let Some(d) = self.dragon.as_ref() else {
             return;
@@ -4582,7 +4624,19 @@ impl Game<'_> {
             return;
         }
         let amount = super::fireworks::blast_damage(damage, from, p);
-        self.hurt_dragon(2, amount, true, by, DamageKind::Fireworks);
+        self.hurt_dragon_part_at(
+            2,
+            amount,
+            true,
+            by,
+            DamageKind::Fireworks,
+            DragonHitOrigin {
+                direct: None,
+                entity_id: Some(rocket as i32),
+                from: Some(from),
+                invulnerability_checked: false,
+            },
+        );
     }
     /// `ServerExplosion.hurtEntities`: crystals in reach are removed without another
     /// blast; explosions always hurt dragons, except one `explosion_detonate` spared.
@@ -4642,7 +4696,7 @@ impl Game<'_> {
                     continue;
                 }
                 self.crystals[i].invulnerable = false;
-                self.destroy_crystal(i, by, CrystalDamage::Explosion);
+                self.destroy_crystal(i, by, CrystalDamage::Explosion, None);
             }
         }
         let Some(d) = self.dragon.as_ref().filter(|d| self.combat.visits(d.id)) else {

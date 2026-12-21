@@ -2,7 +2,7 @@
 use super::*;
 use horizon_client::{
     lan::guest::Guest,
-    motion::{MotionResources, PlayerMotion},
+    motion::{MotionResources, PlayerInsideAction, PlayerMotion},
 };
 use horizon_core::{geometry::Vec3, random::RandomSource};
 
@@ -74,6 +74,116 @@ thread_local! {
 }
 
 impl Game<'_> {
+    fn guest_food_tick(&mut self) {
+        let Some(player) = self.player.as_mut() else {
+            return;
+        };
+        let rules = self.world.health_rules;
+        let resources = &self.health_resources;
+        let _ = player.peaceful_regeneration(&self.loop_context, rules);
+        if !mod_api::__private::listened(mod_api::HookId::PlayerEnvironmentDamagePre) {
+            let _ = player.food_tick(
+                &self.loop_context,
+                crate::game::entity::damage_level_of!(self),
+                resources,
+                rules,
+            );
+            return;
+        }
+        let level = crate::game::entity::damage_level_of!(self);
+        let Ok(Some(amount)) = player.plan_food_tick(&self.loop_context, level, resources, rules)
+        else {
+            return;
+        };
+        let Ok((hit, admitted)) = player.start_starvation_hurt(level, resources, rules, amount)
+        else {
+            return;
+        };
+        let mut cancel = false;
+        if let Some(damage) = admitted.filter(|damage| *damage > 0.0)
+            && let Some(player) = self.native_acting_player()
+        {
+            self.native_player_environment_damage_pre(
+                mod_api::__private::PlayerEnvironmentDamagePreCall {
+                    player,
+                    damage_type: "minecraft:starve",
+                    damage,
+                    cancel: &mut cancel,
+                },
+            );
+        }
+        if !cancel && let Some(player) = self.player.as_mut() {
+            let _ = player.finish_starvation_hurt(
+                crate::game::entity::damage_level_of!(self),
+                &self.health_resources,
+                rules,
+                hit,
+                amount,
+            );
+        }
+    }
+
+    fn motion_world_for_guest(
+        &mut self,
+        just_stopped_gliding: bool,
+    ) -> Option<MotionWorld<'_, '_, '_>> {
+        let player = self.player.as_mut()?;
+        Some(MotionWorld {
+            landing_equipment: acting_landing_equipment!(self, just_stopped_gliding),
+            entities: &[],
+            player,
+            scene: &mut self.world,
+            assets: &self.pack.assets,
+            collision_binding: self.collision,
+            resources: self.motion,
+            health: &self.health_resources,
+            loop_context: &self.loop_context,
+            damage_hooks: &self.damage_hooks,
+            tag_items: Some(world_items!(self)),
+            block_registries: Some(&self.pack.block_registries),
+        })
+    }
+
+    fn guest_block_damage_with_reactions(
+        &mut self,
+        from: Vec3,
+        just_stopped_gliding: bool,
+    ) -> horizon_client::Result<()> {
+        let Some(mut world) = self.motion_world_for_guest(just_stopped_gliding) else {
+            return Ok(());
+        };
+        let plan = world.plan_server_block_damage(from)?;
+        for action in plan {
+            if world.player.health.dead_or_dying() {
+                break;
+            }
+            match action {
+                PlayerInsideAction::Apply(step) => world.apply_inside_action(step)?,
+                PlayerInsideAction::LavaDamage => {
+                    let source = "minecraft:lava";
+                    let Some((hit, admitted)) = world.start_environment_hurt(source, 4.0)? else {
+                        continue;
+                    };
+                    if let Some(damage) = admitted.filter(|damage| *damage > 0.0) {
+                        let cancel = self.player_environment_damage_cancels(source, damage);
+                        let Some(resumed) = self.motion_world_for_guest(just_stopped_gliding)
+                        else {
+                            return Ok(());
+                        };
+                        world = resumed;
+                        if cancel {
+                            continue;
+                        }
+                    }
+                    if world.finish_environment_hurt(hit)? {
+                        world.broadcast_lava_burn();
+                    }
+                }
+            }
+        }
+        world.finish_server_block_damage()
+    }
+
     /// The guest's body on the server each tick: ServerPlayer.tick's damage
     /// clock and Entity.baseTick's fluid phase (burning), then for each move
     /// ServerPlayer.doCheckFallDamage (the fall distance grows while they go
@@ -96,7 +206,7 @@ impl Game<'_> {
             .and_then(|g| g.moves.last().map(|m| m.delta()[1]))
             .unwrap_or(0.0);
         self.guest_glide_tick(conn, fell);
-        let Some((moves, from_ground)) = self.lan.as_mut().and_then(|host| {
+        let Some((moves, from_ground, just_stopped_gliding)) = self.lan.as_mut().and_then(|host| {
             host.hub.update_guest(conn, |g| {
                 let moves = std::mem::take(&mut g.moves);
                 let from_ground = if moves.is_empty() {
@@ -104,7 +214,8 @@ impl Game<'_> {
                 } else {
                     g.moves_from_ground
                 };
-                (moves, from_ground)
+                let just_stopped_gliding = std::mem::take(&mut g.glide_ended_for_impact);
+                (moves, from_ground, just_stopped_gliding)
             })
         }) else {
             return;
@@ -136,24 +247,16 @@ impl Game<'_> {
                 if !loaded {
                     return;
                 }
-                let rules = game.world.health_rules;
-                let Some(player) = game.player.as_mut() else {
-                    return;
-                };
-                // Entity.baseTick's clocks (hurtTime, invulnerableTime) run too.
-                player.health.advance_clock();
-                let _ = player.peaceful_regeneration(&game.loop_context, rules);
-                let _ = player.food_tick(
-                    &game.loop_context,
-                    crate::game::entity::damage_level_of!(game),
-                    &game.health_resources,
-                    rules,
-                );
-                let events = std::mem::take(&mut player.events);
-                // The food tick above runs after this tick's shoulder poll:
-                // its starvation hurt recorded the removal for this drain.
-                game.remove_pending_shoulder_entities();
-                game.record_combat(&events);
+                if let Some(player) = game.player.as_mut() {
+                    // Entity.baseTick's clocks (hurtTime, invulnerableTime) run too.
+                    player.health.advance_clock();
+                }
+                game.guest_food_tick();
+                if let Some(player) = game.player.as_mut() {
+                    let events = std::mem::take(&mut player.events);
+                    game.remove_pending_shoulder_entities();
+                    game.record_combat(&events);
+                }
             });
             if loaded && let Some(host) = self.lan.as_mut() {
                 host.hub.update_guest(conn, |g| g.tick_head_turn(false));
@@ -203,8 +306,6 @@ impl Game<'_> {
         let mut blocking = false;
         let events = self.as_guest(conn, |game| {
             blocking = game.player_is_blocking();
-            let (rules, motion) = (game.world.health_rules, game.motion);
-            let health = &motion.health;
             let leather_boots = super::super::worn_boots::leather_boots(&game.armor);
             let freeze_immune = game.wears_freeze_immune();
             let burn_immune = game.wears_burn_from_stepping_immunity();
@@ -216,7 +317,7 @@ impl Game<'_> {
             let respiration = game.armor[0]
                 .as_ref()
                 .map_or(0, |s| s.enchantment_level("minecraft:respiration") as i32);
-            let Some(player) = game.player.as_mut() else {
+            let Some(mut w) = game.motion_world_for_guest(just_stopped_gliding) else {
                 return (Vec::new(), None);
             };
             // A hurt another entity landed before this tick marked the
@@ -226,22 +327,9 @@ impl Game<'_> {
             // that hit it, so the packet carries that velocity as it stood,
             // not decayed by this tick's travel below. Snapshot it here;
             // a hurt this tick itself deals still goes out after travel.
-            let marked_before = player.health.sync_velocity.then_some(player.velocity);
-            player.fluids.boat = boat;
-            player.respiration = respiration;
-            let mut w = MotionWorld {
-                entities: &[],
-                player,
-                scene: &mut game.world,
-                assets: &game.pack.assets,
-                collision_binding: game.collision,
-                resources: game.motion,
-                health: &game.health_resources,
-                tag_items: Some(world_items!(game)),
-                loop_context: &game.loop_context,
-                damage_hooks: &game.damage_hooks,
-                block_registries: Some(&game.pack.block_registries),
-            };
+            let marked_before = w.player.health.sync_velocity.then_some(w.player.velocity);
+            w.player.fluids.boat = boat;
+            w.player.respiration = respiration;
             w.player.health.advance_clock();
             let _ = w.fluid_base_tick();
             w.player.ground.on_ground = from_ground;
@@ -298,6 +386,7 @@ impl Game<'_> {
                 let on_ground = queued.on_ground;
                 let movement = Vec3::new(moved[0], moved[1], moved[2]);
                 at = at.add_vector(movement);
+                let events_before = w.player.events.len();
                 let landed = (|| -> horizon_client::Result<()> {
                     w.set_on_ground_with_movement(
                         on_ground,
@@ -309,6 +398,9 @@ impl Game<'_> {
                     w.player.collision.below = queued.vertical_collision_below;
                     let pos = w.legacy_on_position()?;
                     let state = w.block_state(pos)?;
+                    if let Some(gear) = &mut w.landing_equipment {
+                        gear.set_fall_origin(at);
+                    }
                     if !touching {
                         w.check_fall_damage(moved[1], on_ground, state, pos)?;
                     }
@@ -321,6 +413,26 @@ impl Game<'_> {
                     w.check_movement_statistics(movement)
                 })();
                 move_start.grounded |= on_ground;
+                if let Some(fall) = w
+                    .landing_equipment
+                    .as_mut()
+                    .and_then(|gear| gear.take_paused_fall())
+                {
+                    game.resolve_player_fall_damage(fall);
+                    let Some(motion) = game.motion_world_for_guest(just_stopped_gliding) else {
+                        return (Vec::new(), None);
+                    };
+                    w = motion;
+                }
+                if let Some(reaction) =
+                    horizon_client::landing::take_fall_reaction(&mut w.player.events, events_before)
+                {
+                    game.apply_fall_reaction(reaction);
+                    let Some(motion) = game.motion_world_for_guest(just_stopped_gliding) else {
+                        return (Vec::new(), None);
+                    };
+                    w = motion;
+                }
                 if landed.is_err() {
                     break;
                 }
@@ -341,9 +453,19 @@ impl Game<'_> {
             w.player.freeze_immune = freeze_immune;
             w.player.burn_from_stepping_immune = burn_immune;
             w.player.breathes_under_water = breathes_under_water;
-            let _ = w.server_block_damage(start);
+            let environment_reactions =
+                mod_api::__private::listened(mod_api::HookId::PlayerEnvironmentDamagePre);
+            if environment_reactions {
+                let _ = game.guest_block_damage_with_reactions(start, just_stopped_gliding);
+                let Some(motion) = game.motion_world_for_guest(just_stopped_gliding) else {
+                    return (Vec::new(), None);
+                };
+                w = motion;
+            } else {
+                let _ = w.server_block_damage(start);
+            }
             let _ = w.update_soul_speed_block();
-            let mut w = if !w.player.client_side
+            let air = if !w.player.client_side
                 && !w.player.health.dead_or_dying()
                 && mod_api::__private::listened(mod_api::HookId::LivingBreathe)
             {
@@ -363,34 +485,58 @@ impl Game<'_> {
                     Ok(answer) => answer,
                     Err(payload) => std::panic::resume_unwind(payload),
                 };
-                let Some(player) = game.player.as_mut() else {
+                let Some(resumed) = game.motion_world_for_guest(just_stopped_gliding) else {
                     return (early_events, None);
                 };
-                let mut w = MotionWorld {
-                    entities: &[],
-                    player,
-                    scene: &mut game.world,
-                    assets: &game.pack.assets,
-                    collision_binding: game.collision,
-                    resources: game.motion,
-                    health: &game.health_resources,
-                    tag_items: Some(world_items!(game)),
-                    loop_context: &game.loop_context,
-                    damage_hooks: &game.damage_hooks,
-                    block_registries: Some(&game.pack.block_registries),
-                };
-                let _ = answer.and_then(|(step, answer)| {
-                    if let Some(breath) = answer {
-                        w.apply_air(step, breath)?;
-                    }
-                    w.tick_lava_damage()
-                });
-                w
+                w = resumed;
+                answer
+                    .ok()
+                    .and_then(|(step, answer)| answer.map(|breath| (step, breath)))
+            } else if !w.player.client_side {
+                w.decide_air().ok().map(|step| (step, step.breath))
             } else {
-                let _ = w.tick_environment_damage();
-                w
+                None
             };
-            let _ = w.apply_fire_contact();
+            if !environment_reactions {
+                if let Some((step, breath)) = air {
+                    let _ = w.apply_air(step, breath);
+                }
+                let _ = w.tick_lava_damage();
+                let _ = w.apply_fire_contact();
+            } else {
+                // Prepare each effect in order. A reaction can change the body,
+                // so the next phase must read it after the previous hit.
+                for damage_type in ["minecraft:drown", "minecraft:lava", "minecraft:in_fire"] {
+                    let prepared = match damage_type {
+                        "minecraft:drown" => {
+                            let Some((step, breath)) = air else { continue };
+                            w.prepare_air_damage(step, breath)
+                        }
+                        "minecraft:lava" => w.prepare_lava_contact(),
+                        _ => w.prepare_fire_contact(),
+                    };
+                    let Ok(Some(damage)) = prepared else { continue };
+                    let Ok(Some((hit, admitted))) = w.start_environment_hurt(damage_type, damage)
+                    else {
+                        continue;
+                    };
+                    if let Some(damage) = admitted.filter(|damage| *damage > 0.0) {
+                        let cancel = game.player_environment_damage_cancels(damage_type, damage);
+                        let Some(motion) = game.motion_world_for_guest(just_stopped_gliding) else {
+                            return (Vec::new(), None);
+                        };
+                        w = motion;
+                        if cancel {
+                            continue;
+                        }
+                    }
+                    if w.finish_environment_hurt(hit).unwrap_or(false)
+                        && damage_type == "minecraft:lava"
+                    {
+                        w.broadcast_lava_burn();
+                    }
+                }
+            }
             let _ = w.server_hazards_tick(in_wall);
             // LivingEntity.aiStep: a Riptide spin counts down on the server's
             // copy too, or it would stay in the spin pose (eye 0.4) for good.
@@ -403,6 +549,9 @@ impl Game<'_> {
                 w.server_player_pose_tick()
             };
             let mut events = std::mem::take(&mut w.player.events);
+            if landing_helmet_changed(&events) {
+                game.apply_equipment();
+            }
             if let Some((at, alive)) = rose {
                 game.end_tracked_fall(at, alive);
             }
@@ -448,19 +597,14 @@ impl Game<'_> {
             // and tick effects); its particle goes to the players around.
             soul = game.tick_soul_speed(force_location_effects);
             game.handle_shoulder_entities();
+            game.guest_food_tick();
             let Some(player) = game.player.as_mut() else {
                 return (Vec::new(), None);
             };
-            let _ = player.peaceful_regeneration(&game.loop_context, rules);
-            let _ = player.food_tick(
-                &game.loop_context,
-                crate::game::entity::damage_level_of!(game),
-                health,
-                rules,
-            );
             events.append(&mut player.events);
             player.carry_client_movement(tick_movement);
             let _ = MotionWorld {
+                landing_equipment: acting_landing_equipment!(game, just_stopped_gliding),
                 entities: &[],
                 player,
                 scene: &mut game.world,
@@ -492,6 +636,7 @@ impl Game<'_> {
                 return (events, None);
             };
             // Landing damage from this travel reaches the tracker too.
+            let helmet_changed = landing_helmet_changed(&player.events);
             events.append(&mut player.events);
             // ServerEntity.sendChanges sends a marked velocity: the snapshot
             // from before this travel when the hurt predates the tick
@@ -501,6 +646,9 @@ impl Game<'_> {
                 Some(before) if marked => Some(before),
                 _ => marked.then_some(player.velocity),
             };
+            if helmet_changed {
+                game.apply_equipment();
+            }
             // Player.causeFallDamage: a fall of 2 blocks or more counts.
             for event in &events {
                 if let MotionEvent::Fall(horizon_client::landing::FallEvent::Statistic(cm)) = event
@@ -696,6 +844,29 @@ impl Game<'_> {
                         Some(conn),
                     );
                 }
+                MotionEvent::Fall(horizon_client::landing::FallEvent::FootwearSound(name)) => {
+                    self.audio.play_unshared(name, Some(at), 1.0, 1.0);
+                    self.send_level_sound(
+                        LevelSound::new(name, at, 1.0, 1.0)
+                            .in_source(mod_api::SoundSource::Players),
+                        None,
+                    );
+                }
+                MotionEvent::Fall(horizon_client::landing::FallEvent::HelmetSound {
+                    name,
+                    eye,
+                }) => {
+                    let seed = self.world.random.next_long();
+                    self.play_sound_to(
+                        crate::game::commands::Target::Guest(conn),
+                        name,
+                        eye,
+                        1.0,
+                        1.0,
+                        mod_api::SoundSource::Players.index(),
+                        seed,
+                    );
+                }
                 MotionEvent::Fall(event) => {
                     let player = self
                         .lan
@@ -784,6 +955,15 @@ impl Game<'_> {
             }
         }
     }
+}
+
+fn landing_helmet_changed(events: &[MotionEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            MotionEvent::Fall(horizon_client::landing::FallEvent::HelmetWorn)
+        )
+    })
 }
 
 impl Game<'_> {

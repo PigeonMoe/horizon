@@ -1643,6 +1643,7 @@ mod tests {
         client.pitch = run.pitch;
         let mut world = |player: &mut PlayerMotion, f: &mut dyn FnMut(&mut MotionWorld)| {
             f(&mut MotionWorld {
+                landing_equipment: None,
                 entities: &[],
                 player,
                 scene: &mut scene,
@@ -1948,6 +1949,7 @@ mod tests {
     ) -> R {
         let resources = &fixture.motion;
         f(&mut MotionWorld {
+            landing_equipment: None,
             entities: &[],
             player,
             scene,

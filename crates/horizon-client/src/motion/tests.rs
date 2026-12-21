@@ -397,6 +397,7 @@ fn auto_jump_detects_collidable_entities() {
         Vec3::new(10.5, 100.8, 11.5),
     )];
     MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -435,6 +436,7 @@ fn piston_push_does_not_arm_auto_jump_for_passenger() {
         player.move_vector = [0.0, 1.0];
         player.is_passenger = is_passenger;
         MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -470,6 +472,7 @@ fn player_stands_walks_sneaks_and_jumps_on_ghast() {
     let mut player = PlayerMotion::new(resources, Vec3::new(12.0, 84.0, 12.0)).unwrap();
     let mut tick = |player: &mut PlayerMotion, keys| {
         MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -556,6 +559,7 @@ fn a_player_lands_on_a_block_a_piston_is_moving() {
     let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 6.0, 20.5)).unwrap();
     for _ in 0..30 {
         MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -577,6 +581,7 @@ fn a_player_lands_on_a_block_a_piston_is_moving() {
     scene.moving_pistons.clear();
     for _ in 0..10 {
         MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -610,6 +615,7 @@ fn a_lava_cauldron_burns_the_player_inside_it() {
     scene.set(20, 4, 20, cauldron).unwrap();
     let mut tick = |player: &mut PlayerMotion| {
         MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -679,6 +685,7 @@ fn a_water_cauldron_puts_out_a_burning_player() {
     scene.set(20, 4, 20, water).unwrap();
     let mut tick = |player: &mut PlayerMotion| {
         MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -733,6 +740,7 @@ fn a_burning_player_melts_powder_snow() {
         let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
         player.fire_ticks = fire;
         MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -802,6 +810,7 @@ fn a_server_player_landing_in_a_web_or_bush_takes_no_fall_damage() {
                 original: Some(delta),
             });
         let mut w = MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -866,6 +875,7 @@ fn a_server_player_sinking_in_powder_snow_takes_no_fall_damage() {
                 original: Some(delta),
             });
         let mut w = MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -945,6 +955,7 @@ fn the_damage_pass_taking_the_early_passes_cells_ends_as_two_sweeps_do() {
                     original: Some(delta),
                 });
             let mut w = MotionWorld {
+                landing_equipment: None,
                 tag_items: None,
                 block_registries: None,
                 loop_context: crate::test_resources::server_loop_context(),
@@ -1025,6 +1036,7 @@ fn a_standing_players_block_sweeps_left_out_end_as_the_swept_ones_do() {
                 }
                 scene.random.set_seed(7 + tick);
                 let mut w = MotionWorld {
+                    landing_equipment: None,
                     tag_items: None,
                     block_registries: None,
                     loop_context: crate::test_resources::server_loop_context(),
@@ -1098,6 +1110,7 @@ fn standing_in_a_wither_rose_asks_for_its_effect() {
     };
     let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -1117,6 +1130,7 @@ fn standing_in_a_wither_rose_asks_for_its_effect() {
     player.events.clear();
     let from = player.position;
     MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -1135,6 +1149,7 @@ fn standing_in_a_wither_rose_asks_for_its_effect() {
     // Two blocks away, nothing.
     let mut away = PlayerMotion::new(resources, Vec3::new(22.5, 4.0, 20.5)).unwrap();
     MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -1173,6 +1188,7 @@ fn a_passenger_in_powder_snow_freezes_and_thaws() {
     player.client_side = true;
     let tick = |player: &mut PlayerMotion, scene: &mut World| {
         let mut motion = MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -1213,6 +1229,7 @@ fn a_passenger_in_powder_snow_freezes_and_thaws() {
     let speed = player.attribute("minecraft:movement_speed").unwrap();
     for expected in [3, 1, 0, 0] {
         MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -1288,6 +1305,7 @@ fn walking_through_powder_snow_asks_for_a_snowflake() {
         scene.random.set_seed(seed);
         player.events.clear();
         MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -1323,6 +1341,7 @@ fn walking_through_powder_snow_asks_for_a_snowflake() {
     player.events.clear();
     scene.random.set_seed(1);
     MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -1341,6 +1360,7 @@ fn walking_through_powder_snow_asks_for_a_snowflake() {
     player.client_side = true;
     player.events.clear();
     MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -1370,6 +1390,7 @@ fn server_travel_moves_only_the_velocity() {
     let mut player = PlayerMotion::new(resources, at).unwrap();
     let mut travel = |player: &mut PlayerMotion| {
         MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -1434,6 +1455,7 @@ fn a_flying_passenger_keeps_its_server_velocity_without_the_flying_keep() {
         player.is_passenger = passenger;
         player.velocity = Vec3::new(0.0, 0.5, 0.0);
         MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -1488,6 +1510,7 @@ fn a_glide_into_a_wall_hurts_by_the_speed_it_lost() {
     player.pitch = 0.0;
     player.carry_client_movement(Vec3::new(1.2, 0.0, 0.0));
     MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -1541,6 +1564,7 @@ fn a_clients_own_glide_into_a_wall_plays_the_fall_sound_and_does_not_hurt_it() {
     let loop_context =
         crate::test_resources::loop_context(horizon_world::native_load_context::LoopSide::Client);
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: &loop_context,
@@ -1589,6 +1613,7 @@ fn spectator_scroll_speed_controls_horizontal_and_vertical_flight() {
         player.spectator = true;
         player.flying_speed = crate::mouse::spectator_flying_speed(player.flying_speed, steps);
         MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -1647,6 +1672,7 @@ fn resident_spectator_flight_ignores_solid_and_climbable_blocks() {
         let mut trajectory = Vec::new();
         for _ in 0..4 {
             MotionWorld {
+                landing_equipment: None,
                 tag_items: None,
                 block_registries: None,
                 loop_context: crate::test_resources::server_loop_context(),
@@ -2007,6 +2033,7 @@ fn a_glide_tick_matches_vanilla_to_the_bit() {
         player.yaw = yaw;
         player.velocity = Vec3::new(0.4, -0.3, 1.1);
         let mut w = MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -2045,6 +2072,7 @@ fn a_glide_that_is_not_diving_keeps_the_fall_distance_at_one() {
         player.velocity = Vec3::new(0.0, dy, 0.6);
         player.fall_distance = 30.0;
         let mut w = MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -2097,6 +2125,7 @@ fn resident_water_landing_cancels_a_preset_fall() {
         let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 20.0, 20.5)).unwrap();
         player.fall_distance = 30.0;
         let mut w = MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -2135,6 +2164,7 @@ fn a_spectator_entering_water_makes_no_splash() {
         let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 20.0, 20.5)).unwrap();
         player.spectator = spectator;
         let mut w = MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -2169,6 +2199,7 @@ fn a_splash_and_wet_step_leave_the_level_draw_for_playback() {
     let loop_context =
         crate::test_resources::loop_context(horizon_world::native_load_context::LoopSide::Client);
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: &loop_context,
@@ -2226,6 +2257,7 @@ fn a_clients_own_fall_does_not_hurt_it() {
         player.client_side = client_side;
         player.fall_distance = 30.0;
         let mut w = MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -2280,6 +2312,7 @@ fn slow_falling_clears_the_fall_distance_so_landing_does_not_hurt() {
         player.fall_distance = 30.0;
         player.status.slow_falling = slow_falling;
         let mut w = MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -2319,6 +2352,7 @@ fn a_server_copy_of_a_riptide_spin_counts_down_and_stands_again() {
     player.auto_spin_attack_ticks = 2;
     player.auto_spin_attack_dmg = 8.0;
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -2358,6 +2392,7 @@ fn a_held_pose_survives_update_player_pose() {
     let mut scene = World::test_scene(assets, render, 2).unwrap();
     let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 10.0, 20.5)).unwrap();
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -2402,6 +2437,7 @@ fn a_server_copy_takes_its_new_scale_box_the_next_tick() {
     let mut scene = World::test_scene(assets, render, 2).unwrap();
     let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 10.0, 20.5)).unwrap();
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -2467,6 +2503,7 @@ fn a_size_answer_does_not_decide_whether_a_pose_fits() {
     });
     player.refresh_dimensions().unwrap();
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -2503,6 +2540,7 @@ fn a_passenger_stops_swimming_and_stands() {
     player.set_pose(crate::pose::Pose::Swimming).unwrap();
     assert_eq!(player.dimensions.eye_height, 0.4);
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -2539,6 +2577,7 @@ fn a_swimming_passenger_sits_up_even_when_standing_does_not_fit() {
     player.is_passenger = true;
     player.set_pose(crate::pose::Pose::Swimming).unwrap();
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -2578,6 +2617,7 @@ fn a_passenger_takes_the_desired_pose_even_when_only_crouching_fits() {
     scene.set(20, 5, 20, slab).unwrap();
     let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -2649,6 +2689,7 @@ fn a_riding_guest_keeps_no_swim_in_the_fluid_phase() {
     }
     let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -2697,6 +2738,7 @@ fn a_riptide_spin_lies_flat_and_ends_on_the_first_entity_it_touches() {
         player.velocity = Vec3::new(0.0, 0.0, 1.0);
         player.spin_targets = target.map(|b| (7, b)).into_iter().collect();
         let mut w = MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -2734,6 +2776,7 @@ fn a_landing_glide_lasts_a_tick_so_a_jump_keeps_its_speed() {
     let mut scene = World::test_scene(assets, render, 2).unwrap();
     let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.2, 20.5)).unwrap();
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -2783,6 +2826,7 @@ fn a_server_client_glides_until_the_servers_flag_clears() {
     let mut scene = World::test_scene(assets, render, 2).unwrap();
     let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.2, 20.5)).unwrap();
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -2852,6 +2896,7 @@ fn resident_water_and_lava_are_not_treated_as_air() {
         }
     }
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -3105,6 +3150,7 @@ fn resident_swimming_uses_previous_eyes_and_requires_water_at_the_feet() {
     }
     let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -3181,6 +3227,7 @@ fn resident_fire_precedes_first_tick_lava_and_water_extinguishing() {
         player.fire_ticks = 160;
         player.fall_distance = 8.0;
         let mut w = MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -3233,6 +3280,7 @@ fn resident_bubble_columns_and_nautilus_preserve_their_air_rules() {
     scene.set(20, 5, 20, water).unwrap();
     let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -3326,6 +3374,7 @@ fn resident_mixed_fluids_use_lava_height_for_ground_jumps() {
         let mut player = PlayerMotion::new(resources, Vec3::new(21.0, 4.0, 20.5)).unwrap();
         player.ground.on_ground = true;
         let mut w = MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -3382,6 +3431,7 @@ fn resident_fluid_heights_are_measured_from_the_feet() {
         let mut player = PlayerMotion::new(resources, Vec3::new(x, 4.0, 20.5)).unwrap();
         player.ground.on_ground = true;
         let mut w = MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -3419,6 +3469,7 @@ fn footsteps_follow_the_walked_distance_not_the_tick() {
         let mut count = 0;
         for _ in 0..ticks {
             MotionWorld {
+                landing_equipment: None,
                 tag_items: None,
                 block_registries: None,
                 loop_context: crate::test_resources::server_loop_context(),
@@ -3490,6 +3541,7 @@ fn a_sprint_survives_the_sprint_key_coming_up_while_swimming() {
         }
         let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
         let mut w = MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -3540,6 +3592,7 @@ fn a_sprint_jump_keeps_its_impulse_when_the_sprint_key_comes_up() {
     let mut scene = World::test_scene(assets, render, 3).unwrap();
     let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -3597,6 +3650,7 @@ fn an_item_in_use_stops_a_sprint_from_starting_unless_it_allows_sprinting() {
     let mut scene = World::test_scene(assets, render, 3).unwrap();
     let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -3648,6 +3702,7 @@ fn blindness_stops_a_sprint_and_keeps_one_from_starting() {
     let mut scene = World::test_scene(assets, render, 3).unwrap();
     let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -3697,6 +3752,7 @@ fn server_forced_flight_survives_without_permission_to_toggle_it() {
     player.flying = true;
     player.flying_speed = 0.0;
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -3749,6 +3805,7 @@ fn the_flight_speed_follows_the_sprint_state_not_the_sprint_key() {
     let mut scene = World::test_scene(assets, render, 3).unwrap();
     let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 10.0, 20.5)).unwrap();
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -3811,6 +3868,7 @@ fn a_glider_wears_on_the_twentieth_glide_tick() {
     player.glider = true;
     player.fall_flying = true;
     let mut w = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -3853,6 +3911,7 @@ fn a_player_over_an_unloaded_chunk_falls_under_gravity() {
         let mut player = PlayerMotion::new(resources, at).unwrap();
         player.client_side = client_side;
         MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -3897,6 +3956,7 @@ fn a_flying_client_does_not_stop_sliding_down_a_ladder_by_sneaking() {
         player.flying = flying;
         player.shift_key_down = sneaking;
         let mut w = MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -3938,6 +3998,7 @@ fn a_flying_or_gliding_player_is_not_slowed_by_soul_sand() {
         (player.glider, player.fall_flying) = (gliding, gliding);
         player.velocity = Vec3::new(0.1, 0.0, 0.0);
         let mut w = MotionWorld {
+            landing_equipment: None,
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -3983,6 +4044,7 @@ fn stationary_replayed_tick_fast_path_matches_full_local_tick() {
     macro_rules! mw {
         ($player:expr, $scene:expr) => {
             MotionWorld {
+                landing_equipment: None,
                 tag_items: None,
                 block_registries: None,
                 loop_context: crate::test_resources::server_loop_context(),
@@ -4130,6 +4192,7 @@ fn stationary_server_travel_fast_path_matches_full_and_respects_bounciness() {
     macro_rules! mw {
         ($player:expr, $scene:expr) => {
             MotionWorld {
+                landing_equipment: None,
                 tag_items: None,
                 block_registries: None,
                 loop_context: crate::test_resources::server_loop_context(),
@@ -4238,6 +4301,7 @@ fn dry_air_fluid_base_tick_fast_path_matches_full() {
     let mut full = seed.clone();
     // First tick still runs full path because `fluids.first_tick` is true.
     let mut w_seed = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -4262,6 +4326,7 @@ fn dry_air_fluid_base_tick_fast_path_matches_full() {
     }
     // Baseline full path (without dry-air fast skip): clear `first_tick` once then run full body.
     let mut w_full = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -4296,6 +4361,7 @@ fn dry_air_fluid_base_tick_fast_path_matches_full() {
     let air = assets.registry.default_state("minecraft:air").unwrap();
     scene.set(20, 64, 20, water).unwrap();
     let w_check = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -4311,6 +4377,7 @@ fn dry_air_fluid_base_tick_fast_path_matches_full() {
     assert!(!w_check.is_dry_air_fast());
     scene.set(20, 64, 20, lava).unwrap();
     let w_lava = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -4328,6 +4395,7 @@ fn dry_air_fluid_base_tick_fast_path_matches_full() {
     scene.set(20, 67, 20, water).unwrap();
     seed.dimensions.eye_height = 3.5;
     let w_eye = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -4391,6 +4459,7 @@ fn move_player_displacement_error_rolls_back_player_and_queued_landing_writes() 
         Vec3::new(0.0, -2.0, 0.0),
     );
     let mut world = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),
@@ -4449,6 +4518,7 @@ fn predict_player_displacement_off_platform_clears_ground_and_supporting_block()
     player.ground.on_ground_no_blocks = false;
 
     let mut world = MotionWorld {
+        landing_equipment: None,
         tag_items: None,
         block_registries: None,
         loop_context: crate::test_resources::server_loop_context(),

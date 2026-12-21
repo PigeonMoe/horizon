@@ -5087,6 +5087,42 @@ impl Game<'_> {
         known: Option<Option<u32>>,
         by_creative_player: bool,
     ) -> bool {
+        self.hurt_player_from_source(amount, from, damage_type, known, by_creative_player, None)
+    }
+
+    pub(super) fn hurt_player_from_sting(
+        &mut self,
+        amount: f32,
+        from: [f64; 3],
+        mob: Option<u32>,
+    ) -> bool {
+        let bee = if mod_api::__private::listened(mod_api::HookId::PlayerBeeSting) {
+            mob.and_then(|id| self.entity(id)).filter(|bee| {
+                bee.kind(self)
+                    .is_some_and(|kind| kind.id(self) == "minecraft:bee")
+            })
+        } else {
+            None
+        };
+        self.hurt_player_from_source(
+            amount,
+            Some(from),
+            "minecraft:mob_attack",
+            Some(mob),
+            false,
+            bee,
+        )
+    }
+
+    fn hurt_player_from_source(
+        &mut self,
+        amount: f32,
+        from: Option<[f64; 3]>,
+        damage_type: &str,
+        known: Option<Option<u32>>,
+        by_creative_player: bool,
+        bee_sting: Option<mod_api::EntityRef>,
+    ) -> bool {
         let post_attack_if_alive = std::mem::take(&mut self.combat.post_attack_if_alive);
         let post_attack = std::mem::take(&mut self.combat.post_attack) || post_attack_if_alive;
         let rocket = std::mem::take(&mut self.combat.rocket_hit);
@@ -5157,7 +5193,18 @@ impl Game<'_> {
         }
         // DamageSource.scalesWithDifficulty: a mob (or its projectile's
         // owner) caused the hit, not a player.
-        let living_cause = attacker.or(owner).is_some();
+        let living_cause = attacker.or(owner).is_some_and(|id| {
+            !self
+                .player
+                .as_ref()
+                .is_some_and(|p| p.entity_id as u32 == id)
+                && !self.lan.as_ref().is_some_and(|host| {
+                    host.hub
+                        .guests
+                        .iter()
+                        .any(|guest| guest.entity_id as u32 == id)
+                })
+        });
         // The native damage hook's causing entity: the one given, or the
         // owner of the projectile that hit (`projectile_owner` outlives a
         // projectile's other hits), not the guessed melee attacker.
@@ -5173,7 +5220,7 @@ impl Game<'_> {
         let events_before = self.player.as_ref().map_or(0, |p| p.events.len());
         let damage_outcome = if let Some(id) = self.health_resources.damage.id(damage_type) {
             let weapon = self.player_armor_weapon(attacker, projectile);
-            self.hurt_player_equipment(
+            self.hurt_player_equipment_for(
                 id,
                 amount,
                 blocking,
@@ -5182,6 +5229,8 @@ impl Game<'_> {
                 by_creative_player,
                 &attack,
                 weapon,
+                None,
+                bee_sting,
             )
         } else {
             Ok(Default::default())
@@ -5332,12 +5381,22 @@ impl Game<'_> {
         self.give_player_effect("minecraft:wither", 40, 0);
     }
     pub(in crate::game) fn hurt_player_by(&mut self, damage_type: &str, amount: f32) {
+        self.hurt_player_by_action(damage_type, amount, None);
+    }
+
+    pub(in crate::game) fn hurt_player_by_action(
+        &mut self,
+        damage_type: &str,
+        amount: f32,
+        footwear: Option<&'static str>,
+    ) {
         let mut canceled = false;
         let attack = self.current_attack();
         if self.player.is_some()
             && let Some(id) = self.health_resources.damage.id(damage_type)
-            && let Ok(o) =
-                self.hurt_player_equipment(id, amount, None, false, 0, false, &attack, None)
+            && let Ok(o) = self.hurt_player_equipment_for(
+                id, amount, None, false, 0, false, &attack, None, footwear, None,
+            )
         {
             canceled = o.canceled;
         }
@@ -5687,6 +5746,22 @@ impl Game<'_> {
                         near.extend_from_slice(&winds);
                     }
                     let (keep, hit) = if p.arrow.is_some() {
+                        // The common cache already contains every non-marker armor stand.
+                        // Only arrows pick paintings. A stuck arrow does not read targets.
+                        if matches!(p.kind, ProjectileKind::Arrow { .. })
+                            && horizon_client::arrows::reads_targets(p)
+                        {
+                            near.extend(self.paintings.iter().map(|painting| {
+                                let (lo, hi) = painting.bounds();
+                                (
+                                    Who::Mob(painting.id),
+                                    Aabb::new(
+                                        Vec3::new(lo[0], lo[1], lo[2]),
+                                        Vec3::new(hi[0], hi[1], hi[2]),
+                                    ),
+                                )
+                            }));
+                        }
                         horizon_client::arrows::tick(p, &scene, &near)
                     } else {
                         if cache.free_stands {
@@ -6327,30 +6402,23 @@ impl Game<'_> {
         }
         let state = self.world.block(pos[0], pos[1], pos[2]);
         let at = BlockPos::new(pos[0], pos[1], pos[2]);
-        // `destroyBlock(pos, true, projectile)`; a speleothem's names no entity.
-        let mut entity = Some(p.id);
-        match &*self.res.facts().get(state).name {
-            "minecraft:chorus_flower"
-                if matches!(
-                    p.kind,
-                    ProjectileKind::Arrow { .. } | ProjectileKind::Snowball
-                ) =>
-            {
-                // `ChorusFlowerBlock.onProjectileHit` supplies the projectile,
-                // even when it has no owner, as the direct block's loot entity.
-                let _ = self.destroy_block_by(pos, Some(p.id));
-                return;
-            }
-            "minecraft:chorus_flower" => {}
-            // SpeleothemBlock.onProjectileHit (pointed dripstone and sulfur spikes): a
-            // thrown trident faster than 0.6 breaks it.
+        // Keep the live projectile's own can_break predicate and its loot identity.
+        let name = &*self.res.facts().get(state).name;
+        let entity = match name {
+            "minecraft:chorus_flower" | "minecraft:decorated_pot" => Some(p.id),
             "minecraft:pointed_dripstone" | "minecraft:sulfur_spike"
                 if matches!(p.kind, ProjectileKind::Trident { .. })
                     && p.arrow.as_ref().is_some_and(|a| a.hit_speed > 0.6) =>
             {
-                entity = None;
+                None
             }
-            "minecraft:decorated_pot" => {
+            _ => return,
+        };
+        let pot = name == "minecraft:decorated_pot";
+        if !self.mob_block_change_allowed(p.id, p.entity_type(), pos) {
+            return;
+        }
+        if pot {
                 let registry = &self.pack.assets.registry;
                 let Some(mut pot) = registry.state(state).cloned() else {
                     return;
@@ -6360,8 +6428,6 @@ impl Game<'_> {
                     return;
                 };
                 self.with_level(|b, level, ticks| b.set_block(level, ticks, at, cracked, 260));
-            }
-            _ => return,
         }
         let _ = self.destroy_block_by(pos, entity);
     }
@@ -6531,6 +6597,9 @@ impl Game<'_> {
     /// (`arrows::finish_entity_hit`): its sounds and drop, and back among the
     /// projectiles if it flies on.
     fn finish_arrow_hit(&mut self, mut arrow: Projectile, outcome: EntityHit) {
+        if self.projectile_was_returned(arrow.id) {
+            return;
+        }
         let keep = {
             let rain = self.arrow_rain();
             horizon_client::arrows::finish_entity_hit(&mut arrow, &self.arrow_scene(&rain), outcome)
@@ -6659,10 +6728,22 @@ impl Game<'_> {
         }
     }
 
+    fn arrow_decoration_actor(&self, arrow: &Projectile) -> Option<mod_api::DamagePlayer> {
+        let heard = mod_api::__private::listened(mod_api::HookId::EntityDamageTargetPre)
+            || mod_api::__private::listened(mod_api::HookId::HangingBreak);
+        if !heard {
+            return None;
+        }
+        let uuid = arrow.owner_uuid?;
+        self.damage_player_by_uuid(horizon_client::lan::playerdata::ints_uuid(uuid))
+    }
+
     /// A projectile's hit, landed in the attack of its owner.
     pub(super) fn projectile_hit(&mut self, p: &Projectile, hit: Hit) -> Result<()> {
         let attack = self.projectile_attack(p);
-        let result = self.with_attack(attack, |g| g.projectile_hit_landed(p, hit));
+        let result = self.with_projectile_return(p, |g| {
+            g.with_attack(attack, |g| g.projectile_hit_landed(p, hit))
+        });
         // The resisted and absorbed damage go to the shooter: a guest's arrow credits
         // that guest, not the player whose turn it is.
         if p.owner == Some(Who::Player) {
@@ -6738,7 +6819,9 @@ impl Game<'_> {
         if let Hit::Entity {
             who: Who::Mob(id), ..
         } = hit
-            && (self.projectile_hits_stand(p, id) || self.arrow_hits_frame(p, id))
+            && (self.projectile_hits_stand(p, id)
+                || self.arrow_hits_frame(p, id)
+                || self.arrow_hits_painting(p, id))
         {
             return Ok(());
         }
@@ -6863,18 +6946,19 @@ impl Game<'_> {
                 self.projectile_damage_kind(p),
                 p.owner.is_some(),
             );
-            let refused = self.vehicle_refuses_projectile(p, id, kind, damage_type);
-            if !refused {
-                self.arrow_hits_cart(
+            let hurt = !self.vehicle_refuses_projectile(p, id, kind, damage_type)
+                && self.arrow_hits_cart(
                     i, amount, p.velocity, burning, creative, p.owner, p.guest, p.id,
                 );
+            if hurt {
+                self.note_arrow_contact(p, "damage");
             }
             self.finish_arrow_hit(
                 arrow,
-                if refused {
-                    EntityHit::Refused
-                } else {
+                if hurt {
                     EntityHit::Hurt
+                } else {
+                    EntityHit::Refused
                 },
             );
             return Ok(());
@@ -6897,16 +6981,17 @@ impl Game<'_> {
                 self.projectile_damage_kind(p),
                 p.owner.is_some(),
             );
-            let refused = self.vehicle_refuses_projectile(p, id, &kind, damage_type);
-            if !refused {
-                self.hurt_boat_by(i, amount, creative, cause);
+            let hurt = !self.vehicle_refuses_projectile(p, id, &kind, damage_type)
+                && self.hurt_boat_result(i, amount, creative, cause).is_some();
+            if hurt {
+                self.note_arrow_contact(p, "damage");
             }
             self.finish_arrow_hit(
                 arrow,
-                if refused {
-                    EntityHit::Refused
-                } else {
+                if hurt {
                     EntityHit::Hurt
+                } else {
+                    EntityHit::Refused
                 },
             );
             return Ok(());
@@ -7191,7 +7276,10 @@ impl Game<'_> {
                     self.arrow_post_hurt_effects(p, who);
                 }
                 match (hurt, who) {
-                    (true, _) => self.finish_arrow_hit(arrow, EntityHit::Hurt),
+                    (true, _) => {
+                        self.note_arrow_contact(p, "damage");
+                        self.finish_arrow_hit(arrow, EntityHit::Hurt);
+                    }
                     // What the player took no damage from (a raised shield)
                     // keeps its fire as it was and turns the arrow back.
                     (false, Who::Player) => {
@@ -11383,6 +11471,7 @@ mod tests {
         assert_eq!(player.position, destination);
         assert_eq!(player.fall_distance, 0.0);
         let damaged = MotionWorld {
+            landing_equipment: None,
             entities: &[],
             player,
             scene: &mut game.world,
@@ -12079,6 +12168,11 @@ mod dye_mix_tests {
 }
 
 impl horizon_client::arrows::OwnerLookup for Game<'_> {
+    fn player_may_interact(&self, uuid: [i32; 4], pos: BlockPos) -> Option<bool> {
+        let (_, guest) = self.arrow_block_player_owner(Some(uuid))?;
+        Some(self.shooter_may_interact_at(guest, pos))
+    }
+
     fn non_player_entity(&self, uuid: [i32; 4]) -> bool {
         let found = self.target_by_uuid(horizon_client::lan::playerdata::ints_uuid(uuid));
         !matches!(

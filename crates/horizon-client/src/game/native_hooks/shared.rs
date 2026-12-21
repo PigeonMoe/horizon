@@ -2033,7 +2033,7 @@ pub(super) fn incoming_damage(
         return true;
     }
     let regular = mod_api::__private::listened(mod_api::HookId::LivingIncomingDamage);
-    if !regular {
+    if !regular && !level.has_landing_impact() {
         return false;
     }
     let mob = match hurting {
@@ -2041,27 +2041,32 @@ pub(super) fn incoming_damage(
         _ => None,
     };
     let (entity, kind, source) = hurt_server_args(hurting, level.attack());
-    let mut canceled = false;
-    let attack = level.attack();
-    let Ok(weapon) = attack.weapon_of(source.direct).try_into_api() else {
-        return false;
-    };
-    let mut snapshot = (*container).try_into_api().expect("scalar damage snapshot");
-    HitLevel::for_hit(level.reborrow(), mob, source.causing).native_living_incoming_damage(
-        mod_api::__private::LivingIncomingDamageCall {
-            entity,
-            kind,
-            source: &source,
-            victim: &victim,
-            weapon: weapon.as_ref(),
-            container: &mut snapshot,
-            canceled: &mut canceled,
-        },
-    );
-    *container = snapshot
-        .try_into_engine(&())
-        .expect("scalar damage snapshot");
-    canceled
+    if regular {
+        let mut canceled = false;
+        let attack = level.attack();
+        let Ok(weapon) = attack.weapon_of(source.direct).try_into_api() else {
+            return kind == "minecraft:player" && level.landing_impact_cancels();
+        };
+        let mut snapshot = (*container).try_into_api().expect("scalar damage snapshot");
+        HitLevel::for_hit(level.reborrow(), mob, source.causing).native_living_incoming_damage(
+            mod_api::__private::LivingIncomingDamageCall {
+                entity,
+                kind,
+                source: &source,
+                victim: &victim,
+                weapon: weapon.as_ref(),
+                container: &mut snapshot,
+                canceled: &mut canceled,
+            },
+        );
+        *container = snapshot
+            .try_into_engine(&())
+            .expect("scalar damage snapshot");
+        if canceled {
+            return true;
+        }
+    }
+    kind == "minecraft:player" && level.landing_impact_cancels()
 }
 
 /// `native_living_damage_pre` for the damage code.

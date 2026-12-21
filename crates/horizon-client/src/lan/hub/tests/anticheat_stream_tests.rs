@@ -543,6 +543,7 @@ impl<'a> Bench<'a> {
             };
             let mut run = |body: &mut PlayerMotion, keys, sprinting| {
                 MotionWorld {
+                    landing_equipment: None,
                     entities: &[],
                     player: body,
                     scene: &mut *world,
@@ -614,6 +615,7 @@ impl<'a> Bench<'a> {
         self.client.yaw = yaw;
         let fixture = self.f;
         MotionWorld {
+            landing_equipment: None,
             entities: &[],
             player: &mut self.client,
             scene: self.world,

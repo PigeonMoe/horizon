@@ -293,6 +293,7 @@ impl Game<'_> {
     ) -> R {
         let entities = self.player_entity_collisions();
         f(&mut MotionWorld {
+            landing_equipment: None,
             entities: &entities,
             player: self.player.as_mut().expect("checked player body"),
             scene: &mut self.world,

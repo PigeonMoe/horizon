@@ -688,6 +688,8 @@ pub struct Guest {
     /// The last accepted move of the glide claimed the ground where the server's collision finds
     /// the player supported (`Hub::supported`): a landing, as the server sees it.
     pub glide_support: bool,
+    /// A real glide ended before this server tick's movement damage was processed.
+    pub glide_ended_for_impact: bool,
     /// Pose last delivered to this player's own entity data, initially Standing.
     pub sent_pose: Pose,
     /// Avatar.DATA_PLAYER_MAIN_HAND last sent to this player's own entity data, RIGHT (1) first.
@@ -1233,6 +1235,7 @@ impl Guest {
             glide_end_unsent: false,
             glide_landing: 0,
             glide_support: false,
+            glide_ended_for_impact: false,
             sent_pose: Pose::Standing,
             sent_main_hand: 1,
             sent_skin: 0,
@@ -1703,6 +1706,7 @@ impl Guest {
     }
     /// `updateFallFlying` ends the glide (`glide_end_unsent`: its end reaches the client a tick later).
     pub fn end_glide(&mut self) {
+        self.glide_ended_for_impact |= self.fall_flying;
         self.fall_flying = false;
         self.glide_end_unsent = true;
         self.glide_landing = if std::mem::take(&mut self.glide_support) {
