@@ -127,6 +127,18 @@ impl Game<'_> {
         while let Some(request) = next.take().or_else(|| self.control.as_ref()?.try_recv()) {
             // A `console stop` just before stops this server for the next request too.
             self.note_stopping(state.lists.lock().unwrap().stop);
+            let line = request.line.trim();
+            if let Some(verb @ ("player-profile-commit-paper" | "player-profile-resume-paper")) =
+                line.split_whitespace().next()
+            {
+                self.start_paper_request(
+                    verb,
+                    line[verb.len()..].trim_start(),
+                    request.reply,
+                    &mut state.paper_activation,
+                );
+                continue;
+            }
             let request = if let Some(host) = &self.lan
                 && host.hub.transfers.is_some()
                 && request.line.trim().starts_with("player-confirm ")
@@ -219,6 +231,10 @@ impl Game<'_> {
                 _ => json!({ "error": format!("unknown request {:?}", request.line) }),
             };
             let _ = request.reply.send(reply.to_string());
+        }
+        if state.paper_activation.is_some() {
+            self.note_stopping(state.lists.lock().unwrap().stop);
+            self.poll_paper_request(&mut state.paper_activation);
         }
     }
 
@@ -417,6 +433,7 @@ mod tests {
         super::super::ServerState {
             lists: Arc::new(Mutex::new(lists)),
             console: mpsc::channel().1,
+            paper_activation: None,
             empty_ticks: 0,
             empty_since: None,
             given_back: 0,

@@ -556,6 +556,18 @@ impl Game<'_> {
         ))
     }
 
+    pub(super) fn player_frozen_handover(&self, owner: u128) -> Option<u128> {
+        let hub = &self.lan.as_ref()?.hub;
+        if let Some(id) = hub.source_frozen_handover(owner) {
+            return Some(id);
+        }
+        hub.transfers.as_ref()?;
+        let guest = hub.guests.iter().find(|guest| {
+            guest.uuid == owner && guest.placed && !guest.held && guest.participates_online()
+        })?;
+        guest.handover.as_ref().map(|handover| handover.id)
+    }
+
     /// The chunks players started and stopped watching that the hub
     /// recorded (`lan::chunk_watch`), told to the mods in the hub's order,
     /// with no player's state swapped in, and a sent chunk's passages sent
@@ -645,7 +657,7 @@ impl Game<'_> {
                     .simulation_iter()
                     .find(|guest| {
                         guest.placed
-                            && guest.participates_online()
+                            && guest.participates_in_player_simulation()
                             && guest.uuid == uuid
                             && !self.lan_guest_swaps.contains(&guest.conn)
                     })
@@ -1973,6 +1985,9 @@ impl Game<'_> {
         let Some(read) = self.player_handle_read(player) else {
             return false;
         };
+        if self.player_frozen_handover(player.uuid()).is_some() {
+            return false;
+        }
         let conn = match read {
             PlayerRead::Acting { .. } => None,
             PlayerRead::Guest(g) if allow_dead || !g.dead => Some(g.conn),

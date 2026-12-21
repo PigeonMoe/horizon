@@ -52,10 +52,13 @@ pub mod outgoing_watch;
 pub mod packet_counts;
 #[cfg(test)]
 mod payload_bounds_tests;
+pub mod pm_sync_paper;
 pub mod ping_ledger;
 pub mod player_shown;
 pub mod playerdata;
 pub mod prediction;
+mod profile_sections;
+mod profile_storage;
 pub mod provenance;
 mod pullback;
 pub mod recipe_snapshot;
@@ -66,6 +69,7 @@ mod registry_names;
 mod restart;
 pub mod scoreboard;
 mod sound_order;
+pub mod source_handover;
 mod terrain_view;
 pub mod tracking;
 pub mod viewed_levels;
@@ -327,6 +331,8 @@ pub struct NetConfig {
     /// (`arrivals::Transfers`), shared with the hub. A login uses its
     /// expectation up as it starts, once the bans and the whitelist let it in.
     pub arrivals: Option<Arc<std::sync::Mutex<arrivals::Expectations>>>,
+    /// Source ownership outlives transfer settings and the connection.
+    pub source_handovers: Option<Arc<source_handover::Journal>>,
     pub log: Option<NetLog>,
     /// server.properties `resource-pack`: offered to every player during
     /// configuration (a dedicated server's; MinecraftServer.getServerResourcePack).
@@ -401,6 +407,7 @@ impl NetConfig {
             online: None,
             forwarding_secret: None,
             arrivals: None,
+            source_handovers: None,
             log: None,
             resource_pack: None,
             code_of_conducts: Vec::new(),
@@ -621,6 +628,13 @@ const STATUS_ANSWER_LIMIT: usize = 32767;
 pub const STATUS_SAMPLE_LIMIT: usize = 64;
 
 impl Shared {
+    pub fn source_frozen_handover(&self, owner: u128) -> Option<u128> {
+        self.config
+            .source_handovers
+            .as_ref()?
+            .fenced_handover(owner)
+    }
+
     /// The registries and tags a new connection is sent.
     pub fn sync(&self) -> Arc<data::SyncData> {
         self.sync.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -666,6 +680,17 @@ impl Shared {
         name: &str,
         counted: Option<&Counted>,
     ) -> Option<horizon_core::nbt::Tag> {
+        self.admit_transfer(address, uuid, name, counted, true)
+    }
+
+    fn admit_transfer(
+        &self,
+        address: SocketAddr,
+        uuid: u128,
+        name: &str,
+        counted: Option<&Counted>,
+        replace: bool,
+    ) -> Option<horizon_core::nbt::Tag> {
         if self.shutting_down.load(Ordering::Relaxed) {
             return Some(translatable("multiplayer.disconnect.server_shutdown", &[]));
         }
@@ -709,6 +734,9 @@ impl Shared {
                     }
                     online.push((uuid, name.to_owned(), true));
                     return None;
+                }
+                if !replace {
+                    return Some(translatable("multiplayer.disconnect.duplicate_login", &[]));
                 }
                 if deadline.is_none() {
                     if !self.playing.lock().unwrap().contains(&uuid) {

@@ -1225,6 +1225,7 @@ mod tests {
                     let mut state = ServerState {
                         lists: Arc::new(Mutex::new(lists)),
                         console: mpsc::channel().1,
+                        paper_activation: None,
                         empty_ticks: 0,
                         empty_since: None,
                         given_back: 0,

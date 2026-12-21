@@ -32,6 +32,13 @@ impl Batch {
         next: &mut Option<Request>,
         mut receive: impl FnMut() -> Option<Request>,
     ) -> Result<Self, Request> {
+        // The profile path verifies authority and persists immutable sidecars before the
+        // player file. Keep those confirmations on the coordinator's single-player path.
+        if hub.transfers.as_ref().is_some_and(|t| {
+            t.settings.backend_id.is_some() || !t.settings.required_profiles.is_empty()
+        }) {
+            return Err(first);
+        }
         let eligible = |request: &Request| {
             let args = request.line.trim().strip_prefix("player-confirm ")?;
             let (uuid, id) = arrivals::confirm_args(hub, args).ok()?;

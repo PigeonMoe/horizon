@@ -49,6 +49,7 @@ mod management;
 pub(super) mod report;
 mod status;
 mod transfer;
+mod transfer_source;
 mod virtual_op;
 
 /// Records one of the management protocol's world-upgrade events for the supervisor to forward.
@@ -2230,6 +2231,7 @@ fn append(to: &mut Tag, sibling: Tag) {
 pub(in crate::game) struct ServerState {
     lists: Arc<Mutex<Lists>>,
     console: mpsc::Receiver<String>,
+    paper_activation: Option<transfer::PendingPaperActivation>,
     empty_ticks: i32,
     /// Since when nobody is on, and how many of [`GIVE_BACK_AFTER`]'s passes ran since
     /// ([`Game::give_memory_back_when_empty`]).
@@ -2869,6 +2871,9 @@ impl Game<'_> {
             .transfers
             .clone()
             .map(horizon_client::lan::arrivals::Transfers::new);
+        let source_handovers =
+            horizon_client::lan::source_handover::Journal::open(&self.world_root)
+                .map_err(|error| format!("could not open source hand-over journal: {error}"))?;
         if transfers.is_some() && forwarding_secret.is_none() {
             return Err("server.toml's [transfer] is on, but players can join this server without the proxy: \
                  turn on Velocity forwarding (forwarding.secret, docs/velocity-forwarding.md) or turn [transfer] off"
@@ -2922,6 +2927,7 @@ impl Game<'_> {
             online,
             forwarding_secret,
             arrivals: transfers.as_ref().map(|t| t.expected.clone()),
+            source_handovers: Some(Arc::new(source_handovers)),
             log: Some(NetLog {
                 write: Arc::new(log_from),
                 lang: Arc::new(horizon_client::net::load_language(&self.options.resources)),
@@ -3096,6 +3102,7 @@ impl Game<'_> {
         let mut state = ServerState {
             lists,
             console,
+            paper_activation: None,
             empty_ticks: 0,
             empty_since: None,
             given_back: 0,

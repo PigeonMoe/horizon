@@ -383,10 +383,9 @@ impl Game<'_> {
         }) {
             return Err(Error::Elsewhere);
         }
-        if players
-            .iter()
-            .any(|&uuid| host.hub.player_logout_pending(uuid))
-        {
+        if players.iter().any(|&uuid| {
+            host.hub.player_logout_pending(uuid) || host.hub.source_frozen_handover(uuid).is_some()
+        }) {
             return Err(Error::LoggingIn);
         }
         if players
@@ -403,7 +402,7 @@ impl Game<'_> {
         let Some(host) = self.lan.as_ref() else {
             return Err(Error::NoServer);
         };
-        if host.hub.player_logout_pending(uuid) {
+        if host.hub.player_logout_pending(uuid) || host.hub.source_frozen_handover(uuid).is_some() {
             return Err(Error::LoggingIn);
         }
         if let Some(i) = host.hub.guests.iter().position(|g| g.uuid == uuid) {

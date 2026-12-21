@@ -1031,3 +1031,97 @@ fn level_clip_without_backend_is_stale_level() {
         Err(ClipError::StaleLevel)
     );
 }
+
+#[test]
+fn transfer_profile_callbacks_only_reach_the_selected_owner() {
+    struct Section(&'static str);
+    #[mod_api::__subscriptions]
+    impl Hooks for Section {
+        fn player_transfer_profile_capture(
+            &self,
+            _: &dyn ServerHost,
+            event: &mut PlayerTransferProfileCaptureEvent<'_>,
+        ) {
+            assert_eq!(self.0, "inventory");
+            assert_eq!(event.owner, 29);
+            assert!(event.reply.is_none());
+            *event.reply = Some(Ok(vec![5, 4]));
+        }
+
+        fn player_transfer_profile_stage(
+            &self,
+            _: &dyn ServerHost,
+            event: &mut PlayerTransferProfileStageEvent<'_>,
+        ) {
+            assert_eq!(self.0, "inventory");
+            assert_eq!(event.owner, 29);
+            assert_eq!(event.payload, &[5, 4]);
+            assert!(event.reply.is_none());
+            *event.reply = Some(Ok(event.candidate.clone()));
+        }
+    }
+
+    testing::with_dispatch(
+        vec![
+            ModEntry::new("unrelated", Box::new(Section("unrelated"))),
+            ModEntry::new("inventory", Box::new(Section("inventory"))),
+        ]
+        .into(),
+        || {
+            let host = FakeHost::new();
+            let id = Identifier::parse("inventory:bags").unwrap();
+            for mod_id in ["inventory", "missing"] {
+                let mut reply = None;
+                dispatch_player_transfer_profile_capture(
+                    &host,
+                    crate::__private::PlayerTransferProfileCaptureCall {
+                        mod_id,
+                        owner: 29,
+                        id: &id,
+                        schema: 1,
+                        reply: &mut reply,
+                    },
+                );
+                assert_eq!(reply, (mod_id == "inventory").then_some(Ok(vec![5, 4])));
+                let candidate = Compound::new();
+                let mut staged = None;
+                dispatch_player_transfer_profile_stage(
+                    &host,
+                    crate::__private::PlayerTransferProfileStageCall {
+                        mod_id,
+                        owner: 29,
+                        id: &id,
+                        schema: 1,
+                        payload: &[5, 4],
+                        candidate: &candidate,
+                        reply: &mut staged,
+                    },
+                );
+                assert_eq!(staged, (mod_id == "inventory").then_some(Ok(candidate)));
+            }
+        },
+    );
+}
+
+#[test]
+fn a_frozen_profile_and_stale_generation_cannot_reveal_payloads() {
+    use crate::prelude::PlayersServerHost;
+    let mut host = FakeHost::new();
+    let id = Identifier::parse("inventory:bags").unwrap();
+    host.transfer_profiles
+        .insert((19, id.clone()), (6, vec![1]));
+    assert_eq!(
+        host.player_transfer_profile_payload(19, &id, 6),
+        Ok(vec![1])
+    );
+    assert_eq!(
+        host.player_transfer_profile_payload(19, &id, 5),
+        Err(TransferProfileReadError::StaleGeneration),
+    );
+    host.frozen_player_handovers.insert(19, 11);
+    assert_eq!(host.player_frozen_handover(19), Some(11));
+    assert_eq!(
+        host.player_transfer_profile_payload(19, &id, 6),
+        Err(TransferProfileReadError::Transferring),
+    );
+}

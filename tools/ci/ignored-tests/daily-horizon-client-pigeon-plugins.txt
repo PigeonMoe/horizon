@@ -21,6 +21,13 @@ horizon-client game::creatures::borrowed_tick::mounted_move_tests::a_living_moun
 horizon-client game::creatures::frame_projectile_tests::a_normal_arrow_reports_only_real_damage_hanging_break_and_swept_portal_contact lib daily resources
 horizon-client game::creatures::mob_pearl_hook_tests::footwear_checks_current_gear_before_farmland_and_pearls_write lib daily resources
 horizon-client game::creatures::mob_pearl_hook_tests::gliding_impact_wears_the_real_head_slot_and_only_protects_that_glide lib daily resources
+horizon-client game::dedicated::transfer::paper::tests::paper_snapshot_prepares_then_stages_and_commits_with_an_exact_receipt lib daily resources
+horizon-client game::dedicated::transfer::resume_tests::reopened_current_owner_requires_trusted_resume_and_loads_latest_local_player lib daily resources
+horizon-client game::dedicated::transfer::tests::expected_transfer_profile_checks_current_connection_owner_and_schema lib daily resources
+horizon-client game::dedicated::transfer::tests::required_profiles_neither_stage_nor_acknowledge_a_profile_free_commit lib daily resources
+horizon-client game::dedicated::transfer::tests::staged_profiles_activate_only_with_the_durable_player_file lib daily resources
+horizon-client game::dedicated::transfer::tests::strict_arrival_receipts_survive_reopening_and_a_new_handover lib daily resources
+horizon-client game::dedicated::transfer_source::tests::source_dispatch_reserves_and_retires_only_the_captured_record lib daily resources
 horizon-client game::enchant_effects::frost_walker_tests::frost_walker_leaves_refused_source_water_and_places_the_neighbor lib daily resources
 horizon-client game::item_drop_state_tests::bonus_drops_observe_the_final_list_and_the_donkeys_original_chest lib daily resources
 horizon-client game::lan_actions::guest_body::tests::sprint_attempt::repeated_sprint_commands_are_admitted_in_order_before_state_changes lib daily resources
@@ -92,6 +99,7 @@ horizon-client game::native_living_refs::tests::item_break_snapshot_keeps_compon
 horizon-client game::native_menu_places::tests::a_backed_menu_commits_its_last_click_before_a_close_in_the_same_batch lib daily resources
 horizon-client game::native_menu_places::tests::a_backed_menu_moves_a_potion_with_an_implicit_effect_icon_from_the_hotbar lib daily resources
 horizon-client game::native_menu_places::tests::a_guest_block_click_opens_and_backs_a_mod_menu_in_one_turn lib daily resources
+horizon-client game::native_menu_places::tests::a_held_profile_backpack_stays_open_after_its_right_click_scope_ends lib daily resources
 horizon-client game::native_menu_places::tests::a_mod_slot_is_shared_by_two_views_and_refuses_a_stale_second_take lib daily resources
 horizon-client game::native_menu_places::tests::a_stock_client_menu_mirrors_a_block_inventory_and_protects_outputs lib daily resources
 horizon-client game::native_mob_refs::tests::a_sheep_wool_color_change_keeps_its_sheared_state_and_health lib daily resources
@@ -103,6 +111,8 @@ horizon-client game::native_player_break::tests::player_drop_observer_sees_the_a
 horizon-client game::native_player_break::tests::scripted_removal_obeys_break_protection_and_never_drops_vanilla_loot lib daily resources
 horizon-client game::native_player_death::tests::a_death_hook_keeps_exact_inventory_slots_without_copying_or_bypassing_vanishing lib daily resources
 horizon-client game::native_player_destroyed_block_tests::creative_drops_are_opt_in_and_read_the_removed_block_entity lib daily resources
+horizon-client game::native_player_inventory_tests::a_source_handover_freezes_mod_writes_until_the_matching_abort lib daily resources
+horizon-client game::native_player_persistent_data_tests::saved_flags_are_scoped_and_preserve_the_live_and_archived_donor_distinction lib daily resources
 horizon-client game::native_player_place_tests::a_device_write_checks_the_real_player_and_the_expected_block_before_changing_it lib daily resources
 horizon-client game::native_player_place_tests::device_breaking_checks_the_offline_owner_and_its_distinct_policy lib daily resources
 horizon-client game::native_player_place_tests::device_placement_can_authorize_an_offline_owner_without_writing lib daily resources

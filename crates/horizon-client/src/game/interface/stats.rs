@@ -32,7 +32,7 @@ struct PhantomTarget {
 }
 
 /// The value registry owned by each vanilla statistic type.
-fn stat_registry(ty: &str) -> Option<&'static str> {
+pub(super) fn stat_registry(ty: &str) -> Option<&'static str> {
     Some(match ty {
         "minecraft:mined" => "minecraft:block",
         "minecraft:crafted"

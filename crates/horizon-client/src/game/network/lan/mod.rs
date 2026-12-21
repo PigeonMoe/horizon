@@ -1884,7 +1884,12 @@ impl Game<'_> {
     /// `player_state.attachments` holds them only for the length of a turn, and a save runs
     /// outside one.
     pub(super) fn save_guest(&mut self, guest: &mut horizon_client::lan::guest::Guest) {
-        if !guest.participates_in_player_simulation() {
+        if !guest.participates_in_player_simulation()
+            || self
+                .lan
+                .as_ref()
+                .is_some_and(|host| host.hub.source_frozen_handover(guest.uuid).is_some())
+        {
             return;
         }
         // A proxy released this record to another server, which now owns saving it.
@@ -2147,7 +2152,11 @@ impl Game<'_> {
     /// live record, independently of the dirty entries sent to their client.
     pub(super) fn save_connected_guest_statistics(&self, host: &LanHost) {
         for guest in &host.hub.guests {
-            if !guest.placed || guest.released || !guest.participates_in_player_simulation() {
+            if !guest.placed
+                || guest.released
+                || !guest.participates_in_player_simulation()
+                || host.hub.source_frozen_handover(guest.uuid).is_some()
+            {
                 continue;
             }
             let Some(uuid) = self.records_uuid(host, guest.uuid) else {
@@ -2188,7 +2197,7 @@ impl Game<'_> {
     /// `PlayerAdvancements.load` and `ServerStatsCounter.parseLocal` of a
     /// network player who joined; every statistic goes out on the first
     /// request (`PlayerList.placeNewPlayer`'s `markAllDirty`).
-    fn load_guest_records(&mut self, conn: u32) {
+    pub(super) fn load_guest_records(&mut self, conn: u32) {
         let Some(host) = self.lan.as_ref() else {
             return;
         };
@@ -3627,16 +3636,20 @@ impl Game<'_> {
         let force = host.hub.config.force_game_mode;
         let root = self.world_root.clone();
         let levels = host.hub.config.levels;
+        let returning = host.hub.pending_profile_return(conn).is_some();
         let owner = host.owner.as_mut();
         let tick = host.hub.ticks;
         let (guests, provenance) = host.hub.provenance_parts();
         let Some((known, uuid, name)) = guests.update_connection(conn, |g| {
             // PlayerList.loadPlayerData: the owner gets the world's player file,
             // everyone else their own.
-            let known = match owner.filter(|o| o.uuid == g.uuid) {
-                Some(o) => playerdata::load_owner(g, &root, o.saved.take().as_deref(), &prototypes),
-                None => playerdata::load_disk(g, &root, &prototypes, provenance.is_some()),
-            };
+            let known = !returning
+                && match owner.filter(|o| o.uuid == g.uuid) {
+                    Some(o) => {
+                        playerdata::load_owner(g, &root, o.saved.take().as_deref(), &prototypes)
+                    }
+                    None => playerdata::load_disk(g, &root, &prototypes, provenance.is_some()),
+                };
             // ServerRecipeBook.loadUntrusted: recipes the manager does not have are dropped.
             g.recipe_book.recipes.retain(|r| recipe_index.contains(r));
             g.recipe_book
@@ -3661,7 +3674,9 @@ impl Game<'_> {
             return false;
         };
         self.initialize_server_player(uuid, conn);
-        self.native_player_load_from_file(uuid, &name, &playerdata::directory(&root));
+        if !returning {
+            self.native_player_load_from_file(uuid, &name, &playerdata::directory(&root));
+        }
         let Some(host) = self.lan.as_mut() else {
             return false;
         };
@@ -3762,12 +3777,27 @@ impl Game<'_> {
             }
         }
         self.finish_guest_joined(conn, entities, spawn);
-        !known
+        !known && !returning
     }
 
     /// A new player's feet and facing at the world spawn: false when the
     /// guest is already gone.
+    // A return starts with a held slot. Only use the canonical dimension for Login
+    // until the coordinator authorizes loading the rest of this connection's profile.
+    fn pending_return_level(&self, conn: u32) -> Option<String> {
+        let hub = &self.lan.as_ref()?.hub;
+        let authorization = hub.pending_profile_return(conn)?;
+        let (_, tag) = horizon_client::lan::source_handover::CurrentReturn::read_matching_player(
+            &self.world_root,
+            authorization,
+        )
+        .ok()??;
+        let dimension = playerdata::saved_player(tag).dimension;
+        hub.config.levels.has(&dimension).then_some(dimension)
+    }
+
     fn place_new_guest_at(&mut self, conn: u32, feet: [f64; 3]) -> bool {
+        let committed_level = self.pending_return_level(conn);
         let Some(host) = self.lan.as_mut() else {
             return false;
         };
@@ -3780,7 +3810,9 @@ impl Game<'_> {
                 g.head_yaw = g.yaw;
                 g.health = 20.0;
                 g.food = 20;
-                g.dimension = super::Dim::Overworld.id().into();
+                g.dimension = committed_level
+                    .unwrap_or_else(|| super::Dim::Overworld.id().to_owned())
+                    .into();
             })
             .is_some()
     }
@@ -3792,6 +3824,11 @@ impl Game<'_> {
     /// `resume_pending_spawns` calls this when their placement lands, so
     /// each announcement fires exactly once either way.
     fn announce_guest_joined(&mut self, conn: u32, renamed: Option<String>, first_join: bool) {
+        let first_join = first_join
+            && !self
+                .lan
+                .as_ref()
+                .is_some_and(|host| host.hub.pending_profile_return(conn).is_some());
         let Some((uuid, name, held, placed)) = self
             .lan
             .as_ref()
@@ -3927,6 +3964,10 @@ impl Game<'_> {
     /// The rest of `lan_guest_joined` once a new player's spawn is settled:
     /// mods may still move them, then they are placed in their level.
     fn finish_guest_joined(&mut self, conn: u32, entities: &[EntityState], spawn: [f64; 3]) {
+        let returning = self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.pending_profile_return(conn).is_some());
         let in_place = match self.lan.as_ref() {
             Some(host) => host.hub.config.dimension.clone(),
             None => return,
@@ -3947,7 +3988,9 @@ impl Game<'_> {
         }) else {
             return;
         };
-        self.load_guest_records(conn);
+        if !returning {
+            self.load_guest_records(conn);
+        }
         // Collect the recipient's recipe types and filter their command tree.
         self.prepare_recipe_join(conn);
         // A level that will not open, its generator gone with a mod, is one the
@@ -4004,7 +4047,9 @@ impl Game<'_> {
             log::error!("could not reopen {}: {e}", back.id());
         }
         // PrepareSpawnTask.Ready.spawn: the ender pearls their file holds, after placeNewPlayer.
-        self.load_and_spawn_ender_pearls(conn);
+        if !returning {
+            self.load_and_spawn_ender_pearls(conn);
+        }
     }
 
     /// `AsyncPlayerSpawnLocationEvent`: the mods may move a joining player, whose saved place is

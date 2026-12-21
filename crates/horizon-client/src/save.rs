@@ -5220,18 +5220,29 @@ pub fn try_read_dat_with_bytes(path: &Path) -> std::result::Result<(Vec<u8>, Tag
     // The stored size may exceed the decoded cap by gzip's overhead (see
     // `Limits::max_stored_bytes`); the decoded cap applies after inflation.
     let bytes = read_dat_bytes(path, Limits::saved().max_stored_bytes())?;
+    let tag = decode_dat(&bytes)?;
+    Ok((bytes, tag))
+}
+
+/// Decode the exact bytes read from an already-open save file. A transfer receipt
+/// must never validate a different file from the one that was inspected.
+pub fn decode_dat(bytes: &[u8]) -> std::result::Result<Tag, DatIssue> {
+    if bytes.len() > Limits::saved().max_stored_bytes() {
+        return Err(DatIssue::Unreadable(
+            "stored data exceeds the save limit".into(),
+        ));
+    }
     let inflated;
-    let raw: &[u8] = match Compression::Gzip.decode(&bytes, Limits::saved().max_bytes) {
+    let raw: &[u8] = match Compression::Gzip.decode(bytes, Limits::saved().max_bytes) {
         Ok(raw) => {
             inflated = raw;
             &inflated
         }
-        Err(_) => &bytes,
+        Err(_) => bytes,
     };
-    let tag = crate::recipe_book::read_saved(raw)
+    crate::recipe_book::read_saved(raw)
         .map(|(named, _)| named.tag)
-        .map_err(|e| DatIssue::Unreadable(e.to_string()))?;
-    Ok((bytes, tag))
+        .map_err(|e| DatIssue::Unreadable(e.to_string()))
 }
 /// `PlayerDataStorage.load`: a player file (`players/data/<uuid>.dat`), brought to the current
 /// version by `DataFixTypes.PLAYER.updateToCurrentVersion` as it is read. A world 26.3 has opened

@@ -102,6 +102,9 @@ impl Game<'_> {
         match self.player_handle_read(player) {
             None => Err(PlayerDataRefusal::Stale),
             Some(PlayerRead::Guest(g)) if g.dead => Err(PlayerDataRefusal::Dead),
+            Some(_) if self.player_frozen_handover(player.uuid()).is_some() => {
+                Err(PlayerDataRefusal::Transferring)
+            }
             Some(_) => Ok(()),
         }
     }

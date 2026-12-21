@@ -48,7 +48,7 @@ pub use players::{FakePlayer, FakePlayers};
 pub use registries::FakeRegistries;
 pub use services::{FakeCommands, FakeMessages};
 
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use crate::item::transaction::{Transaction, TransactionSeal};
 use crate::runtime::Installed;
@@ -213,6 +213,14 @@ pub struct FakeHost {
     pub registries: FakeRegistries,
     /// The players online.
     pub players: FakePlayers,
+    /// Source hand-overs that currently freeze a player's state.
+    pub frozen_player_handovers: BTreeMap<u128, u128>,
+    /// Section versions the coordinator expects on this player's connection.
+    pub expected_transfer_profiles: BTreeMap<(u128, crate::Identifier), u32>,
+    /// Committed owner profiles keyed by owner and namespaced section ID.
+    pub transfer_profiles: BTreeMap<(u128, crate::Identifier), (u128, Vec<u8>)>,
+    /// Refusals the active profile store reports before exposing an owner's state.
+    pub transfer_profile_refusals: BTreeMap<u128, crate::TransferProfileReadError>,
     /// The one level.
     pub level: FakeLevel,
     /// The command service.
@@ -350,6 +358,50 @@ impl crate::prelude::EntitiesHost for FakeHost {
 impl crate::prelude::PlayersHost for FakeHost {
     fn player(&self, uuid: u128) -> Option<PlayerRef> {
         self.players.handle(uuid)
+    }
+}
+
+impl crate::prelude::PlayersServerHost for FakeHost {
+    fn player_frozen_handover(&self, owner: u128) -> Option<u128> {
+        self.frozen_player_handovers.get(&owner).copied()
+    }
+
+    fn player_expects_transfer_profile(
+        &self,
+        owner: u128,
+        id: &crate::Identifier,
+        schema: u32,
+    ) -> bool {
+        self.expected_transfer_profiles.get(&(owner, id.clone())) == Some(&schema)
+    }
+
+    fn player_transfer_profile_generation(
+        &self,
+        owner: u128,
+        id: &crate::Identifier,
+    ) -> Result<Option<u128>, crate::TransferProfileReadError> {
+        if self.frozen_player_handovers.contains_key(&owner) {
+            return Err(crate::TransferProfileReadError::Transferring);
+        }
+        if let Some(error) = self.transfer_profile_refusals.get(&owner) {
+            return Err(*error);
+        }
+        Ok(self
+            .transfer_profiles
+            .get(&(owner, id.clone()))
+            .map(|entry| entry.0))
+    }
+
+    fn player_transfer_profile_payload(
+        &self,
+        owner: u128,
+        id: &crate::Identifier,
+        generation: u128,
+    ) -> Result<Vec<u8>, crate::TransferProfileReadError> {
+        if self.player_transfer_profile_generation(owner, id)? != Some(generation) {
+            return Err(crate::TransferProfileReadError::StaleGeneration);
+        }
+        Ok(self.transfer_profiles[&(owner, id.clone())].1.clone())
     }
 }
 impl crate::prelude::ItemsHost for FakeHost {
@@ -517,7 +569,7 @@ impl crate::prelude::ServicesServerHost for FakeHost {
         &self.players
     }
 }
-crate::impl_server_host_areas!(FakeHost, except(config, mod_state, services));
+crate::impl_server_host_areas!(FakeHost, except(config, mod_state, services, players));
 impl ClientHost for FakeHost {}
 crate::impl_client_host_areas!(FakeHost);
 
@@ -997,6 +1049,9 @@ impl crate::prelude::PlayersBackendMut for FakeHost {
         let owner = player.uuid();
         if self.players.handle(owner) != Some(player) {
             return Err(crate::PlayerDataRefusal::Stale);
+        }
+        if self.frozen_player_handovers.contains_key(&owner) {
+            return Err(crate::PlayerDataRefusal::Transferring);
         }
         self.players
             .get_mut(owner)

@@ -209,6 +209,45 @@ fn confirmation(
 }
 
 #[test]
+fn profile_confirmation_never_enters_the_ordinary_batch_writer() {
+    use horizon_gameplay::lan::arrival_writes::Batch;
+    let (mut hub, _near, _far) = test_hub("profile batch", vec![], None);
+    hub.guests.update_all(|guest| {
+        guest.placed = false;
+        guest.held = true;
+        guest.imported = true;
+        guest.arrival_handover = Some(guest.uuid + 100);
+    });
+    for settings in [
+        arrivals::Settings {
+            backend_id: Some("west".to_owned()),
+            ..Default::default()
+        },
+        arrivals::Settings {
+            required_profiles: [(
+                horizon_core::identifier::Identifier::parse_namespaced("slimefun:profile").unwrap(),
+                1,
+            )]
+            .into(),
+            ..Default::default()
+        },
+    ] {
+        hub.transfers = Some(arrivals::Transfers::new(settings));
+        let (first, _first_reply) = confirmation(1);
+        let mut next = None;
+        let original = first.line.clone();
+        let refused = Batch::take(&hub, first, &mut next, || {
+            panic!("must not drain the next request")
+        })
+        .err()
+        .expect("profile saves require the coordinator");
+        assert_eq!(refused.line, original);
+        assert!(next.is_none());
+        assert!(hub.guests.iter().all(|guest| guest.held && !guest.placed));
+    }
+}
+
+#[test]
 fn a_failed_batch_member_stays_held_and_its_queued_retry_follows_the_write() {
     use horizon_gameplay::lan::arrival_writes::Batch;
 

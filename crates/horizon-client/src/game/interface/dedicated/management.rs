@@ -1109,6 +1109,7 @@ mod tests {
                 lists,
                 virtual_operator: Default::default(),
                 console,
+                paper_activation: None,
                 empty_ticks: 0,
                 empty_since: None,
                 given_back: 0,

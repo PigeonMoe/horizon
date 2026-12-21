@@ -28,6 +28,55 @@ pub trait PlayersHost {
 /// The server host's methods of the `players` area, implemented by the game and reached through [`ServerHost`].
 #[horizon_mod_api_macros::host_area]
 pub trait PlayersServerHost {
+    /// The current source hand-over id. A durable source fence remains even
+    /// when the owner is offline. A held arrival has no source hand-over.
+    /// Check this before writing owner-keyed data on someone else's behalf,
+    /// for example in an open menu for a borrowed backpack.
+    #[access(WorldOnly)]
+    fn player_frozen_handover(&self, owner: u128) -> Option<u128>;
+
+    /// Whether this real connection was expected by the transfer coordinator and
+    /// this backend requires the calling mod's exact section and schema. Available
+    /// during `player_login`, before placement. This does not authorize interaction:
+    /// the player must still be placed and the new generation committed.
+    #[access(WorldOnly)]
+    fn player_expects_transfer_profile(&self, owner: u128, id: &Identifier, schema: u32) -> bool;
+
+    /// The committed generation of the calling mod's profile section, for a live
+    /// or offline owner in this world. `Ok(None)` means there is no committed
+    /// section. An unreadable, held, frozen or released owner reports an error.
+    #[access(WorldOnly)]
+    fn player_transfer_profile_generation(
+        &self,
+        owner: u128,
+        id: &Identifier,
+    ) -> Result<Option<u128>, TransferProfileReadError>;
+
+    /// Read the calling mod's immutable payload for the supplied active owner
+    /// generation. The server rechecks the generation and verifies the bytes.
+    #[access(WorldOnly)]
+    fn player_transfer_profile_payload(
+        &self,
+        owner: u128,
+        id: &Identifier,
+        generation: u128,
+    ) -> Result<Vec<u8>, TransferProfileReadError>;
+
+    /// Side: server. Select which of the requested `PlayerPersisted` byte
+    /// flags are exactly 1. Every key must belong to the calling package's
+    /// namespace. The returned keys follow the request order.
+    /// An admitted online player's live values win. Otherwise the world's
+    /// own UUID-keyed player file is read, including the regular `.dat_old`
+    /// fallback. No player data beyond the matching keys is returned or written.
+    /// `Ok(None)` means no saved player, while a valid empty selection is
+    /// `Ok(Some(vec![]))`. A malformed or unreadable record reports `Corrupt`.
+    #[access(WorldOnly)]
+    fn player_saved_true_flags(
+        &self,
+        uuid: u128,
+        keys: &[Identifier],
+    ) -> Result<Option<Vec<Identifier>>, PlayerFlagReadError>;
+
     /// Side: server.
     /// Create or retrieve a connectionless player for the level currently in place.
     #[access(WorldOnly)]

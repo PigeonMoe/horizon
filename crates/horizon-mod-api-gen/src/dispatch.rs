@@ -899,12 +899,14 @@ pub(super) fn emit<'a>(
         };
         // A trait mod's call is marked with the mod for a panic to name.
         let each = match &hook.owner {
-            // An answered replace hook asks only the mod the `owner` argument names: the other
+            // An owned hook asks only the mod the `owner` argument names: the other
             // mods are not called, so they never see the event's arguments.
             Some(owner) if answered => {
                 format!("super::entered_owned_with_id(HookId::{hook_id}, \"{name}\", {owner})")
             }
-            Some(owner) => format!("super::entered_owned(HookId::{hook_id}, \"{name}\", {owner})"),
+            Some(owner) => format!(
+                "super::entered_owned_with_id(HookId::{hook_id}, \"{name}\", {owner}).map(|(_, hooks)| hooks)"
+            ),
             None if answered || hook.collect_validator.is_some() => {
                 format!("super::entered_with_id(HookId::{hook_id}, \"{name}\")")
             }
