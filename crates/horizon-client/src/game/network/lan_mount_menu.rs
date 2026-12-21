@@ -51,8 +51,24 @@ impl Game<'_> {
         let Some(index) = self.mobs.iter().position(|m| m.id == mob) else {
             return false;
         };
-        let columns = super::mount_menu::mount_columns(&self.mobs[index]);
-        if !self.guest_may_open(conn, "minecraft:horse_inventory", None, false) {
+        // OPEN_INVENTORY while riding bypasses the entity interaction hook.
+        // Check the mount's block, even when the rider is across a claim boundary.
+        let target = |m: &horizon_client::mobs::Mob| {
+            (
+                m.id,
+                m.join,
+                m.position.components().map(|axis| axis.floor() as i32),
+                super::mount_menu::mount_columns(m),
+            )
+        };
+        let before = target(&self.mobs[index]);
+        let (_, _, pos, columns) = before;
+        if !self.guest_may_open(conn, "minecraft:horse_inventory", Some(pos), false)
+            || !self
+                .mobs
+                .get(index)
+                .is_some_and(|m| m.alive() && !m.removed && target(m) == before)
+        {
             return false;
         }
         // ServerPlayer.openMenu closes the menu that was open.
@@ -326,6 +342,60 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "daily"]
+    fn mount_inventory_open_checks_the_mount_position_before_replacing_a_menu() {
+        use horizon_client::mobs::Mob;
+        use horizon_core::geometry::Vec3;
+        use mod_api::{ContainerOpenedEvent, Flow, Hooks, ModEntry, Mods, ServerHost};
+        use std::sync::{Arc, Mutex};
+
+        struct Guard(Arc<Mutex<Vec<[i32; 3]>>>);
+
+        #[mod_api::__subscriptions]
+        impl Hooks for Guard {
+            fn container_opened(
+                &self,
+                _: &mut dyn ServerHost,
+                event: &mut ContainerOpenedEvent<'_>,
+            ) -> Flow {
+                assert_eq!(event.kind, "minecraft:horse_inventory");
+                let pos = event.pos.expect("the mount inventory has a world location");
+                self.0.lock().unwrap().push(pos);
+                if pos[0] < 0 {
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                }
+            }
+        }
+
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let mods: Mods = vec![ModEntry::new(
+            "mount-area-guard",
+            Box::new(Guard(heard.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            super::super::native_guest_turn_tests::with_guests(|game| {
+                let kind = game.res.mob_types().get("minecraft:horse").unwrap().clone();
+                for (id, x) in [(39, 0.25), (40, -0.25)] {
+                    let mut mob = Mob::new(id, kind.clone(), Vec3::new(x, 64.0, 6.0), 0.0);
+                    mob.extra.tame = true;
+                    game.mobs.push(mob);
+                }
+                assert!(game.lan_open_mount(12, 39));
+                assert!(!game.lan_open_mount(12, 40));
+                let open = game.lan.as_ref().unwrap().play[&12]
+                    .mount_window
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(open.mob, 39);
+                assert_eq!(*heard.lock().unwrap(), [[0, 64, 6], [-1, 64, 6]]);
+            });
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn provenance_quarantine_external_mount_throw_resends_an_unchanged_window() {

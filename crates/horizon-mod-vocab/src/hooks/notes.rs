@@ -68,8 +68,8 @@ For mods that run where the world is simulated: a dedicated server, a LAN host, 
   vehicles nobody ever rode are not covered. It only hears and costs one position compare a tick for each watched vehicle.
 - **`container_opened(player, name, kind, pos, cancel)`**: a player is about to open one of the game's own menus
   (a chest, furnace, crafting table, villager, anvil, lectern, a horse's inventory...). `kind` is the menu type
-  (`minecraft:generic_9x3`, `minecraft:merchant`...), `pos` the block it belongs to, none for a villager, a mount or a
-  vehicle's chest. Heard after the checks that refuse the menu (a locked chest), before the open menu closes. Set
+  (`minecraft:generic_9x3`, `minecraft:merchant`...), `pos` the block it belongs to, or the mount's block position. Villager and
+  vehicle-chest menus have no position. Heard after the checks that refuse the menu (a locked chest), before the open menu closes. Set
   `cancel` and nothing opens. The player's state is swapped in, so `host.players().acting_player`, `PlayerRef::tell` and the item
   helpers reach them. Menus a mod opens (`native_open_menu`) are not heard.
 - **`creative_slot(player, name, slot, item, count, cancel)`**: a creative-mode player sets a slot from the creative

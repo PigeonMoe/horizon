@@ -11,9 +11,9 @@ use horizon_core::{
     position::{BlockPos, ChunkPos},
 };
 use mod_api::{
-    EntityRef, ExplodeError, ExplosionCalculator, ExplosionDetonateEvent, ExplosionInteraction,
-    ExplosionSettings, ExplosionStartEvent, Flow, Hooks, LevelRandomHost, LivingDamagePostEvent,
-    LivingDeathEvent, ModEntry, ServerHost,
+    EntityRef, ExplodeError, ExplosionBlocksEvent, ExplosionCalculator, ExplosionDetonateEvent,
+    ExplosionInteraction, ExplosionSettings, ExplosionStartEvent, Flow, Hooks, LevelRandomHost,
+    LivingDamagePostEvent, LivingDeathEvent, ModEntry, ServerHost,
     wire::{Reader, Writer},
 };
 use std::sync::{Arc, Mutex};
@@ -191,6 +191,90 @@ fn mob(game: &mut Game<'_>, id: u32, kind: &str, at: Vec3, health: f32) {
     game.mobs.push(mob);
 }
 
+#[derive(Default)]
+struct TerrainEvents {
+    damaged: Vec<i64>,
+    blocks: Vec<[i32; 3]>,
+    origin: Option<[i32; 3]>,
+    source: String,
+}
+
+struct ProtectTerrain(Arc<Mutex<TerrainEvents>>);
+
+#[mod_api::__subscriptions]
+impl Hooks for ProtectTerrain {
+    fn living_damage_post(
+        &self,
+        _: &mut dyn LevelRandomHost,
+        event: &mut LivingDamagePostEvent<'_>,
+    ) {
+        self.0.lock().unwrap().damaged.push(i64::from(event.entity));
+    }
+
+    fn explosion_blocks(
+        &self,
+        _: &mut dyn ServerHost,
+        event: &mut ExplosionBlocksEvent<'_>,
+    ) -> Flow {
+        let mut heard = self.0.lock().unwrap();
+        assert!(heard.damaged.contains(&41));
+        assert!(!event.blocks.is_empty());
+        assert!(event.blocks.iter().all(|block| block[1] == 79));
+        assert!(event.local_second < 24 * 60 * 60);
+        assert!(event.entity_source);
+        assert_eq!(event.dimension, "minecraft:overworld");
+        heard.blocks = std::mem::take(event.blocks);
+        heard.origin = Some(event.origin);
+        heard.source = event.source_id.to_owned();
+        Flow::Cancel
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn explosion_block_cancellation_leaves_damage_intact_and_names_the_direct_source() {
+    crate::game::in_own_process(
+        "game::native_explosions_tests::explosion_block_cancellation_leaves_damage_intact_and_names_the_direct_source",
+        || {
+            run_on_guest_stack(|| {
+                crate::entry::install_client_hooks();
+                let events = Arc::new(Mutex::new(TerrainEvents::default()));
+                let mods = vec![ModEntry::new(
+                    "protect-terrain",
+                    Box::new(ProtectTerrain(events.clone())),
+                )];
+                mod_platform::testing::with_mods(mods.into(), || {
+                    with_game(|game| {
+                        floor(game);
+                        mob(
+                            game,
+                            42,
+                            "minecraft:creeper",
+                            Vec3::new(10.5, 80.0, 10.5),
+                            20.0,
+                        );
+                        mob(
+                            game,
+                            41,
+                            "minecraft:zombie",
+                            Vec3::new(7.0, 80.0, 4.5),
+                            20.0,
+                        );
+                        let mut blast = Blast::at([4.5, 80.0, 4.5], 3.0);
+                        blast.source = game.entity(42);
+                        assert!(blast.source.is_some());
+                        explode(game, Via::Native, blast, Ok(()));
+                        assert_eq!(stone(game), 256);
+                    });
+                });
+                let heard = events.lock().unwrap();
+                assert_eq!(heard.origin, Some([10, 80, 10]));
+                assert_eq!(heard.source, "minecraft:creeper");
+            })
+        },
+    );
+}
+
 /// What `living_death` heard: the dying entity, the damage type and the causing entity.
 type Deaths = Arc<Mutex<Vec<(u32, String, i32)>>>;
 struct Deathwatch(Deaths);
@@ -293,6 +377,88 @@ fn player_lit_tnt_as_the_source_credits_the_player_with_the_kill() {
         |game| tnt(game, Some(Who::Player)),
         (11, "minecraft:player_explosion", true),
     );
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_mob_blast_checks_claim_protection_only_after_the_hurt_cooldown() {
+    use crate::game::{entity::damage_level_of, native_guest_turn_tests::with_guests};
+    use horizon_client::mobs::{Damage, DamageKind};
+
+    struct ProtectPig(Arc<Mutex<Vec<u128>>>);
+
+    #[mod_api::__subscriptions]
+    impl Hooks for ProtectPig {
+        fn entity_damage_target_pre(
+            &self,
+            _: &mut dyn LevelRandomHost,
+            event: &mut mod_api::EntityDamageTargetPreEvent<'_>,
+        ) -> Flow {
+            if event.target_kind != "minecraft:pig" {
+                return Flow::Continue;
+            }
+            assert!(event.alive_kind);
+            let player = event.player.expect("the TNT is owned by a guest");
+            self.0.lock().unwrap().push(player.uuid);
+            Flow::Cancel
+        }
+    }
+
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let mods = vec![ModEntry::new(
+        "protect-pig",
+        Box::new(ProtectPig(heard.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_guests(|game| {
+            floor(game);
+            game.next_entity = 100;
+            mob(game, 41, "minecraft:pig", Vec3::new(6.0, 80.0, 4.5), 10.0);
+            let pig = &mut game.mobs[0];
+            assert!(pig.damage(damage_level_of!(game), 4.0, Damage::of(DamageKind::Generic)));
+            assert_eq!(
+                (pig.health, pig.last_hurt, pig.invulnerable),
+                (6.0, 4.0, 20)
+            );
+            pig.velocity = Vec3::ZERO;
+
+            game.add_primed_tnt(
+                BlockPos::new(4, 80, 4),
+                0.0,
+                80,
+                Some(Who::Player),
+                Some(12),
+            );
+            let source = game.entity(game.tnts.last().unwrap().id).unwrap();
+            let blast = |radius| Blast {
+                source: Some(source),
+                interaction: ExplosionInteraction::None,
+                ..Blast::at([4.5, 80.0, 4.5], radius)
+            };
+
+            // This blast reaches the pig, but adds no damage to the prior hit.
+            explode(game, Via::Native, blast(1.0), Ok(()));
+            let pig = &game.mobs[0];
+            assert!(heard.lock().unwrap().is_empty());
+            assert_eq!(
+                (pig.health, pig.last_hurt, pig.invulnerable),
+                (6.0, 4.0, 20)
+            );
+            let pushed = pig.velocity;
+            assert!(pushed.x > 0.0);
+
+            // The stronger hit reaches protection. Its veto stops both damage and blast push.
+            explode(game, Via::Native, blast(4.0), Ok(()));
+            let pig = &game.mobs[0];
+            assert_eq!(*heard.lock().unwrap(), [12]);
+            assert_eq!(
+                (pig.health, pig.last_hurt, pig.invulnerable),
+                (6.0, 4.0, 20)
+            );
+            assert_eq!(pig.velocity, pushed);
+        });
+    });
 }
 
 #[test]
@@ -467,6 +633,260 @@ fn a_blast_that_keeps_blocks_still_lights_fire() {
                 assert_eq!(stone(game), 256, "{via:?}");
             });
         }
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_blast_checks_individual_ignitions_and_the_direct_player() {
+    use mod_api::{BlockIgniteEvent, LevelDimension, LevelHost, PlayerBlockIgnitePreEvent};
+
+    type Ignitions = Vec<([i32; 3], Option<u128>)>;
+    struct ProtectFire {
+        ignitions: Arc<Mutex<Ignitions>>,
+        player_ignitions: Arc<Mutex<Vec<[i32; 3]>>>,
+    }
+
+    #[mod_api::__subscriptions]
+    impl Hooks for ProtectFire {
+        fn block_ignite(&self, _: &dyn LevelHost, event: &mut BlockIgniteEvent<'_>) -> Flow {
+            assert!(matches!(event.dimension, LevelDimension::Overworld));
+            assert_eq!(event.cause, "explosion");
+            let pos = [event.pos.x, event.pos.y, event.pos.z];
+            self.ignitions.lock().unwrap().push((pos, event.player));
+            if pos[0] < 8 {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            }
+        }
+
+        fn player_block_ignite_pre(
+            &self,
+            _: &dyn LevelHost,
+            event: &mut PlayerBlockIgnitePreEvent<'_>,
+        ) -> Flow {
+            let pos = [event.pos.x, event.pos.y, event.pos.z];
+            assert!(
+                pos[0] >= 8,
+                "the earlier veto already refused this ignition"
+            );
+            assert_eq!(event.cause, "explosion");
+            assert_eq!(event.player, 177);
+            assert_eq!(event.name, "Igniter");
+            assert_eq!(event.permission_level, 1);
+            self.player_ignitions.lock().unwrap().push(pos);
+            if pos[2] < 8 {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            }
+        }
+    }
+
+    run_on_guest_stack(|| {
+        const PLAYER_ID: u32 = 55;
+        const PLAYER_UUID: u128 = 177;
+        for direct in [false, true] {
+            let ignitions = Arc::new(Mutex::new(Vec::new()));
+            let player_ignitions = Arc::new(Mutex::new(Vec::new()));
+            let mods = vec![ModEntry::new(
+                "protect-fire",
+                Box::new(ProtectFire {
+                    ignitions: ignitions.clone(),
+                    player_ignitions: player_ignitions.clone(),
+                }),
+            )]
+            .into();
+            mod_platform::testing::with_mods(mods, || {
+                with_game(|game| {
+                    floor(game);
+                    game.player =
+                        Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 104.0, 0.5)).unwrap());
+                    bind_local_player(game, PLAYER_ID, PLAYER_UUID);
+                    game.lan_acting_name = Some("Igniter".into());
+                    game.lan_acting_permission = Some(1);
+                    let blast = Blast {
+                        source: direct.then(|| game.entity(PLAYER_ID).unwrap()),
+                        fire: true,
+                        interaction: ExplosionInteraction::None,
+                        ..Blast::at([8.5, 80.5, 8.5], 4.0)
+                    };
+                    explode(game, Via::Native, blast, Ok(()));
+                    let heard = ignitions.lock().unwrap();
+                    assert!(heard.iter().any(|(pos, _)| pos[0] < 8));
+                    assert!(heard.iter().any(|(pos, _)| pos[0] >= 8));
+                    assert!(
+                        heard
+                            .iter()
+                            .all(|(_, player)| *player == direct.then_some(PLAYER_UUID))
+                    );
+                    for (pos, _) in heard.iter() {
+                        let expected = if pos[0] < 8 || (direct && pos[2] < 8) {
+                            "minecraft:air"
+                        } else {
+                            "minecraft:fire"
+                        };
+                        assert_eq!(name(game, *pos), expected, "{pos:?}");
+                    }
+                    let attributed = player_ignitions.lock().unwrap();
+                    assert_eq!(attributed.is_empty(), !direct);
+                    if direct {
+                        assert!(attributed.iter().any(|pos| pos[2] < 8));
+                        assert!(attributed.iter().any(|pos| pos[2] >= 8));
+                    }
+                    assert_eq!(stone(game), 256);
+                });
+            });
+        }
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn player_fire_starters_respect_ignition_veto_and_keep_paper_item_cost() {
+    use crate::game::native_guest_turn_tests::with_guests;
+    use crate::game::{Hand, Hit};
+    use horizon_client::items::ItemStack;
+    use mod_api::{LevelHost, PlayerBlockIgnitePreEvent};
+
+    struct ProtectFire(Arc<Mutex<Vec<(String, BlockPos)>>>);
+
+    #[mod_api::__subscriptions]
+    impl Hooks for ProtectFire {
+        fn player_block_ignite_pre(
+            &self,
+            _: &dyn LevelHost,
+            event: &mut PlayerBlockIgnitePreEvent<'_>,
+        ) -> Flow {
+            assert_eq!(event.name, "guest12");
+            assert_eq!(event.permission_level, 2);
+            self.0
+                .lock()
+                .unwrap()
+                .push((event.cause.to_owned(), event.pos));
+            if event.pos.x == 3 {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            }
+        }
+    }
+
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let mods = vec![ModEntry::new(
+        "protect-fire",
+        Box::new(ProtectFire(heard.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_guests(|game| {
+            game.build_registries();
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            let air = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:air")
+                .unwrap();
+            for (item, cause, initial_count) in [
+                ("minecraft:flint_and_steel", "flint_and_steel", 1),
+                ("minecraft:fire_charge", "fireball", 2),
+            ] {
+                for (x, expected) in [(3, "minecraft:air"), (4, "minecraft:fire")] {
+                    game.world.set(x, 64, 4, stone).unwrap();
+                    game.world.set(x, 65, 4, air).unwrap();
+                    game.lan
+                        .as_mut()
+                        .unwrap()
+                        .hub
+                        .update_guest(12, |guest| {
+                            guest.inventory[guest.selected] =
+                                Some(ItemStack::new(item, initial_count));
+                            guest.permission = 2;
+                        })
+                        .unwrap();
+                    let guest = game.guest_index(12).unwrap();
+                    let hit = Hit {
+                        pos: [x, 64, 4],
+                        face: [0, 1, 0],
+                        point: [f64::from(x) + 0.5, 65.0, 4.5],
+                        inside: false,
+                    };
+                    assert!(game.guest_use_item_on(12, guest, hit, Hand::Main).is_ok());
+                    assert_eq!(name(game, [x, 65, 4]), expected);
+                    let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                    let remaining = guest.inventory[guest.selected].as_ref().unwrap();
+                    assert_eq!(remaining.count, 1);
+                    assert_eq!(remaining.damage, u32::from(initial_count == 1));
+                    assert_eq!(
+                        heard.lock().unwrap().last(),
+                        Some(&(cause.to_owned(), BlockPos::new(x, 65, 4)))
+                    );
+                }
+            }
+        });
+    });
+    assert_eq!(heard.lock().unwrap().len(), 4);
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_small_fireball_checks_fire_protection_without_inheriting_its_shooter() {
+    use horizon_client::projectiles::{Hit, Projectile, ProjectileKind};
+    use mod_api::{BlockIgniteEvent, LevelDimension, LevelHost};
+
+    struct ProtectFire;
+
+    #[mod_api::__subscriptions]
+    impl Hooks for ProtectFire {
+        fn block_ignite(&self, _: &dyn LevelHost, event: &mut BlockIgniteEvent<'_>) -> Flow {
+            assert!(matches!(event.dimension, LevelDimension::Overworld));
+            assert_eq!(event.cause, "fireball");
+            assert_eq!(event.player, None);
+            assert_eq!(event.pos.y, 80);
+            if event.pos.x < 8 {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            }
+        }
+    }
+
+    let mods = vec![ModEntry::new("protect-fireball", Box::new(ProtectFire))].into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            floor(game);
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 104.0, 0.5)).unwrap());
+            bind_local_player(game, 55, 177);
+            for (x, expected) in [(2, "minecraft:air"), (10, "minecraft:fire")] {
+                let pos = Vec3::new(f64::from(x) + 0.5, 80.0, 2.5);
+                let shot = Projectile::fireball(
+                    ProjectileKind::SmallFireball,
+                    pos,
+                    Some(Who::Player),
+                    [0.0, -1.0, 0.0],
+                );
+                game.projectile_hit(
+                    &shot,
+                    Hit::Block {
+                        pos: [x, 79, 2],
+                        face: [0, 1, 0],
+                        at: pos,
+                    },
+                )
+                .unwrap();
+                assert_eq!(name(game, [x, 80, 2]), expected);
+            }
+        });
     });
 }
 

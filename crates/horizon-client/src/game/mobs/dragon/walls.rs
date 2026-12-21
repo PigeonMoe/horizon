@@ -17,6 +17,7 @@ impl Game<'_> {
         };
         let griefing = self.can_entity_grief(Some(d.id));
         let boxes = [d.part_box(0), d.part_box(1), d.part_box(2)];
+        let center = [d.position.x, d.position.y, d.position.z];
         let dragon_id = d.id;
         let tags = &self.items().block_tags;
         let transparent = tags
@@ -72,9 +73,26 @@ impl Game<'_> {
                 in_wall |= is_immune;
                 !is_immune
             });
-            let broke = !removed.is_empty();
-            for (p, _) in removed {
-                let _ = self.level_set(p, air);
+            if removed.is_empty() {
+                continue;
+            }
+            // One event per occupied part. The veto leaves vanilla's in-wall result alone.
+            let mut blocks: Vec<_> = removed.into_iter().map(|(pos, _)| pos).collect();
+            if self.native_authoritative()
+                && mod_api::__private::listened(mod_api::HookId::ExplosionDetonate)
+            {
+                self.filter_explosion_targets(center, None, &mut blocks);
+            }
+            if self.dispatch_explosion_block_list(
+                center,
+                Some(("minecraft:ender_dragon", center)),
+                &mut blocks,
+            ) {
+                continue;
+            }
+            let broke = !blocks.is_empty();
+            for pos in blocks {
+                let _ = self.level_set(pos, air);
             }
             if broke {
                 // `levelEvent(2008, randomPos, 0)`: a random block of this

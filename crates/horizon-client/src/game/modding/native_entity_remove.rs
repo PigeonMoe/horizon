@@ -156,7 +156,8 @@ impl Game<'_> {
                 .map(|e| e.id.trim_start_matches("minecraft:"))
                 .collect();
             let (bounds, mut random) = (m.bounds(), m.random.clone());
-            self.effects_on_death(&names, bounds, false, Some(id), Some(&mut random));
+            let kind = super::native_hooks::mob_kind(m);
+            self.effects_on_death(&names, bounds, false, Some((id, &kind)), Some(&mut random));
             if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
                 m.random = random;
             }

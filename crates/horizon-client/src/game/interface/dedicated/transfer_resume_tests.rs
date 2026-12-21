@@ -61,7 +61,8 @@ pub(super) fn forwarded_login(port: u16, complete: bool) -> Result<Connection, S
     forwarded.uuid(OWNER);
     forwarded.string(NAME);
     forwarded.varint(0);
-    loop {
+    let mut threshold = None;
+    let options = loop {
         let (id, body) = client.recv().unwrap();
         match login::Clientbound::decode(id, &body).unwrap() {
             login::Clientbound::CustomQuery(query) => client
@@ -74,20 +75,25 @@ pub(super) fn forwarded_login(port: u16, complete: bool) -> Result<Connection, S
                 )
                 .unwrap(),
             login::Clientbound::SetupCompression(packet) => {
-                client.set_compression(packet.threshold)
+                threshold = Some(packet.threshold);
             }
             login::Clientbound::LoginFinished(packet) => {
                 assert!(complete, "an ordinary login reached configuration");
                 assert_eq!(packet.profile.uuid, OWNER);
-                break;
+                break packet.options;
             }
             login::Clientbound::Disconnect(reason) => return Err(reason.reason_json),
             _ => panic!("unexpected resume login packet"),
         }
-    }
-    client
-        .send(&login::Serverbound::LoginAcknowledged(Empty).encode())
-        .unwrap();
+    };
+    horizon_protocol::login_client::apply_connection_options(
+        &mut client,
+        options,
+        threshold,
+        None,
+        &login::Serverbound::LoginAcknowledged(Empty).encode(),
+    )
+    .unwrap();
     loop {
         let (id, body) = client.recv().unwrap();
         match cfg::Clientbound::decode(id, &body).unwrap() {

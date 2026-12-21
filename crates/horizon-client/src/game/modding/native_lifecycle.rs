@@ -603,7 +603,8 @@ impl Game<'_> {
         topics: &[&str],
         payloads_json: &[&str],
     ) -> bool {
-        if !(1..=MOD_EVENT_TICK_BUDGET).contains(&topics.len())
+        if topics.is_empty()
+            || topics.len() > MOD_EVENT_TICK_BUDGET
             || topics.len() != payloads_json.len()
             || !topics
                 .iter()

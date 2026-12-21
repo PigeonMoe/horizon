@@ -100,7 +100,7 @@ impl Game<'_> {
         delay: i32,
         owner_uuid: Option<[i32; 4]>,
     ) {
-        let owner = owner_uuid.and_then(|u| self.mob_by_uuid(u)).unwrap_or(0);
+        let owner = owner_uuid.and_then(|u| self.fangs_owner_id(u)).unwrap_or(0);
         self.insert_fangs(id, at, yaw, delay, owner);
         if let Some(i) = self.fangs.list.iter().position(|f| f.id == id) {
             self.fangs.list.update(i, |f| f.owner_uuid = owner_uuid);
@@ -124,16 +124,43 @@ impl Game<'_> {
             _ => None,
         }
     }
+    fn fangs_owner_id(&self, uuid: [i32; 4]) -> Option<u32> {
+        let as_u128 = horizon_client::lan::playerdata::ints_uuid(uuid);
+        let active = self
+            .lan_acting_uuid
+            .map(horizon_client::lan::playerdata::uuid_ints)
+            .or_else(|| {
+                self.lan_acting
+                    .is_none()
+                    .then_some(self.level.player_uuid)
+                    .flatten()
+            });
+        if let Some(player) = self.player.as_ref()
+            && active == Some(uuid)
+        {
+            return Some(player.entity_id as u32);
+        }
+        if let Some(guest) = self.lan.as_ref().and_then(|host| {
+            // EntityReference resolves the UUID in any server dimension.
+            host.hub
+                .guests
+                .iter()
+                .find(|g| g.uuid == as_u128 && g.placed && g.participates_in_player_simulation())
+        }) {
+            return Some(guest.entity_id as u32);
+        }
+        self.mob_by_uuid(uuid)
+    }
     pub(super) fn loaded_fangs_owner(&self, tag: &horizon_core::nbt::Tag) -> u32 {
         Self::fangs_owner_uuid(tag)
-            .and_then(|u| self.mob_by_uuid(u))
+            .and_then(|u| self.fangs_owner_id(u))
             .unwrap_or(0)
     }
     /// `EntityReference.getLivingEntity(owner, level)` at bite time.
     fn resolve_fangs_owner(&self, f: &mut Fangs) {
         if f.owner == 0
             && let Some(uuid) = f.owner_uuid
-            && let Some(id) = self.mob_by_uuid(uuid)
+            && let Some(id) = self.fangs_owner_id(uuid)
         {
             f.owner = id;
         }
@@ -266,25 +293,64 @@ impl Game<'_> {
         let b = horizon_core::geometry::Aabb::new(lo, hi);
         // Every player in the box, the server's players too.
         let pos = f.pos;
-        // `EvokerFangs.dealDamageTo`: indirectMagic(fangs, owner) while the
-        // owner lives, plain magic (nobody to name) once it is gone.
-        let owner = self
-            .mobs
-            .iter()
-            .any(|m| m.id == f.owner && m.alive())
-            .then_some(f.owner);
-        let bite = move |g: &mut Self| {
+        // EntityReference re-resolves a stale owner from its saved UUID.
+        let live_owner = |id| {
+            if id == 0 {
+                return None;
+            }
+            let player_name = self
+                .player
+                .as_ref()
+                .filter(|p| p.entity_id as u32 == id && !p.health.dead)
+                .map(|_| self.acting_player_name().to_owned())
+                .or_else(|| {
+                    self.lan.as_ref().and_then(|host| {
+                        host.hub
+                            .guests
+                            .iter()
+                            .find(|g| {
+                                g.entity_id as u32 == id
+                                    && g.placed
+                                    && !g.dead
+                                    && g.participates_in_player_simulation()
+                            })
+                            .map(|g| g.name.clone())
+                    })
+                });
+            (player_name.is_some() || self.mobs.iter().any(|m| m.id == id && m.alive()))
+                .then_some((id, player_name))
+        };
+        let (owner_id, player_owner) = live_owner(f.owner)
+            .or_else(|| {
+                let tag = self.persist.raw.get(&f.id)?;
+                live_owner(self.loaded_fangs_owner(tag))
+            })
+            .unwrap_or_default();
+        // indirectMagic(fangs, owner) when resolved, plain magic otherwise.
+        let owner = (owner_id != 0).then_some(owner_id);
+        let mut attack = self.attack_of(owner_id as i32);
+        attack.direct = owner.map(|_| f.id as i32);
+        attack.position = owner.map(|_| pos);
+        let bite = |g: &mut Self| {
             if let Some(p) = g.player_view()
                 && p.alive
                 && p.bounds.intersects(b)
+                && owner.is_none_or(|id| g.player.as_ref().is_none_or(|p| p.entity_id as u32 != id))
+                && player_owner.as_ref().is_none_or(|name| {
+                    !horizon_client::scoreboard::teams_allied(
+                        g.score.board.players_team(name),
+                        g.player_team(),
+                    )
+                })
             {
                 let kind = match owner {
                     Some(_) => "minecraft:indirect_magic",
                     None => "minecraft:magic",
                 };
-                // EvokerFangs.dealDamageTo runs doPostAttackEffects.
                 g.combat.post_attack = true;
-                g.mob_hits_player_caused(6.0, pos, kind, owner);
+                g.with_attack(attack.clone(), |g| {
+                    g.mob_hits_player_caused(6.0, pos, kind, owner)
+                });
             }
         };
         bite(self);
@@ -299,7 +365,7 @@ impl Game<'_> {
             .map(|m| m.id)
             .collect();
         // A missing owner hurts everyone (`currentOwner == null`).
-        let owner_known = illagers.contains(&f.owner);
+        let owner_known = owner.is_some() && illagers.contains(&owner_id);
         let team_of = |id: u32| teams.of(horizon_client::mobs::Who::Mob(id));
         let allies: Vec<u32> = if owner_known {
             self.mobs
@@ -314,7 +380,7 @@ impl Game<'_> {
                         .filter(|r| illagers.contains(r))
                         .map(|r| {
                             (
-                                r == f.owner,
+                                r == owner_id,
                                 Party {
                                     illager: true,
                                     team: team_of(r),
@@ -323,25 +389,33 @@ impl Game<'_> {
                         });
                     let owner = Party {
                         illager: true,
-                        team: team_of(f.owner),
+                        team: team_of(owner_id),
                     };
                     fangs_allied(owner, other, root)
                 })
                 .map(|m| m.id)
                 .collect()
+        } else if let Some(name) = &player_owner {
+            let owner_team = self.score.board.players_team(name);
+            self.mobs
+                .iter()
+                .filter(|m| horizon_client::scoreboard::teams_allied(owner_team, team_of(m.id)))
+                .map(|m| m.id)
+                .collect()
         } else {
             Vec::new()
         };
-        let attack = horizon_client::health::Attack {
-            attacker: owner.unwrap_or_default() as i32,
-            direct: owner.map(|_| f.id as i32),
-            position: owner.map(|_| pos),
-            ..Default::default()
-        };
+        let attacker = owner.map(|id| {
+            if player_owner.is_some() {
+                horizon_client::mobs::Who::Player
+            } else {
+                horizon_client::mobs::Who::Mob(id)
+            }
+        });
         for index in 0..self.mobs.len() {
             let m = &mut self.mobs[index];
             let id = m.id;
-            if id != f.owner && !allies.contains(&id) && m.alive() && m.bounds().intersects(b) {
+            if Some(id) != owner && !allies.contains(&id) && m.alive() && m.bounds().intersects(b) {
                 let hurt = m.damage(
                     crate::game::entity::damage_level_of!(self, &attack),
                     6.0,
@@ -351,7 +425,7 @@ impl Game<'_> {
                         } else {
                             horizon_client::mobs::DamageKind::Magic
                         },
-                        attacker: owner.map(horizon_client::mobs::Who::Mob),
+                        attacker,
                         from: Some(f.pos),
                         attacker_species: None,
                         // `indirectMagic(fangs, owner)`: the fangs are the
@@ -364,7 +438,7 @@ impl Game<'_> {
                 if hurt && owner.is_some() {
                     self.mob_post_attack(
                         id,
-                        owner.map(horizon_client::mobs::Who::Mob),
+                        attacker,
                         Some("minecraft:evoker_fangs"),
                         Some("minecraft:indirect_magic"),
                     );
@@ -476,6 +550,186 @@ fn p_zrot(p: &mut Poses, part: &str, v: f32) {
 mod tests {
     use super::{Party, fang_attack_pitch, fang_crit, fangs_allied};
     use horizon_core::random::LegacyRandom;
+
+    #[test]
+    #[ignore = "daily"]
+    fn evoker_fangs_resolve_the_live_owner_across_dimensions_and_rejoins() {
+        use crate::game::{
+            native_entity_refs::tests::run_on_guest_stack, native_guest_turn_tests::with_guests,
+        };
+        use horizon_client::mobs::Mob;
+        use horizon_core::geometry::Vec3;
+        use mod_api::{
+            EntityDamageTargetPreEvent, Flow, Hooks, LevelRandomHost, LivingIncomingDamageEvent,
+            ModEntry, Mods,
+        };
+        use std::sync::{Arc, Mutex};
+
+        const OWNER: u32 = 13;
+        const RECONNECTED: u32 = 12;
+        const PIG: u32 = 88;
+        const NETHER: &str = "minecraft:the_nether";
+        const OVERWORLD: &str = "minecraft:overworld";
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum OwnerAtBite {
+            ChangedDimension,
+            AlreadyAbroadOnLoad,
+            Reconnected,
+            SameNameDifferentUuid,
+        }
+
+        #[derive(Default)]
+        struct Observation {
+            actors: Mutex<Vec<Option<(u128, String)>>>,
+            sources: Mutex<Vec<(String, i32, i32)>>,
+        }
+
+        struct Guard {
+            deny: bool,
+            seen: Arc<Observation>,
+        }
+
+        #[mod_api::__subscriptions]
+        impl Hooks for Guard {
+            fn entity_damage_target_pre(
+                &self,
+                _: &mut dyn LevelRandomHost,
+                event: &mut EntityDamageTargetPreEvent<'_>,
+            ) -> Flow {
+                assert_eq!(event.target_kind, "minecraft:pig");
+                assert_eq!(event.dimension, OVERWORLD);
+                let actor = event
+                    .player
+                    .map(|player| (player.uuid, player.dimension.clone()));
+                self.seen.actors.lock().unwrap().push(actor);
+                if self.deny && event.player.is_some() {
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                }
+            }
+
+            fn living_incoming_damage(
+                &self,
+                _: &mut dyn LevelRandomHost,
+                event: &mut LivingIncomingDamageEvent<'_>,
+            ) -> Flow {
+                assert_eq!(event.entity, PIG as i32);
+                let source = event.source;
+                self.seen.sources.lock().unwrap().push((
+                    source.damage_type.to_owned(),
+                    source.causing,
+                    source.direct,
+                ));
+                Flow::Continue
+            }
+        }
+
+        crate::entry::install_client_hooks();
+        run_on_guest_stack(|| {
+            for scenario in [
+                OwnerAtBite::ChangedDimension,
+                OwnerAtBite::AlreadyAbroadOnLoad,
+                OwnerAtBite::Reconnected,
+                OwnerAtBite::SameNameDifferentUuid,
+            ] {
+                let owner_abroad_on_load = scenario == OwnerAtBite::AlreadyAbroadOnLoad;
+                let seen = Arc::new(Observation::default());
+                let mods: Mods = vec![ModEntry::new(
+                    "fangs_owner_probe",
+                    Box::new(Guard {
+                        deny: owner_abroad_on_load,
+                        seen: seen.clone(),
+                    }),
+                )]
+                .into();
+                mod_platform::testing::with_mods(mods, || {
+                    with_guests(|game| {
+                        game.options.dedicated = Some(Vec::new());
+                        game.build_registries();
+                        game.load_ticking_neighbourhood(0, 0);
+                        game.update_chunk_tickets();
+                        assert!(game.entity_ticking_area()(6, 6));
+                        game.lan
+                            .as_mut()
+                            .unwrap()
+                            .hub
+                            .update_guest(OWNER, |guest| {
+                                guest.dimension = if owner_abroad_on_load {
+                                    NETHER
+                                } else {
+                                    OVERWORLD
+                                }
+                                .into();
+                            })
+                            .unwrap();
+                        let kind = game.res.mob_types()["minecraft:pig"].clone();
+                        game.mobs
+                            .push(Mob::new(PIG, kind, Vec3::new(6.5, 200.0, 6.5), 0.0));
+                        let starting_health = game.mobs[0].health;
+                        game.as_console(|game| {
+                            assert!(game.run_command(
+                                "summon minecraft:evoker_fangs 6.5 200.0 6.5 {Owner:[I;0,0,0,13]}"
+                            ));
+                        });
+                        let fangs = &game.fangs.list[0];
+                        assert_eq!(fangs.owner, OWNER, "resolve the saved Owner on summon");
+                        let fangs_id = fangs.id;
+                        let hub = &mut game.lan.as_mut().unwrap().hub;
+                        let live_id = match scenario {
+                            OwnerAtBite::AlreadyAbroadOnLoad => Some(OWNER),
+                            OwnerAtBite::ChangedDimension => {
+                                hub.update_guest(OWNER, |guest| guest.dimension = NETHER.into())
+                                    .unwrap();
+                                Some(OWNER)
+                            }
+                            OwnerAtBite::Reconnected | OwnerAtBite::SameNameDifferentUuid => {
+                                let index = hub.guests.connection_index(OWNER).unwrap();
+                                let original = hub.guests.remove(index);
+                                let same_uuid = scenario == OwnerAtBite::Reconnected;
+                                hub.update_guest(RECONNECTED, |guest| {
+                                    guest.dimension = NETHER.into();
+                                    guest.name = original.name;
+                                    if same_uuid {
+                                        guest.uuid = original.uuid;
+                                    }
+                                })
+                                .unwrap();
+                                same_uuid.then_some(RECONNECTED)
+                            }
+                        };
+                        for _ in 0..8 {
+                            game.tick_fangs();
+                        }
+                        let actors = seen.actors.lock().unwrap();
+                        let sources = seen.sources.lock().unwrap();
+                        let expected_actor = Some((u128::from(OWNER), NETHER.into()));
+                        if live_id.is_some() {
+                            assert_eq!(*actors, [expected_actor], "{scenario:?}");
+                        } else {
+                            assert!(actors.is_empty(), "{scenario:?}");
+                        }
+                        if owner_abroad_on_load {
+                            assert_eq!(game.mobs[0].health, starting_health);
+                            assert!(sources.is_empty());
+                        } else {
+                            assert_eq!(game.mobs[0].health, starting_health - 6.0);
+                            let expected_source = match live_id {
+                                Some(id) => (
+                                    "minecraft:indirect_magic".into(),
+                                    id as i32,
+                                    fangs_id as i32,
+                                ),
+                                None => ("minecraft:magic".into(), 0, 0),
+                            };
+                            assert_eq!(*sources, [expected_source], "{scenario:?}");
+                        }
+                    });
+                });
+            }
+        });
+    }
 
     #[test]
     #[ignore = "daily"]

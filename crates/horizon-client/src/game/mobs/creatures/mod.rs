@@ -1834,7 +1834,14 @@ impl Game<'_> {
                 .map(|e| e.id.trim_start_matches("minecraft:"))
                 .collect();
             let bounds = m.bounds();
-            self.effects_on_death(&names, bounds, m.silent, Some(m.id), Some(&mut m.random));
+            let kind = super::native_hooks::mob_kind(&m);
+            self.effects_on_death(
+                &names,
+                bounds,
+                m.silent,
+                Some((m.id, &kind)),
+                Some(&mut m.random),
+            );
         }
         // The death effects run even when delivery fails after the blast
         // itself landed (the batch is retained and retried next tick, its
@@ -1849,7 +1856,14 @@ impl Game<'_> {
                 .map(|e| e.id.trim_start_matches("minecraft:"))
                 .collect();
             let bounds = m.bounds();
-            self.effects_on_death(&names, bounds, m.silent, Some(m.id), Some(&mut m.random));
+            let kind = super::native_hooks::mob_kind(&m);
+            self.effects_on_death(
+                &names,
+                bounds,
+                m.silent,
+                Some((m.id, &kind)),
+                Some(&mut m.random),
+            );
         }
         delivery?;
         self.finish_creature_entities(&mut laps, &primable)
@@ -7747,7 +7761,7 @@ impl Game<'_> {
                 };
                 let owner = self.potion_owner(p.owner, p.guest);
                 let item = stack.item.to_string();
-                self.splash(
+                self.splash_projectile(
                     stack,
                     at,
                     mob,
@@ -7755,7 +7769,7 @@ impl Game<'_> {
                     p.age,
                     &owner,
                     self.entity_silent(p.id),
-                    p.velocity,
+                    (Some(p.id), p.velocity),
                 );
                 if stack.item.as_ref() != "minecraft:experience_bottle" {
                     self.native_potion_splash(&item, [at.x, at.y, at.z]);

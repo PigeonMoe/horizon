@@ -372,13 +372,14 @@ impl Game<'_> {
                             break;
                         };
                         let looks = (&p.hidden[..], &p.ambient[..], p.settings.duration_scale);
+                        let (owner, guest, attack) =
+                            self.potion_attack_for_cloud(c.id, c.at, p.owner_uuid);
                         self.cloud_affect(
                             Victim::Mob(id),
                             &p.effects,
                             looks,
                             c.at,
-                            &p.source,
-                            (p.owner, p.guest),
+                            (owner, guest, &attack),
                         );
                         // Every mob has ticked: a lethal dose dies now, as one in
                         // the loop does (`LivingEntity.die` runs at the blow).
