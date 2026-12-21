@@ -2919,6 +2919,7 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
+ "snap",
 ]
 
 [[package]]
