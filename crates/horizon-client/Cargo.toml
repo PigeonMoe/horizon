@@ -144,6 +144,8 @@ commands-bench = []
 # (game/administration/structures_bench.rs): off in every shipped build,
 # on only for the structures_reach_bench example.
 structures-reach-bench = []
+# The dedicated engine verifies Paper transfer ownership against the configured database.
+pm-sync-mysql = ["horizon-server-files/pm-sync-mysql"]
 # Per-level-tick state digest for determinism checks (game/state_digest.rs).
 state-digest = []
 # Sound output. Without it (and `controllers`) the program links neither libasound nor libudev on

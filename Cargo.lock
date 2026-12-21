@@ -3465,6 +3465,8 @@ name = "horizon-server-files"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "cap-fs-ext",
+ "cap-std",
  "chrono",
  "getrandom 0.3.4",
  "horizon-core",
@@ -3473,7 +3475,9 @@ dependencies = [
  "horizon-world",
  "iana-time-zone",
  "log",
+ "mysql",
  "serde",
+ "sha2 0.10.9",
  "toml",
  "ureq",
  "url",
