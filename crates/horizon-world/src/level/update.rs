@@ -1,8 +1,8 @@
 //! `Level.setBlock`, `LevelChunk.setBlockState` and the
 //! `CollectingNeighborUpdater` that orders neighbour and shape updates.
 use super::{
-    LevelAccess, LevelEvent, Signals, Sim, classes::Class, flags, orientation::Orientation,
-    states::BlockId,
+    Behaviours, LevelAccess, LevelEvent, Signals, Sim, classes::Class, flags,
+    orientation::Orientation, states::BlockId,
 };
 use crate::{fluid::FluidState, registry::BlockStateId};
 use horizon_core::{
@@ -120,6 +120,18 @@ impl Default for NeighborUpdater {
             count: 0,
             max: MAX_CHAINED_NEIGHBOR_UPDATES,
         }
+    }
+}
+
+impl Behaviours {
+    /// Same-block state changes retain the entity. Copper chests and copper
+    /// golem statues also retain theirs across weathering (`shouldChangedStateKeepBlockEntity`).
+    pub(super) fn keeps_block_entity(&self, new: BlockStateId, old: BlockStateId) -> bool {
+        let (new, old) = (self.block(new), self.block(old));
+        new == old
+            || (self.tags.copper_chests.contains(new) && self.tags.copper_chests.contains(old))
+            || (self.tags.copper_golem_statues.contains(new)
+                && self.tags.copper_golem_statues.contains(old))
     }
 }
 
@@ -357,6 +369,17 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     pub fn set_block(&mut self, pos: BlockPos, state: BlockStateId, flags: i32) -> bool {
         self.set_block_limit(pos, state, flags, flags::UPDATE_LIMIT)
     }
+    pub(super) fn set_growth_spread(
+        &mut self,
+        source: BlockPos,
+        target: BlockPos,
+        state: BlockStateId,
+        flags: i32,
+    ) -> bool {
+        self.level
+            .allow_spread(super::Spread::Growth, source, target)
+            && self.set_block(target, state, flags)
+    }
     pub fn set_block_and_update(&mut self, pos: BlockPos, state: BlockStateId) -> bool {
         self.set_block(pos, state, flags::UPDATE_ALL)
     }
@@ -370,39 +393,58 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if !self.is_in_valid_bounds(pos) || !self.level.is_loaded(pos) {
             return false;
         }
+        if self.growth_capture.is_some() {
+            if self.state(pos) == state {
+                return false;
+            }
+            if let Some(capture) = self.growth_capture.as_mut() {
+                capture.stage(self.b, pos, state, Some((update_flags, limit)));
+            }
+            return true;
+        }
         let Some(old) = self.chunk_set_block_state(pos, state, update_flags) else {
             return false;
         };
         let new = self.state(pos);
         if new == state {
-            if update_flags & flags::UPDATE_CLIENTS != 0
-                && (!self.level.is_client_side() || update_flags & flags::UPDATE_INVISIBLE == 0)
-            {
-                self.level.send_block_updated(pos);
-            }
-            // Level.updateNeighborsAt does nothing on a client. Only the server
-            // reports analog outputs, but both sides update neighbour shapes.
-            if update_flags & flags::UPDATE_NEIGHBORS != 0 && !self.level.is_client_side() {
-                let old_block = self.block_of(old);
-                self.update_neighbors_at(pos, old_block);
-                if self.has_analog_output(state) {
-                    let block = self.block_of(state);
-                    self.update_neighbour_for_output_signal(pos, block);
-                }
-            }
-            if update_flags & flags::UPDATE_KNOWN_SHAPE == 0 && limit > 0 {
-                let neighbour_flags =
-                    update_flags & !(flags::UPDATE_NEIGHBORS | flags::UPDATE_SUPPRESS_DROPS);
-                self.update_indirect_neighbour_shapes(old, pos, neighbour_flags, limit - 1);
-                if !self.level.cancel_block_physics(pos, state, true) {
-                self.update_neighbour_shapes(state, pos, neighbour_flags, limit - 1);
-                self.update_indirect_neighbour_shapes(state, pos, neighbour_flags, limit - 1);
-                }
-            }
+            self.notify_block_update(pos, old, state, update_flags, limit);
             // Level.setBlock ends with updatePOIOnBlockStateChange (NeoForge's onBlockStateChange).
             self.notify_state_change(pos, old, state);
         }
         true
+    }
+    pub(super) fn notify_block_update(
+        &mut self,
+        pos: BlockPos,
+        old: BlockStateId,
+        state: BlockStateId,
+        update_flags: i32,
+        limit: i32,
+    ) {
+        if update_flags & flags::UPDATE_CLIENTS != 0
+            && (!self.level.is_client_side() || update_flags & flags::UPDATE_INVISIBLE == 0)
+        {
+            self.level.send_block_updated(pos);
+        }
+        // Level.setBlock's neighbour and analog-output reports run only on the
+        // server. The shape updates below run on both sides.
+        if update_flags & flags::UPDATE_NEIGHBORS != 0 && !self.level.is_client_side() {
+            let old_block = self.block_of(old);
+            self.update_neighbors_at(pos, old_block);
+            if self.has_analog_output(state) {
+                let block = self.block_of(state);
+                self.update_neighbour_for_output_signal(pos, block);
+            }
+        }
+        if update_flags & flags::UPDATE_KNOWN_SHAPE == 0 && limit > 0 {
+            let neighbour_flags =
+                update_flags & !(flags::UPDATE_NEIGHBORS | flags::UPDATE_SUPPRESS_DROPS);
+            self.update_indirect_neighbour_shapes(old, pos, neighbour_flags, limit - 1);
+            if !self.level.cancel_block_physics(pos, state, true) {
+                self.update_neighbour_shapes(state, pos, neighbour_flags, limit - 1);
+                self.update_indirect_neighbour_shapes(state, pos, neighbour_flags, limit - 1);
+            }
+        }
     }
     /// A write inside a running neighbour update only queued its own updates, so its notice
     /// waits until they have all run, in the order of the writes, and is queued only when
@@ -454,7 +496,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             && (self.b.has_flag(old, super::data::state_flags::BLOCK_ENTITY)
                 || self.level.has_native_block_entity(old)
                 || self.level.has_mod_block_entity(pos))
-            && !self.keeps_block_entity(state, old)
+            && !self.b.keeps_block_entity(state, old)
         {
             let updates = self.level.remove_block_entity(pos, old, side_effects);
             if !client_side {
@@ -487,14 +529,6 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             self.level.ensure_block_entity(pos, landed);
         }
         Some(old)
-    }
-    /// `BlockState.shouldChangedStateKeepBlockEntity(oldState)`: copper chests
-    /// and copper golem statues keep theirs across their weathering states.
-    fn keeps_block_entity(&self, new: BlockStateId, old: BlockStateId) -> bool {
-        let (new, old) = (self.block_of(new), self.block_of(old));
-        let tags = &self.b.tags;
-        (tags.copper_chests.contains(new) && tags.copper_chests.contains(old))
-            || (tags.copper_golem_statues.contains(new) && tags.copper_golem_statues.contains(old))
     }
     /// `MovingPistonBlock.destroy`: a `moving_piston` that goes away takes the
     /// piston base behind it with it when that base is extended (a head that was
@@ -539,6 +573,17 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if self.b.is_air(state) {
             return false;
         }
+        if self.growth_capture.is_some() {
+            let legacy = self.b.legacy_block(self.fluid_at(pos));
+            let destroyed = self.set_block_limit(pos, legacy, 3, limit);
+            if destroyed
+                && self.level.block_state(pos) == state
+                && let Some(capture) = self.growth_capture.as_mut()
+            {
+                capture.stage_destruction(pos, state, drop);
+            }
+            return destroyed;
+        }
         self.destroy_particles(pos, state);
         if drop {
             self.drop_resources(state, pos);
@@ -581,6 +626,15 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if self.level.game_rules().block_drops {
             self.emit(LevelEvent::DropResources { pos, state });
         }
+    }
+    /// `Block.popResource(level, pos, new ItemStack(block))`. The caller handles
+    /// the position's random offsets and the block-drops rule before spawning.
+    pub(crate) fn pop_block_item(&mut self, pos: BlockPos, state: BlockStateId) {
+        self.emit(LevelEvent::BlockEvent {
+            pos,
+            state,
+            kind: "pop_block_item",
+        });
     }
     /// `Block.updateOrDestroy`.
     pub fn update_or_destroy(
@@ -857,7 +911,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             } => {
                 let state = state.unwrap_or_else(|| self.state(pos));
                 if !self.level.cancel_block_physics(pos, state, false) {
-                self.neighbor_changed_oriented(state, pos, block, orientation, moved);
+                    self.neighbor_changed_oriented(state, pos, block, orientation, moved);
                 }
             }
         }
@@ -904,6 +958,9 @@ impl<L: super::signal_access::SignalAccess + ?Sized> Signals<'_, L> {
 /// `Sim` reads these through its [`Signals`], so there is one implementation of each.
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     pub fn state(&self, pos: BlockPos) -> BlockStateId {
-        self.signals().state(pos)
+        self.growth_capture
+            .as_ref()
+            .and_then(|capture| capture.read(pos))
+            .unwrap_or_else(|| self.signals().state(pos))
     }
 }

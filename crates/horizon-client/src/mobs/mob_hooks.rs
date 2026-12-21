@@ -37,6 +37,14 @@ pub trait MobHooks {
     /// Whether `can_grief` may differ from the rule (a mod listens), so a
     /// scan that griefing off would skip still has to run.
     fn grief_hooked(&self) -> bool;
+    /// Bukkit's block policy for a particular action while AI still owns the mob.
+    fn may_change_block(&self, _mob: &Mob, _pos: [i32; 3]) -> bool {
+        true
+    }
+    /// Paper's physical interaction at a block a non-player would affect.
+    fn allow_block_trigger(&self, _mob: u32, _pos: [i32; 3]) -> bool {
+        true
+    }
     /// `LivingVisibilityEvent`: `visibility`, the player's visibility
     /// percent as mob `looking` targets it, as mods scale it.
     fn living_visibility(&self, player: &PlayerView, looking: u32, visibility: f64) -> f64;
@@ -64,6 +72,14 @@ pub trait MobHooks {
     }
 }
 impl MobWorld<'_> {
+    pub fn may_change_block(&self, mob: &Mob, pos: [i32; 3]) -> bool {
+        self.mob_hooks
+            .is_none_or(|hooks| hooks.may_change_block(mob, pos))
+    }
+    pub fn allow_block_trigger(&self, mob: u32, pos: [i32; 3]) -> bool {
+        self.mob_hooks
+            .is_none_or(|hooks| hooks.allow_block_trigger(mob, pos))
+    }
     /// `IBlockExtension.canEntityDestroy` of the block at `pos` for mob `mob`:
     /// `vanilla`, the mob's own rule (`WitherBoss.canDestroy`), or what the
     /// block's parts answer (`native_can_entity_destroy`).
@@ -72,5 +88,30 @@ impl MobWorld<'_> {
             Some(hooks) => hooks.can_entity_destroy(mob, pos, vanilla),
             None => vanilla,
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) struct BlockChangeGuard<'a>(pub &'a [[i32; 3]]);
+
+#[cfg(test)]
+impl MobHooks for BlockChangeGuard<'_> {
+    fn enderman_anger_suppressed(&self, _: u32, _: &PlayerView) -> bool {
+        false
+    }
+    fn can_grief(&self, _: u32, rule: bool) -> bool {
+        rule
+    }
+    fn grief_hooked(&self) -> bool {
+        false
+    }
+    fn may_change_block(&self, _: &Mob, pos: [i32; 3]) -> bool {
+        !self.0.contains(&pos)
+    }
+    fn allow_block_trigger(&self, _: u32, pos: [i32; 3]) -> bool {
+        !self.0.contains(&pos)
+    }
+    fn living_visibility(&self, _: &PlayerView, _: u32, visibility: f64) -> f64 {
+        visibility
     }
 }

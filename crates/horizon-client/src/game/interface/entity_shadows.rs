@@ -131,6 +131,7 @@ mod tests {
                 join: Default::default(),
                 id: 904,
                 state: sand,
+                origin: None,
                 start_pos: BlockPos::new(30, 70, 0),
                 position: Vec3::new(30.5, 68.0, 0.5),
                 previous: Vec3::new(30.5, 69.0, 0.5),

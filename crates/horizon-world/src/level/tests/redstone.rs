@@ -17,6 +17,215 @@ fn denying_one_block_physics_recipient_keeps_other_recipients() {
     assert_eq!(w.prop(unguarded, "lit"), "true");
 }
 
+/// Paper removes dust above a closed top trapdoor before opening it on a redstone edge.
+#[test]
+#[ignore = "daily"]
+fn paper_redstone_trapdoor_notifies_dust_removal_while_still_closed() {
+    use std::cell::RefCell;
+
+    const DOOR: BlockPos = BlockPos::new(0, 5, 0);
+    const DUST: BlockPos = BlockPos::new(0, 6, 0);
+    const CONDUCTOR: BlockPos = BlockPos::new(1, 5, 0);
+    const LEVER: BlockPos = BlockPos::new(2, 5, 0);
+
+    #[derive(Debug, PartialEq)]
+    enum Trace {
+        DustCleared { door_open: bool },
+        DustNotifies { door_open: bool },
+        DustPops { door_open: bool },
+        DoorChanged { dust_present: bool },
+    }
+
+    struct TraceLevel {
+        inner: TestLevel,
+        behaviours: &'static Behaviours,
+        trace: RefCell<Vec<Trace>>,
+        rules: GameRules,
+        door_replacement: Option<BlockStateId>,
+    }
+
+    impl TraceLevel {
+        fn door_open(&self) -> bool {
+            let b = self.behaviours;
+            b.table.bool(self.block_state(DOOR), b.props.open)
+        }
+    }
+
+    impl BlockEntityNeighbors for TraceLevel {}
+    impl LevelAccess for TraceLevel {
+        fn block_state(&self, pos: BlockPos) -> BlockStateId {
+            self.inner.block_state(pos)
+        }
+        fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
+            let previous = self.inner.set_raw(pos, state);
+            if pos == DUST
+                && state == self.behaviours.air()
+                && let Some(replacement) = self.door_replacement.take()
+            {
+                self.inner.set_raw(DOOR, replacement);
+            }
+            previous
+        }
+        fn is_loaded(&self, pos: BlockPos) -> bool {
+            self.inner.is_loaded(pos)
+        }
+        fn random(&mut self) -> &mut LegacyRandom {
+            self.inner.random()
+        }
+        fn game_time(&self) -> i64 {
+            self.inner.game_time()
+        }
+        fn redstone_current(&self, pos: BlockPos, old: i32, new: i32) -> i32 {
+            self.inner.redstone_current(pos, old, new)
+        }
+        fn game_rules(&self) -> GameRules {
+            self.rules
+        }
+        fn is_client_side(&self) -> bool {
+            self.inner.is_client_side()
+        }
+        fn emit(&mut self, event: LevelEvent) {
+            if matches!(
+                event,
+                LevelEvent::BlockEvent {
+                    pos: DUST,
+                    kind: "pop_block_item",
+                    ..
+                }
+            ) {
+                self.trace.borrow_mut().push(Trace::DustPops {
+                    door_open: self.door_open(),
+                });
+            }
+            self.inner.emit(event);
+        }
+        fn observe_block_changed(&self, pos: BlockPos, _old: BlockStateId, new: BlockStateId) {
+            if pos == DUST && new == self.behaviours.air() {
+                self.trace.borrow_mut().push(Trace::DustCleared {
+                    door_open: self.door_open(),
+                });
+            }
+            if pos == DOOR {
+                self.trace.borrow_mut().push(Trace::DoorChanged {
+                    dust_present: self.block_state(DUST) != self.behaviours.air(),
+                });
+            }
+        }
+        fn neighbor_notify(&self, pos: BlockPos, _skipped: Option<Direction>) -> bool {
+            if pos == DUST && self.block_state(DUST) == self.behaviours.air() {
+                self.trace.borrow_mut().push(Trace::DustNotifies {
+                    door_open: self.door_open(),
+                });
+            }
+            false
+        }
+    }
+
+    let f = fixture();
+    let w = World::new(f);
+    let b = w.b();
+    let trapdoor = w.id("oak_trapdoor", &[("facing", "north"), ("half", "top")]);
+    let dust = w.id("redstone_wire", &[]);
+    let lever = w.id("lever", &[("face", "wall"), ("facing", "east")]);
+    let air = b.air();
+    let stone = w.id("stone", &[]);
+    let level = |block_drops, door_replacement| {
+        let mut w = World::new(f);
+        w.put(DOOR, trapdoor);
+        w.put(DUST, dust);
+        w.put(CONDUCTOR, stone);
+        w.put(LEVER, lever);
+        (
+            TraceLevel {
+                inner: w.level,
+                behaviours: b,
+                trace: RefCell::new(Vec::new()),
+                rules: GameRules {
+                    block_drops,
+                    ..GameRules::default()
+                },
+                door_replacement,
+            },
+            w.ticks,
+        )
+    };
+    let (mut guarded, mut ticks) = level(true, None);
+    let sim = b.sim(&mut guarded, &mut ticks);
+    assert!(sim.can_survive(dust, DUST));
+    assert!(!sim.has_neighbor_signal(DOOR));
+
+    guarded.inner.guarded_current.insert(DOOR);
+    b.sim(&mut guarded, &mut ticks).lever_pull(LEVER, lever);
+    assert_eq!(guarded.block_state(DOOR), trapdoor);
+    assert_eq!(guarded.block_state(DUST), dust);
+    assert!(guarded.trace.borrow().is_empty());
+    assert_ne!(guarded.block_state(LEVER), lever);
+    assert!(b.sim(&mut guarded, &mut ticks).has_neighbor_signal(DOOR));
+
+    // The direct pop is requested with either rule value. The game-level pop
+    // consumes the position RNG draws before consulting the drop rule.
+    for block_drops in [true, false] {
+        let (mut unguarded, mut ticks) = level(block_drops, None);
+        b.sim(&mut unguarded, &mut ticks).lever_pull(LEVER, lever);
+        assert!(unguarded.door_open());
+        assert_eq!(unguarded.block_state(DUST), air);
+        assert_eq!(
+            *unguarded.trace.borrow(),
+            [
+                Trace::DustCleared { door_open: false },
+                Trace::DustNotifies { door_open: false },
+                Trace::DustPops { door_open: false },
+                Trace::DoorChanged {
+                    dust_present: false
+                },
+            ],
+        );
+        assert!(
+            !unguarded
+                .inner
+                .events
+                .iter()
+                .any(|event| matches!(event, LevelEvent::DropResources { pos: DUST, .. }))
+        );
+        let popped: Vec<_> = unguarded
+            .inner
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                LevelEvent::BlockEvent {
+                    pos: DUST,
+                    state,
+                    kind: "pop_block_item",
+                } => Some(*state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(popped, [dust]);
+    }
+
+    // If the dust removal replaced the door, the old update cannot reopen it.
+    let (mut replaced, mut ticks) = level(true, Some(stone));
+    b.sim(&mut replaced, &mut ticks).lever_pull(LEVER, lever);
+    assert_eq!(replaced.block_state(DOOR), stone);
+    assert_eq!(replaced.block_state(DUST), air);
+    assert_eq!(
+        *replaced.trace.borrow(),
+        [
+            Trace::DustCleared { door_open: false },
+            Trace::DustNotifies { door_open: false },
+            Trace::DustPops { door_open: false }
+        ],
+    );
+
+    let (mut client, mut ticks) = level(true, None);
+    client.inner.client_side = true;
+    b.sim(&mut client, &mut ticks).lever_pull(LEVER, lever);
+    assert!(b.sim(&mut client, &mut ticks).has_neighbor_signal(DOOR));
+    assert_eq!(client.block_state(DOOR), trapdoor);
+    assert_eq!(client.block_state(DUST), dust);
+    assert!(client.trace.borrow().is_empty());
+}
+
 /// `TripWireHookBlock.calculateState`, run when a hook is placed, scans
 /// `for i in 1..42` along the hook's facing for a hook facing back, and ends
 /// with `attached &= receiverPos > 1`: hooks attach from two to forty-one blocks
@@ -739,6 +948,105 @@ fn a_powered_rail_passes_power_eight_rails_along_in_both_directions() {
 /// tick, dark at the fourth. Power that comes back in time cancels it.
 #[test]
 #[ignore = "daily"]
+fn detector_rail_honors_protected_rising_and_falling_current() {
+    let mut w = world!();
+    let pos = BlockPos::new(0, 2, 0);
+    let stone = w.id("stone", &[]);
+    let rail = w.id("detector_rail", &[]);
+    w.set(pos.offset(0, -1, 0), stone);
+    w.set(pos, rail);
+    w.level.minecart_count = 1;
+    w.level.guarded_current.insert(pos);
+    let b = &w.f.behaviours;
+    b.entity_inside(&mut w.level, &mut w.ticks, pos);
+    assert_eq!(w.prop(pos, "powered"), "false");
+    w.level.guarded_current.remove(&pos);
+    b.entity_inside(&mut w.level, &mut w.ticks, pos);
+    assert_eq!(w.prop(pos, "powered"), "true");
+    w.level.minecart_count = 0;
+    w.level.guarded_current.insert(pos);
+    let powered = w.id("detector_rail", &[("powered", "true")]);
+    b.sim(&mut w.level, &mut w.ticks)
+        .detector_rail_check_pressed(pos, powered);
+    assert_eq!(w.prop(pos, "powered"), "true");
+    w.level.guarded_current.remove(&pos);
+    b.sim(&mut w.level, &mut w.ticks)
+        .detector_rail_check_pressed(pos, powered);
+    assert_eq!(w.prop(pos, "powered"), "false");
+}
+
+#[test]
+#[ignore = "daily"]
+fn protected_redstone_shelf_keeps_power_and_chain_on_both_vetoed_edges() {
+    let mut w = world!();
+    let shelf = w.id("oak_shelf", &[("facing", "north")]);
+    let power = w.id("redstone_block", &[]);
+    let air = w.b().air();
+    let pos = BlockPos::new(0, 5, 0);
+    let partner = pos.offset(1, 0, 0);
+    let source = pos.offset(0, 0, 1);
+    w.put(pos, shelf);
+    w.put(partner, shelf);
+    w.set(partner.offset(0, 0, 1), power);
+    assert_eq!(w.prop(partner, "powered"), "true");
+    let unlinked = (w.get(pos), w.get(partner));
+
+    w.level.guarded_current.insert(pos);
+    w.set(source, power);
+    let denied_rise = (w.get(pos), w.get(partner));
+
+    w.level.guarded_current.remove(&pos);
+    w.set(source, air);
+    w.set(source, power);
+    assert_eq!(w.prop(pos, "powered"), "true");
+    assert_ne!(w.prop(pos, "side_chain"), "unconnected");
+    assert_ne!(w.prop(partner, "side_chain"), "unconnected");
+    let linked = (w.get(pos), w.get(partner));
+
+    w.level.guarded_current.insert(pos);
+    w.set(source, air);
+    let denied_fall = (w.get(pos), w.get(partner));
+
+    w.level.guarded_current.remove(&pos);
+    w.set(source, power);
+    w.set(source, air);
+    assert_eq!((w.get(pos), w.get(partner)), unlinked);
+    assert_eq!([denied_rise, denied_fall], [unlinked, linked]);
+}
+
+#[test]
+#[ignore = "daily"]
+fn protected_redstone_head_keeps_power_on_both_vetoed_edges() {
+    let mut w = world!();
+    let pos = BlockPos::new(0, 5, 0);
+    let source = pos.offset(1, 0, 0);
+    let head = w.id("piglin_head", &[]);
+    let power = w.id("redstone_block", &[]);
+    let air = w.b().air();
+    w.put(pos, head);
+
+    w.level.guarded_current.insert(pos);
+    w.set(source, power);
+    let denied_rise = w.prop(pos, "powered");
+
+    w.level.guarded_current.remove(&pos);
+    w.set(source, air);
+    w.set(source, power);
+    assert_eq!(w.prop(pos, "powered"), "true");
+
+    w.level.guarded_current.insert(pos);
+    w.set(source, air);
+    let denied_fall = w.prop(pos, "powered");
+
+    w.level.guarded_current.remove(&pos);
+    w.set(source, power);
+    w.set(source, air);
+    assert_eq!(w.prop(pos, "powered"), "false");
+    assert_eq!([denied_rise, denied_fall], ["false", "true"]);
+}
+
+#[test]
+#[ignore = "daily"]
 fn a_redstone_lamp_lights_at_once_and_goes_dark_exactly_four_ticks_after_its_power() {
     let mut w = world!();
     let (lamp, power, air) = (
@@ -773,6 +1081,43 @@ fn a_redstone_lamp_lights_at_once_and_goes_dark_exactly_four_ticks_after_its_pow
         "true",
         "power returned before the delay ran out"
     );
+}
+
+#[test]
+#[ignore = "daily"]
+fn redstone_policy_holds_both_lamp_states_and_wire_current() {
+    for experimental in [false, true] {
+        let mut w = world!();
+        w.level.experimental_redstone = experimental;
+        let lamp = w.id("redstone_lamp", &[]);
+        let wire = w.id("redstone_wire", &[]);
+        let power = w.id("redstone_block", &[]);
+        let stone = w.id("stone", &[]);
+        let air = w.b().air();
+        let at = BlockPos::new(0, 5, 0);
+        let dust = BlockPos::new(2, 5, 0);
+        let source = BlockPos::new(1, 5, 0);
+        w.put(BlockPos::new(2, 4, 0), stone);
+        w.put(at, lamp);
+        w.put(dust, wire);
+        w.level.guarded_current.extend([at, dust]);
+        w.set(source, power);
+        assert_eq!(w.prop(at, "lit"), "false");
+        assert_eq!(w.prop(dust, "power"), "0");
+
+        w.set(source, air);
+        w.level.guarded_current.clear();
+        w.set(source, power);
+        assert_eq!(w.prop(at, "lit"), "true");
+        assert_eq!(w.prop(dust, "power"), "15");
+        w.level.guarded_current.extend([at, dust]);
+        w.set(source, air);
+        for _ in 0..4 {
+            w.tick();
+        }
+        assert_eq!(w.prop(at, "lit"), "true");
+        assert_eq!(w.prop(dust, "power"), "15");
+    }
 }
 
 /// `HopperBlock.checkPoweredState`: `ENABLED` is `!hasNeighborSignal`, so power at

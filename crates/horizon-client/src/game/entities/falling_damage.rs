@@ -294,6 +294,9 @@ impl Game<'_> {
     /// `FallingBlockEntity.tick`: finish a landing, including the placed block
     /// entity and the carried `TileEntityData` applied through loadWithComponents.
     pub(super) fn finish_falling_block(&mut self, block: FallingBlock, pos: [i32; 3]) {
+        if block.damage.discard_on_land {
+            return;
+        }
         let name = self.res.facts().get(block.state).name.clone();
         let anvil = name.ends_with("anvil");
         // Fallable.onBrokenAfterFall: the anvil's, the pointed dripstone's and
@@ -359,13 +362,14 @@ impl Game<'_> {
             )
         });
         let landing = self.with_level(|b, level, ticks| {
-            b.falling_block_landed(
+            b.falling_block_landed_from(
                 level,
                 ticks,
                 BlockPos::new(pos[0], pos[1], pos[2]),
                 block.state,
                 stuck_in_water,
                 silent,
+                block.origin,
             )
         });
         if let Landing::Placed(state) = landing {
@@ -546,6 +550,7 @@ mod tests {
                     join: Default::default(),
                     id: 0,
                     state,
+                    origin: None,
                     start_pos: BlockPos::new(0, 70, 0),
                     position: at,
                     previous: at,
@@ -621,6 +626,7 @@ mod tests {
                 join: Default::default(),
                 id: 71,
                 state: powder,
+                origin: None,
                 start_pos: BlockPos::new(0, 70, 0),
                 position: at,
                 previous: at,
@@ -692,6 +698,7 @@ mod tests {
                     join: Default::default(),
                     id,
                     state: powder,
+                    origin: None,
                     start_pos: BlockPos::new(0, 64, 0),
                     position: at,
                     previous: at,

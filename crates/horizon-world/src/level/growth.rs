@@ -413,7 +413,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     /// changed, in order). Asked once the blocks are in the world, and only when it placed.
     fn structure_grew(&mut self, source: BlockPos, placed: bool, cells: &[[i32; 3]]) {
         if placed && !cells.is_empty() {
-            self.level.structure_grow(source, cells);
+            if let Some(capture) = self.growth_capture.as_mut() {
+                capture.notices.push((source, cells.to_vec()));
+            } else {
+                self.level.structure_grow(source, cells);
+            }
         }
     }
 
@@ -462,6 +466,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
     /// `TreeGrower.growTree`.
     pub(crate) fn grow_tree(
+        &mut self,
+        grower: &TreeGrower,
+        pos: BlockPos,
+        state: BlockStateId,
+    ) -> bool {
+        self.capture_structure(pos, |sim| sim.grow_tree_blocks(grower, pos, state))
+    }
+    fn grow_tree_blocks(
         &mut self,
         grower: &TreeGrower,
         pos: BlockPos,
@@ -556,6 +568,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
     /// `MushroomBlock.growMushroom`.
     pub(crate) fn grow_mushroom(&mut self, pos: BlockPos, state: BlockStateId) -> bool {
+        self.capture_structure(pos, |sim| sim.grow_mushroom_blocks(pos, state))
+    }
+    fn grow_mushroom_blocks(&mut self, pos: BlockPos, state: BlockStateId) -> bool {
         let feature = self.b.data(state).feature.clone();
         let Some(feature) = self.grow_feature_event(pos, feature.as_deref()) else {
             return false;

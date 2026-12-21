@@ -1834,9 +1834,11 @@ impl Game<'_> {
         };
         let mut active_ticks = None;
         self.native_sculk_pulse_length("sensor_active", default, &mut active_ticks);
-        self.with_level(|b, level, ticks| {
+        if !self.with_level(|b, level, ticks| {
             b.sculk_sensor_activate(level, ticks, pos, power, active_ticks)
-        });
+        }) {
+            return Ok(());
+        }
         self.process_level_events()?;
         // tryResonateVibration.
         if (1..=15).contains(&frequency) {

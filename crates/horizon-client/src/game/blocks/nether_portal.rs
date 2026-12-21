@@ -2363,6 +2363,7 @@ impl Game<'_> {
             uuid,
         );
         let mut tag = super::persist::with_raw(modelled, f.saved.as_ref().map(|s| &s.1));
+        f.write_origin(&mut tag);
         if let Tag::Compound(fields) = &mut tag {
             fields.insert("PortalCooldown".into(), Tag::Int(f.portal.cooldown));
             if f.no_gravity {
@@ -3424,6 +3425,7 @@ mod tests {
                 join: Default::default(),
                 id: 0,
                 state: sand,
+                origin: None,
                 start_pos: BlockPos::new(0, 62, 0),
                 position: at,
                 previous: at,
@@ -3473,6 +3475,7 @@ mod tests {
                 join: Default::default(),
                 id: 0,
                 state: sand,
+                origin: None,
                 start_pos: BlockPos::new(0, 63, 0),
                 position: at,
                 previous: at,

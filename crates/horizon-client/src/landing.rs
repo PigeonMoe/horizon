@@ -39,6 +39,35 @@ pub fn native_farmland_trample(
     crate::native_client_hooks::farmland_trample(context, entity, pos, state, distance, cancel);
 }
 
+/// The policy dispatch shares the actual landing, after the original hook.
+#[inline(never)]
+pub fn native_farmland_trample_pre(
+    context: &LoopContext,
+    dimension: &str,
+    pos: [i32; 3],
+    player: Option<u128>,
+    name: &str,
+    permission_level: u8,
+    cancel: &mut bool,
+) {
+    if *cancel
+        || context.side() != horizon_world::native_load_context::LoopSide::Server
+        || !mod_api::__private::listened(mod_api::HookId::FarmlandTramplePre)
+    {
+        return;
+    }
+    let reader = horizon_client_render::api_context::LoopReader(context);
+    mod_api::dispatch_farmland_trample_pre(
+        &reader.context(),
+        dimension,
+        pos,
+        player,
+        name,
+        permission_level,
+        cancel,
+    );
+}
+
 /// A living entity is about to handle a fall (`LivingFallEvent`). Mods may
 /// change the distance and damage multiplier, or cancel fall handling.
 #[inline(never)]

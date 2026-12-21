@@ -3,7 +3,12 @@
 //! absent).
 use super::*;
 use crate::{chunk::BlockState, worldgen::generator::GeneratorData, worldgen::live::LiveFeatures};
-use std::{collections::HashMap, path::PathBuf, sync::OnceLock};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::OnceLock,
+};
 
 struct Fixture {
     registry: &'static BlockRegistry,
@@ -48,13 +53,14 @@ fn fixture() -> Option<&'static Fixture> {
 struct Level {
     blocks: HashMap<BlockPos, BlockStateId>,
     air: BlockStateId,
+    spawner: BlockStateId,
     random: LegacyRandom,
     events: Vec<LevelEvent>,
     biome: &'static str,
     dimension: Dimension,
     world_seed: i64,
     day: i64,
-    block_entities: Vec<(BlockPos, horizon_core::nbt::Compound)>,
+    block_entities: Vec<(BlockPos, BlockStateId, horizon_core::nbt::Compound)>,
     /// What a mod's `BlockGrowFeatureEvent` grows when vanilla has no feature.
     supplied: Option<&'static str>,
     /// A mod's `CropGrowEvent.Pre` answer (`None`: `DEFAULT`).
@@ -65,6 +71,20 @@ struct Level {
     crop_grown: Vec<(BlockPos, BlockStateId)>,
     /// A data pack's environment stack, sampled for `EYEBLOSSOM_OPEN` where set.
     eyeblossom_system: Option<crate::environment_system::System>,
+    reported_cells: std::cell::RefCell<Vec<[i32; 3]>>,
+    growth_denials: Option<HashSet<BlockPos>>,
+    growth_candidates: RefCell<Vec<GrowthCandidate>>,
+    physics_denials: HashSet<BlockPos>,
+    raw_writes: usize,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct GrowthCandidate {
+    origin: BlockPos,
+    pos: BlockPos,
+    structure: bool,
+    fertilized: bool,
+    player: Option<(u128, String, u8)>,
 }
 impl crate::level::BlockEntityNeighbors for Level {}
 impl LevelAccess for Level {
@@ -75,6 +95,7 @@ impl LevelAccess for Level {
         self.blocks.get(&pos).copied().unwrap_or(self.air)
     }
     fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
+        self.raw_writes += 1;
         Some(self.blocks.insert(pos, state).unwrap_or(self.air))
     }
     fn is_loaded(&self, _pos: BlockPos) -> bool {
@@ -99,7 +120,14 @@ impl LevelAccess for Level {
         self.world_seed
     }
     fn load_block_entity(&mut self, pos: BlockPos, nbt: horizon_core::nbt::Compound) {
-        self.block_entities.push((pos, nbt));
+        self.block_entities.push((pos, self.block_state(pos), nbt));
+    }
+    fn create_feature_spawner(&mut self, pos: BlockPos, nbt: horizon_core::nbt::Compound) {
+        if self.block_state(pos) == self.spawner
+            && !self.block_entities.iter().any(|(at, ..)| *at == pos)
+        {
+            self.load_block_entity(pos, nbt);
+        }
     }
     fn block_grow_feature<'a>(
         &mut self,
@@ -135,6 +163,34 @@ impl LevelAccess for Level {
             _ => None,
         }
     }
+    fn structure_grow(&self, _: BlockPos, cells: &[[i32; 3]]) {
+        self.reported_cells.borrow_mut().extend_from_slice(cells);
+    }
+    fn has_growth_policy(&self) -> bool {
+        self.growth_denials.is_some()
+    }
+    fn cancel_block_physics(&self, pos: BlockPos, _: BlockStateId, _: bool) -> bool {
+        self.physics_denials.contains(&pos)
+    }
+    fn allow_growth_candidate(
+        &self,
+        origin: BlockPos,
+        pos: BlockPos,
+        structure: bool,
+        fertilized: bool,
+        player: Option<GrowthPlayer<'_>>,
+    ) -> bool {
+        self.growth_candidates.borrow_mut().push(GrowthCandidate {
+            origin,
+            pos,
+            structure,
+            fertilized,
+            player: player.map(|actor| (actor.uuid, actor.name.to_owned(), actor.permission_level)),
+        });
+        self.growth_denials
+            .as_ref()
+            .is_none_or(|denied| !denied.contains(&pos))
+    }
 }
 
 struct World {
@@ -154,6 +210,7 @@ impl World {
             level: Level {
                 blocks: HashMap::new(),
                 air: f.behaviours.air(),
+                spawner: f.registry.default_state("minecraft:spawner").unwrap(),
                 random: LegacyRandom::new(seed),
                 events: Vec::new(),
                 biome: "minecraft:plains",
@@ -166,6 +223,11 @@ impl World {
                 crop_asked: Vec::new(),
                 crop_grown: Vec::new(),
                 eyeblossom_system: None,
+                reported_cells: Default::default(),
+                growth_denials: None,
+                growth_candidates: RefCell::default(),
+                physics_denials: HashSet::new(),
+                raw_writes: 0,
             },
             f,
             ticks,
@@ -255,21 +317,28 @@ fn oak_sapling_grows_with_bone_meal() {
 #[test]
 fn a_tree_with_bees_fills_its_nest() {
     let Some(f) = fixture() else { return };
-    let mut w = World::new(f, 3);
-    w.floor("grass_block", 12);
-    let origin = BlockPos::new(0, 64, 0);
-    let placed = f.behaviours.place_feature(
-        &mut w.level,
-        &mut w.ticks,
-        "minecraft:fancy_oak_bees",
-        origin,
-    );
-    assert_eq!(placed.map(|p| p.0), Some(true));
+    let grow = |denials| {
+        let mut w = World::new(f, 3);
+        w.floor("grass_block", 12);
+        w.level.growth_denials = denials;
+        let origin = BlockPos::new(0, 64, 0);
+        assert!(
+            f.behaviours
+                .sim(&mut w.level, &mut w.ticks)
+                .capture_structure(origin, |sim| {
+                    sim.place_configured_feature("minecraft:fancy_oak_bees", origin)
+                })
+        );
+        assert_eq!(w.name(origin), "minecraft:oak_log");
+        w
+    };
+    let w = grow(None);
     assert_eq!(w.count("bee_nest"), 1);
-    let [(at, nbt)] = &w.level.block_entities[..] else {
+    let [(at, state, nbt)] = &w.level.block_entities[..] else {
         panic!("one block entity: {:?}", w.level.block_entities);
     };
     assert_eq!(w.name(*at), "minecraft:bee_nest");
+    assert_eq!(*state, w.level.block_state(*at));
     let Some(horizon_core::nbt::Tag::List(bees)) = nbt.get(&"bees".into()) else {
         panic!("bees: {nbt:?}");
     };
@@ -277,7 +346,199 @@ fn a_tree_with_bees_fills_its_nest() {
         (2..=3).contains(&bees.len()),
         "BeehiveDecorator stores 2 or 3 bees"
     );
+
+    let allowed = grow(Some(HashSet::new()));
+    assert_eq!(allowed.level.block_entities, w.level.block_entities);
+    assert_eq!(allowed.level.block_state(*at), *state);
+
+    let denied = grow(Some(HashSet::from([*at])));
+    assert_eq!(denied.count("bee_nest"), 0);
+    assert!(denied.level.block_entities.is_empty());
 }
+
+#[test]
+#[ignore = "daily"]
+fn a_growth_feature_configures_only_the_accepted_spawner() {
+    use horizon_core::nbt::Tag;
+    let Some(f) = fixture() else { return };
+    let origin = BlockPos::new(0, 64, 0);
+    let grower = super::growth::grower("dark_oak").unwrap();
+    let grow = |denials| {
+        let mut w = World::new(f, 173);
+        let stone = w.id("stone", &[]);
+        for x in -5i32..=5 {
+            for y in -2..=4 {
+                for z in -5i32..=5 {
+                    let room = (0..=3).contains(&y) && x.abs() <= 2 && z.abs() <= 2;
+                    let doorway = (0..=1).contains(&y) && (3..=5).contains(&x) && z == 0;
+                    if !room && !doorway {
+                        w.put(origin.offset(x, y, z), stone);
+                    }
+                }
+            }
+        }
+        let sapling = w.id("dark_oak_sapling", &[("stage", "1")]);
+        w.put(origin.offset(0, -1, 0), w.id("dirt", &[]));
+        w.put(origin, sapling);
+        w.level.supplied = Some("minecraft:monster_room");
+        w.level.growth_denials = denials;
+        assert!(
+            f.behaviours
+                .sim(&mut w.level, &mut w.ticks)
+                .grow_tree(grower, origin, sapling)
+        );
+        w
+    };
+
+    let ordinary = grow(None);
+    assert_eq!(ordinary.name(origin), "minecraft:spawner");
+    let [(at, state, tag)] = &ordinary.level.block_entities[..] else {
+        panic!("the room configures exactly one spawner");
+    };
+    assert_eq!(*at, origin);
+    assert_eq!(*state, ordinary.level.spawner);
+    let nbt = Tag::Compound(tag.clone());
+    let Some(Tag::String(kind)) = nbt
+        .get("SpawnData")
+        .and_then(|data| data.get("entity"))
+        .and_then(|entity| entity.get("id"))
+    else {
+        panic!("the spawner contains its selected mob");
+    };
+    assert!(matches!(
+        kind.to_string().as_deref(),
+        Ok("minecraft:skeleton" | "minecraft:zombie" | "minecraft:spider")
+    ));
+
+    let allowed = grow(Some(HashSet::new()));
+    assert_eq!(allowed.name(origin), "minecraft:spawner");
+    assert_eq!(allowed.level.block_entities, ordinary.level.block_entities);
+
+    let denied = grow(Some(HashSet::from([origin])));
+    assert_ne!(denied.name(origin), "minecraft:spawner");
+    assert!(
+        denied
+            .level
+            .growth_candidates
+            .borrow()
+            .iter()
+            .any(|candidate| { candidate.pos == origin && candidate.structure })
+    );
+    assert!(denied.level.block_entities.is_empty());
+}
+
+#[test]
+#[ignore = "daily"]
+fn growth_waterlogging_preserves_chest_contents_until_the_block_is_replaced() {
+    use crate::worldgen::structure::processor::{PlaceSettings, place_in_world};
+    use crate::worldgen::structure::{BlockInfo, Rotation, StructureTemplate, save_nbt};
+    use horizon_core::nbt::{Compound, Tag};
+
+    let Some(f) = fixture() else { return };
+    let features = f.behaviours.live_features().unwrap();
+    let resources = features.structure_resources().unwrap();
+    let kept = BlockPos::new(0, 64, 0);
+    let replaced = kept.offset(4, 0, 0);
+    let rebuilt = kept.offset(8, 0, 0);
+    let grow = |capture| {
+        let mut w = World::new(f, 3);
+        let dry_chest = w.id("chest", &[("waterlogged", "false")]);
+        let wet_chest = w.id("chest", &[("waterlogged", "true")]);
+        let water = w.id("water", &[("level", "0")]);
+        let stone = w.id("stone", &[]);
+        let nbt = Compound::from([
+            ("id".into(), Tag::String("minecraft:chest".into())),
+            (
+                "Items".into(),
+                Tag::List(vec![Tag::compound([
+                    ("Slot", Tag::Byte(7)),
+                    ("id", Tag::String("minecraft:diamond".into())),
+                    ("count", Tag::Int(3)),
+                ])]),
+            ),
+        ]);
+        let tag = save_nbt(
+            f.registry,
+            &resources.transforms,
+            [1; 3],
+            vec![BlockInfo {
+                pos: [0; 3],
+                state: dry_chest,
+                nbt: Some(Box::new(nbt)),
+            }],
+            &[],
+            horizon_core::version::DATA_VERSION,
+        );
+        let template = StructureTemplate::from_nbt(&tag, f.registry, &resources.transforms);
+        let all_positions = [kept, replaced, rebuilt];
+        let kept_only = [kept];
+        let positions = if capture {
+            &all_positions[..]
+        } else {
+            &kept_only[..]
+        };
+        for &pos in positions {
+            w.put(pos.offset(0, -1, 0), stone);
+            w.put(pos, water);
+        }
+        if capture {
+            w.level.growth_denials = Some(HashSet::new());
+        }
+        assert!(
+            f.behaviours
+                .sim(&mut w.level, &mut w.ticks)
+                .capture_structure(kept, |sim| {
+                    for pos in positions {
+                        let at = [pos.x, pos.y, pos.z];
+                        let mut world = super::feature_world::LevelFeatureWorld {
+                            sim,
+                            features: &features,
+                            placed: Vec::new(),
+                            entities: Vec::new(),
+                        };
+                        assert!(
+                            place_in_world(
+                                &mut world,
+                                &resources,
+                                &template,
+                                at,
+                                at,
+                                &mut PlaceSettings::new(Rotation::None),
+                                None,
+                                flags::UPDATE_CLIENTS,
+                            )
+                            .unwrap()
+                        );
+                        assert_eq!(sim.state(*pos), wet_chest);
+                    }
+                    if capture {
+                        assert!(sim.set_block(replaced, stone, flags::UPDATE_NONE));
+                        assert!(sim.set_block(rebuilt, stone, flags::UPDATE_NONE));
+                        assert!(sim.set_block(rebuilt, wet_chest, flags::UPDATE_NONE));
+                    }
+                    true
+                })
+        );
+        assert_eq!(w.level.block_state(kept), wet_chest);
+        if capture {
+            assert_eq!(w.level.block_state(replaced), stone);
+            assert_eq!(w.level.block_state(rebuilt), wet_chest);
+        }
+        w
+    };
+
+    let ordinary = grow(false);
+    let [(pos, _, expected)] = &ordinary.level.block_entities[..] else {
+        panic!("ordinary placement installs the template chest contents");
+    };
+    assert_eq!(*pos, kept);
+    let staged = grow(true);
+    assert_eq!(
+        staged.level.block_entities,
+        [(kept, staged.level.block_state(kept), expected.clone())]
+    );
+}
+
 #[test]
 fn single_saplings_grow() {
     grow("birch_sapling", "dirt", &[(0, 0)], "birch_log");
@@ -574,6 +835,190 @@ fn random_ticks_advance_sapling_stage_then_grow() {
     }
     assert_eq!(w.name(pos), "minecraft:oak_log");
 }
+
+#[test]
+#[ignore = "daily"]
+fn natural_structure_filters_the_final_trunk_without_interrupting_the_rest_of_the_tree() {
+    let Some(f) = fixture() else { return };
+    let mut w = World::new(f, 3);
+    w.floor("grass_block", 8);
+    let pos = BlockPos::new(0, 64, 0);
+    let target = BlockPos::new(0, 65, 0);
+    let sapling = w.id("oak_sapling", &[("stage", "1")]);
+    w.put(pos, sapling);
+    w.level.growth_denials = Some(HashSet::from([target]));
+    for _ in 0..2000 {
+        if w.name(pos) != "minecraft:oak_sapling" {
+            break;
+        }
+        f.behaviours.random_tick(&mut w.level, &mut w.ticks, pos);
+    }
+    assert_eq!(w.name(pos), "minecraft:oak_log");
+    assert_eq!(w.name(target), "minecraft:air");
+    assert!(w.count("oak_leaves") > 0);
+    let reported = w.level.reported_cells.borrow();
+    assert!(reported.contains(&[pos.x, pos.y, pos.z]));
+    assert!(!reported.contains(&[target.x, target.y, target.z]));
+    assert!(
+        w.level
+            .growth_candidates
+            .borrow()
+            .contains(&GrowthCandidate {
+                origin: pos,
+                pos: target,
+                structure: true,
+                fertilized: false,
+                player: None,
+            })
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn failed_tree_growth_notifies_an_observer_without_writing_the_sapling_again() {
+    let Some(f) = fixture() else { return };
+    let pos = BlockPos::new(0, 64, 0);
+    let facing_source = pos.offset(-1, 0, 0);
+    let facing_away = pos.offset(1, 0, 0);
+
+    for fertilized in [false, true] {
+        for (deny_growth, deny_physics) in [(false, false), (true, false), (false, true)] {
+            let mut w = World::new(f, 3);
+            w.floor("grass_block", 3);
+            let sapling = w.id("oak_sapling", &[("stage", "1")]);
+            let observer = w.id("observer", &[("facing", "east"), ("powered", "false")]);
+            w.put(pos, sapling);
+            w.put(pos.offset(0, 1, 0), w.id("stone", &[]));
+            w.put(facing_source, observer);
+            w.put(facing_away, observer);
+            w.level.growth_denials = Some(deny_growth.then_some(pos).into_iter().collect());
+            if deny_physics {
+                w.level.physics_denials.insert(pos);
+            }
+
+            if fertilized {
+                for _ in 0..64 {
+                    assert!(w.bone_meal(pos));
+                    if !w.level.growth_candidates.borrow().is_empty() {
+                        break;
+                    }
+                }
+            } else {
+                f.behaviours
+                    .sim(&mut w.level, &mut w.ticks)
+                    .advance_tree(pos, sapling);
+            }
+
+            assert_eq!(
+                w.level.growth_candidates.borrow().as_slice(),
+                &[GrowthCandidate {
+                    origin: pos,
+                    pos,
+                    structure: true,
+                    fertilized,
+                    player: None,
+                }],
+            );
+            assert_eq!(w.level.block_state(pos), sapling);
+            assert_eq!(w.level.raw_writes, 0);
+            let observer = f.behaviours.block(observer);
+            assert_eq!(
+                w.ticks.has_block_tick(facing_source, observer),
+                !deny_growth && !deny_physics,
+                "fertilized={fertilized}, deny_growth={deny_growth}, deny_physics={deny_physics}",
+            );
+            assert!(!w.ticks.has_block_tick(facing_away, observer));
+        }
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn fertilizer_filters_the_unchosen_face_with_player_and_dispenser_provenance() {
+    let Some(f) = fixture() else { return };
+    let pos = BlockPos::new(0, 70, 0);
+    let target = BlockPos::new(0, 69, 0);
+    let player = GrowthPlayer {
+        uuid: 42,
+        name: "Farmer",
+        permission_level: 2,
+    };
+    for actor in [Some(player), None] {
+        let mut w = World::new(f, 7);
+        w.put(pos, w.id("rooted_dirt", &[]));
+        w.level.growth_denials = Some(HashSet::from([target]));
+        let success = if let Some(player) = actor {
+            f.behaviours.use_bone_meal_by(
+                &mut w.level,
+                &mut w.ticks,
+                pos,
+                Direction::Up,
+                (None, None),
+                Some(player),
+            )
+        } else {
+            f.behaviours
+                .dispense_bone_meal(&mut w.level, &mut w.ticks, pos, None, None)
+        };
+        assert!(
+            success,
+            "valid bone meal retains its normal use/consumption result"
+        );
+        assert_eq!(w.name(target), "minecraft:air");
+        assert_eq!(
+            w.level.growth_candidates.borrow().as_slice(),
+            &[GrowthCandidate {
+                origin: pos,
+                pos: target,
+                structure: false,
+                fertilized: true,
+                player: actor.map(|player| (
+                    player.uuid,
+                    player.name.to_owned(),
+                    player.permission_level
+                )),
+            }]
+        );
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn filtered_growth_candidate_does_not_drop_the_protected_block() {
+    let Some(f) = fixture() else { return };
+    let mut w = World::new(f, 17);
+    let origin = BlockPos::new(0, 64, 0);
+    let denied = BlockPos::new(1, 64, 0);
+    let allowed = BlockPos::new(2, 64, 0);
+    let stone = w.id("stone", &[]);
+    let fungus = w.id("crimson_fungus", &[]);
+    w.put(denied, stone);
+    w.put(allowed, stone);
+    w.level.growth_denials = Some(HashSet::from([denied]));
+    assert!(
+        f.behaviours
+            .sim(&mut w.level, &mut w.ticks)
+            .capture_structure(origin, |sim| {
+                for pos in [denied, allowed] {
+                    assert!(sim.destroy_block(pos, true, 512));
+                    assert!(sim.set_block(pos, fungus, flags::UPDATE_NONE));
+                }
+                true
+            })
+    );
+    assert_eq!(w.level.block_state(denied), stone);
+    assert_eq!(w.level.block_state(allowed), fungus);
+    let dropped: Vec<_> = w
+        .level
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            LevelEvent::DropResources { pos, state } => Some((*pos, *state)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dropped, vec![(allowed, stone)]);
+}
 #[test]
 fn grass_bone_meal_places_grass_and_flowers() {
     let Some(f) = fixture() else { return };
@@ -819,9 +1264,9 @@ fn place_feature_fills_the_bonus_chest() {
         .level
         .block_entities
         .iter()
-        .filter(|(at, _)| w.name(*at) == "minecraft:chest")
+        .filter(|(at, _, _)| w.name(*at) == "minecraft:chest")
         .collect();
-    let [(_, nbt)] = &chests[..] else {
+    let [(_, _, nbt)] = &chests[..] else {
         panic!("one chest: {:?}", w.level.block_entities);
     };
     use horizon_core::nbt::Tag;
@@ -887,12 +1332,12 @@ fn place_feature_end_gateway_return_leads_to_its_exit() {
         .expect("end_gateway_return is a feature");
     assert!(placed, "vanilla reports success");
     assert_eq!(w.name(origin), "minecraft:end_gateway");
-    let Some((_, nbt)) = w
+    let Some((_, _, nbt)) = w
         .level
         .block_entities
         .iter()
         .rev()
-        .find(|(at, _)| *at == origin)
+        .find(|(at, _, _)| *at == origin)
     else {
         panic!("a gateway block entity: {:?}", w.level.block_entities);
     };

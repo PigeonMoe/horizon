@@ -140,6 +140,8 @@ mod falling;
 mod feature_world;
 mod fluids;
 mod growth;
+mod growth_capture;
+pub use growth_capture::GrowthPlayer;
 mod hooks;
 mod interact;
 pub mod pistons;
@@ -236,7 +238,9 @@ pub use pistons::{BlockEventData, MovingPiston};
 pub use place::{PlaceContext, PlaceOutcome, PlacementContext, PlacementPreview, PlacementSource};
 pub use portal::PortalShape;
 pub use states::{BlockId, PropKey, StateTable};
-pub use tick::{Precipitation, PrecipitationKind, RandomTickMask, RandomTickMaskUpdate};
+pub use tick::{
+    LightningCopperWorld, Precipitation, PrecipitationKind, RandomTickMask, RandomTickMaskUpdate,
+};
 pub use ticks::Ticks;
 
 /// `Block.UPDATE_*` flags accepted by [`Behaviours::set_block`].
@@ -360,6 +364,17 @@ pub enum EntityQuery {
     /// Arrows only (`AbstractArrow`, thrown tridents included): the entities
     /// a wooden button senses.
     Arrows,
+}
+
+/// How an entity-sensing block checks eligible candidates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockTriggerCount {
+    /// A binary detector checks until one entity can activate it.
+    Any,
+    /// A weighted pressure plate counts every permitted entity.
+    All,
+    /// A wooden button checks only the first arrow in its hit box.
+    First,
 }
 
 /// The UUID of a player excluded from a level event.
@@ -494,6 +509,10 @@ pub enum Spread {
     /// Fire spreads to the block or burns it (`FireBlock.tick`,
     /// `checkBurnOut`).
     Fire,
+    /// Existing vegetation, buds or sculk propagate into a target block.
+    Growth,
+    /// A dragon egg moves to the first valid destination on interaction.
+    DragonEgg,
 }
 
 mod block_entity_neighbors;
@@ -585,6 +604,20 @@ pub trait LevelAccess: BlockEntityNeighbors {
     ) -> Option<std::borrow::Cow<'a, str>> {
         feature.map(std::borrow::Cow::Borrowed)
     }
+    fn has_growth_policy(&self) -> bool {
+        false
+    }
+    /// Before applying one captured structure or fertilizer candidate.
+    fn allow_growth_candidate(
+        &self,
+        _origin: BlockPos,
+        _pos: BlockPos,
+        _structure: bool,
+        _fertilized: bool,
+        _player: Option<GrowthPlayer<'_>>,
+    ) -> bool {
+        true
+    }
     /// Whether a crop-like block grows on this random tick (NeoForge's
     /// `CommonHooks.canCropGrow`). `vanilla` is the game's own answer, its
     /// random roll already drawn.
@@ -603,10 +636,29 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn allow_moisture_change(&self, _pos: BlockPos, _from: i32, _to: i32) -> bool {
         true
     }
+    fn has_sponge_absorb_policy(&self) -> bool {
+        false
+    }
+    /// Whether this sponge may change a candidate found in its water traversal.
+    fn allow_sponge_absorb(&self, _sponge: BlockPos, _pos: BlockPos) -> bool {
+        true
+    }
     fn observe_sponge_absorb(&self, _pos: BlockPos) {}
     /// A feature grew from `source` (a sapling or a fungus) and changed `placed`, in order. The
     /// blocks are already in the world; nothing is answered. Asked only when the feature placed.
     fn structure_grow(&self, _source: BlockPos, _placed: &[[i32; 3]]) {}
+    /// Whether a falling block may replace this block at takeoff or landing.
+    fn allow_falling_block_change(
+        &self,
+        _pos: BlockPos,
+        _origin: Option<(LevelKey, BlockPos)>,
+    ) -> bool {
+        true
+    }
+    /// The effective redstone current after mods respond to a proposed change.
+    fn redstone_current(&self, _pos: BlockPos, _old: i32, new: i32) -> i32 {
+        new
+    }
     fn allow_block_fade(&self, _pos: BlockPos, _from: BlockStateId, _to: BlockStateId) -> bool {
         true
     }
@@ -1382,6 +1434,25 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// tripwires under `query`.
     fn count_entities(&self, _area: Aabb, _query: EntityQuery) -> usize {
         0
+    }
+    /// Whether the entity already known to be touching a block may activate it.
+    fn allow_entity_block_trigger(&self, _pos: BlockPos, _entity: u32) -> bool {
+        true
+    }
+    /// Candidates whose contact may activate the specified block.
+    fn count_block_triggers(
+        &self,
+        _pos: BlockPos,
+        area: Aabb,
+        query: EntityQuery,
+        count: BlockTriggerCount,
+    ) -> usize {
+        let observed = self.count_entities(area, query);
+        if count == BlockTriggerCount::All {
+            observed
+        } else {
+            observed.min(1)
+        }
     }
     /// `ServerLevel.shouldTickBlocksAt`: ticket range, independent of chunk ticking readiness.
     fn should_tick_blocks_at(&self, _chunk: ChunkPos) -> bool {
@@ -2250,6 +2321,7 @@ pub(crate) struct Sim<'a, L: LevelAccess + ?Sized> {
     /// above the build limit during this placement, so vanilla would have
     /// told the placing server player (`sendBuildLimitMessage`).
     pub scaffolding_too_high: bool,
+    growth_capture: Option<Box<growth_capture::GrowthCapture>>,
 }
 /// A read-only view of a level for the queries that change nothing: `SignalGetter`,
 /// and the block, shape and moving-piston reads its wire connections ask. `Sim`
@@ -2300,6 +2372,7 @@ impl Behaviours {
             signal_ticks: None,
             wire_signal_off: std::cell::Cell::new(false),
             scaffolding_too_high: false,
+            growth_capture: None,
         }
     }
 }

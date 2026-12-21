@@ -5,6 +5,8 @@
 #[path = "../../creatures/biome_facts.rs"]
 pub(super) mod biome_facts;
 #[cfg(test)]
+mod block_change_tests;
+#[cfg(test)]
 mod borrowed_panic_tests;
 mod borrowed_tick;
 mod breeding;
@@ -3877,6 +3879,9 @@ impl Game<'_> {
                 MobEvent::PlaceBlock { mob, pos, state } => {
                     self.mob_place_block(mob, pos, state)?
                 }
+                MobEvent::FormSnow { golem, pos, state } => {
+                    self.snow_golem_form_snow(golem, pos, state)?
+                }
                 MobEvent::CropRaided {
                     pos,
                     state,
@@ -4043,19 +4048,64 @@ impl Game<'_> {
                         self.mob_poof(mob);
                     }
                 }
+                MobEvent::DestroyBlockWithoutLoot { mob, pos, expected } => {
+                    let from = self.world.block(pos[0], pos[1], pos[2]);
+                    if from != expected {
+                        continue;
+                    }
+                    let Some(kind) = self
+                        .mobs
+                        .iter()
+                        .find(|m| m.id == mob)
+                        .map(|m| m.kind.id.clone())
+                    else {
+                        continue;
+                    };
+                    let behaviours = self.res.behaviours();
+                    let to = behaviours.legacy_block(behaviours.fluid(from));
+                    let mut cancel = false;
+                    self.native_entity_change_block_pre(
+                        crate::game::native_hooks::EntityChangeBlockPreCall {
+                            player: None,
+                            entity: Some(mob),
+                            kind: &kind,
+                            pos,
+                            from,
+                            to,
+                            cancel: &mut cancel,
+                        },
+                    );
+                    if !cancel {
+                        let at = BlockPos::new(pos[0], pos[1], pos[2]);
+                        if self
+                            .with_level(|b, level, ticks| b.destroy_block(level, ticks, at, false))
+                        {
+                            let facts = self.res.facts();
+                            let old_name = facts.get(from).name.clone();
+                            let new_name = facts.get(to).name.clone();
+                            self.native_entity_change_block(mob, &kind, pos, &old_name, &new_name);
+                        }
+                        self.process_level_events()?;
+                    }
+                }
                 MobEvent::BreakBlock {
                     pos,
                     drop,
                     by,
                     breaker,
                 } => {
+                    if let Some(mob) = by
+                        && !self.mob_may_destroy(mob, pos)
+                    {
+                        continue;
+                    }
+                    let old = self.world.block(pos[0], pos[1], pos[2]);
                     if let Some(mob) = by {
-                        if !self.mob_may_destroy(mob, pos) {
+                        if self.mob_break_replaced(mob, pos, old) {
                             continue;
                         }
                         broke.push(mob);
                     }
-                    let old = self.world.block(pos[0], pos[1], pos[2]);
                     // Block.spawnDestroyParticles. 26.4 dropped
                     // BaseFireBlock's empty override, so fire breaks emit
                     // the generic destroy particles too.
@@ -6319,12 +6369,17 @@ impl Game<'_> {
             ArrowEvent::Block {
                 pos,
                 reaction,
+                projectile,
+                kind,
+                owner_uuid,
                 owner,
                 guest,
             } => match reaction {
                 BlockReaction::PrimeTnt => {
                     // `TntBlock.onProjectileHit`: the arrow's owner lights it.
-                    if self.tnt_prime_allowed(pos) {
+                    if self.mob_block_change_allowed(projectile, kind, [pos.x, pos.y, pos.z])
+                        && self.tnt_prime_allowed(pos)
+                    {
                         let owner = guest.map(|_| Who::Player).or(owner);
                         self.spawn_primed_tnt(pos, false, owner, guest);
                         self.with_level(|b, level, ticks| b.remove_block(level, ticks, pos, false));
@@ -6332,7 +6387,14 @@ impl Game<'_> {
                     }
                 }
                 BlockReaction::Light(lit) => {
-                    let _ = self.level_set([pos.x, pos.y, pos.z], lit);
+                    let shooter = owner_uuid.or_else(|| {
+                        (guest.is_some() || owner == Some(Who::Player))
+                            .then(|| self.player_uuid_of(guest))
+                            .flatten()
+                    });
+                    if self.arrow_block_ignite_allowed(pos, kind, shooter) {
+                        let _ = self.level_set([pos.x, pos.y, pos.z], lit);
+                    }
                 }
             },
             ArrowEvent::SplashEvent => {
@@ -7424,9 +7486,7 @@ impl Game<'_> {
                             .is_air(self.world.block(fire[0], fire[1], fire[2]))
                     {
                         let at = BlockPos::new(fire[0], fire[1], fire[2]);
-                        let state =
-                            self.with_level(|b, level, ticks| b.fire_state_for(level, ticks, at));
-                        self.level_set(fire, state)?;
+                        self.ignite_block_from(at, "fireball", None)?;
                     }
                 }
                 Hit::None => {}

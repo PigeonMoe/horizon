@@ -196,17 +196,16 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         self.falling_block_fall(pos, state, None);
                     }
                 }
-                Class::Farmland => {
+                Class::Farmland | Class::Path => {
                     if !self.can_survive(state, pos) {
                         self.turn_to_base_block(pos, state);
                     }
                 }
-                Class::Path => self.turn_to_base_block(pos, state),
                 Class::Fire => self.fire_tick(pos, state),
                 Class::Frogspawn => {
                     if !self.can_survive(state, pos) {
                         self.destroy_block(pos, false, 512);
-                    } else {
+                    } else if self.level.allow_block_fade(pos, state, b.air()) {
                         self.emit(LevelEvent::BlockEvent {
                             pos,
                             state,
@@ -222,12 +221,16 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 }
                 // LecternBlock.tick: the page-turn pulse ends.
                 Class::Lectern => {
-                    self.set_block_and_update(pos, b.table.set_bool(state, p.powered, false));
-                    self.lectern_update_below(pos, state);
+                    if !b.table.bool(state, p.powered) || self.allow_binary_redstone(pos, false) {
+                        self.set_block_and_update(pos, b.table.set_bool(state, p.powered, false));
+                        self.lectern_update_below(pos, state);
+                    }
                 }
                 Class::LightningRod => {
-                    self.set_block_and_update(pos, b.table.set_bool(state, p.powered, false));
-                    self.lightning_rod_update_neighbors(pos, state);
+                    if !b.table.bool(state, p.powered) || self.allow_binary_redstone(pos, false) {
+                        self.set_block_and_update(pos, b.table.set_bool(state, p.powered, false));
+                        self.lightning_rod_update_neighbors(pos, state);
+                    }
                 }
                 Class::Liquid => {
                     if self.should_bubble_column_occupy(state) {
@@ -256,7 +259,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     }
                 }
                 Class::Target => {
-                    if b.table.int(state, p.power) != 0 {
+                    let old = b.table.int(state, p.power);
+                    if old != 0 && self.level.redstone_current(pos, old, 0) == 0 {
                         self.set_block_and_update(pos, b.table.set_int(state, p.power, 0));
                     }
                 }
@@ -426,8 +430,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                             && self.raw_brightness(above(pos), 0) >= 9
                         {
                             let height = self.bamboo_height_below(pos) + 1;
-                            if height < 16 && self.level.crop_grow_pre(pos, state, roll) {
-                                self.bamboo_grow(state, pos, height);
+                            if height < 16
+                                && self.level.crop_grow_pre(pos, state, roll)
+                                && self.bamboo_grow(state, pos, height)
+                            {
                                 self.level.crop_grow_post(pos, state);
                             }
                         }
@@ -477,10 +483,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                             && self.growing_plant_can_grow_into(state, self.state(growth))
                         {
                             let next = self.growing_plant_grow_into_state(state);
-                            self.set_block_and_update(growth, next);
-                            // The hook gets the new head as the original state.
-                            let grown = self.state(growth);
-                            self.level.crop_grow_post(growth, grown);
+                            if self.set_growth_spread(pos, growth, next, 3) {
+                                // The hook gets the new head as the original state.
+                                let grown = self.state(growth);
+                                self.level.crop_grow_post(growth, grown);
+                            }
                         }
                     }
                 }
@@ -533,7 +540,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 }
                 Class::Nylium => {
                     if !self.can_be_nylium(state, pos) {
-                        self.set_block_and_update(pos, b.default_of(b.named.netherrack));
+                        let netherrack = b.default_of(b.named.netherrack);
+                        if self.level.allow_block_fade(pos, state, netherrack) {
+                            self.set_block_and_update(pos, netherrack);
+                        }
                     }
                 }
                 Class::PitcherCrop => {
@@ -619,7 +629,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
 
     pub(crate) fn turn_to_base_block(&mut self, pos: BlockPos, state: BlockStateId) {
         let b = self.b;
-        let base = b.data(state).link.unwrap_or(b.named.dirt);
+        let base = b.default_of(b.data(state).link.unwrap_or(b.named.dirt));
+        if !self.level.allow_block_fade(pos, state, base) {
+            return;
+        }
         // Block.pushEntitiesUp(state, base, level, pos): the game lifts what
         // stands in the new block's added top onto it.
         self.emit(LevelEvent::BlockEvent {
@@ -627,7 +640,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             state,
             kind: "push_entities_up",
         });
-        let next = b.default_of(base);
+        let next = base;
         self.set_block_and_update(pos, next);
         self.game_event_state(pos, "minecraft:block_change", next);
     }
@@ -950,11 +963,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let b = self.b;
         let age = b.table.int(state, b.props.age);
         if age < 3 {
-            self.set_block(pos, b.table.set_int(state, b.props.age, age + 1), 2);
-            // `CrackingIceBlock.slightlyMelt` (26.4): the frosted block's
-            // cracking sound and particle are null/no-op, but the block
-            // change is heard.
-            self.game_event_state(pos, "minecraft:block_change", state);
+            let older = b.table.set_int(state, b.props.age, age + 1);
+            if self.level.allow_block_fade(pos, state, older) {
+                self.set_block(pos, older, 2);
+                self.game_event_state(pos, "minecraft:block_change", state);
+            }
             false
         } else {
             self.ice_melt(pos, state);
@@ -1209,11 +1222,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     pub(crate) fn sapling_advance_tree(&mut self, pos: BlockPos, state: BlockStateId) {
         self.advance_tree(pos, state);
     }
-    fn mushroom_random_tick(&mut self, state: BlockStateId, mut pos: BlockPos) {
+    fn mushroom_random_tick(&mut self, state: BlockStateId, source: BlockPos) {
         let b = self.b;
         if self.rand_int(25) != 0 {
             return;
         }
+        let mut pos = source;
         // canSpread: at most four of this mushroom within a 9x3x9 box.
         let block = b.block(state);
         let mut max = 5;
@@ -1237,7 +1251,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             offset = self.mushroom_offset(pos);
         }
         if self.mushroom_can_spread_to(offset) {
-            self.set_block(offset, state, 2);
+            self.set_growth_spread(source, offset, state, 2);
         }
     }
     /// `MushroomBlock.canSpreadTo` (26.4): empty, and either a light-overriding
@@ -1302,7 +1316,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let b = self.b;
         let base = b.data(state).link.unwrap_or(b.named.dirt);
         if !self.snowy_can_stay_alive(state, pos) {
-            self.set_block_and_update(pos, b.default_of(base));
+            let dirt = b.default_of(base);
+            if self.level.allow_block_fade(pos, state, dirt) {
+                self.set_block_and_update(pos, dirt);
+            }
             return;
         }
         if self.max_local_raw_brightness(above(pos)) < 9 {
@@ -1319,7 +1336,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 && !b.is_water_fluid(self.fluid_at(above(test)).kind())
             {
                 let snowy = b.in_set(self.above_state(test), &b.tags.snow);
-                self.set_block_and_update(test, b.table.set_bool(default, b.props.snowy, snowy));
+                self.set_growth_spread(
+                    pos,
+                    test,
+                    b.table.set_bool(default, b.props.snowy, snowy),
+                    3,
+                );
             }
         }
     }
@@ -1363,14 +1385,18 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 b.props.waterlogged,
                 fluid == crate::fluid::FluidState::WATER,
             );
-            self.set_block_and_update(grow, state);
+            if can_cluster_grow {
+                self.set_growth_spread(pos, grow, state, 3);
+            } else {
+                self.set_block_and_update(grow, state);
+            }
         }
     }
     pub(crate) fn bamboo_sapling_grow(&mut self, pos: BlockPos) {
         let b = self.b;
         let bamboo = b.default_of(b.named.bamboo);
         let state = b.table.set_text(bamboo, b.props.leaves, "small");
-        self.set_block(above(pos), state, 3);
+        self.set_growth_spread(pos, above(pos), state, 3);
     }
     pub(crate) fn bamboo_height_below(&self, pos: BlockPos) -> i32 {
         let mut height = 0;
@@ -1397,13 +1423,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         height
     }
     /// `BambooStalkBlock.growBamboo`.
-    pub(crate) fn bamboo_grow(&mut self, state: BlockStateId, pos: BlockPos, height: i32) {
+    pub(crate) fn bamboo_grow(&mut self, state: BlockStateId, pos: BlockPos, height: i32) -> bool {
         let b = self.b;
         let p = b.props;
         let below_state = self.below_state(pos);
         let below_two = pos.offset(0, -2, 0);
         let below_two_state = self.state(below_two);
         let mut leaves = "none";
+        let mut update_lower_leaves = false;
         if height >= 1 {
             if !b.is_block(below_state, b.named.bamboo)
                 || b.table.text(below_state, p.leaves) == "none"
@@ -1413,18 +1440,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 && b.table.text(below_state, p.leaves) != "none"
             {
                 leaves = "large";
-                if b.is_block(below_two_state, b.named.bamboo) {
-                    self.set_block(
-                        below(pos),
-                        b.table.set_text(below_state, p.leaves, "small"),
-                        3,
-                    );
-                    self.set_block(
-                        below_two,
-                        b.table.set_text(below_two_state, p.leaves, "none"),
-                        3,
-                    );
-                }
+                update_lower_leaves = b.is_block(below_two_state, b.named.bamboo);
             }
         }
         let age = if b.table.int(state, p.age) != 1 && !b.is_block(below_two_state, b.named.bamboo)
@@ -1449,7 +1465,22 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             stage,
         );
         let _ = self.bamboo_height_above(pos);
-        self.set_block(above(pos), next, 3);
+        if !self.set_growth_spread(pos, above(pos), next, 3) {
+            return false;
+        }
+        if update_lower_leaves {
+            self.set_block(
+                below(pos),
+                b.table.set_text(below_state, p.leaves, "small"),
+                3,
+            );
+            self.set_block(
+                below_two,
+                b.table.set_text(below_two_state, p.leaves, "none"),
+                3,
+            );
+        }
+        true
     }
     /// `VineBlock.randomTick`.
     fn vine_random_tick(&mut self, state: BlockStateId, pos: BlockPos) {
@@ -1479,13 +1510,15 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 let cw_test = rel(test, cw);
                 let ccw_test = rel(test, ccw);
                 if cw_face && b.multiface_can_attach(self.state(cw_test), cw) {
-                    self.set_block(
+                    self.set_growth_spread(
+                        pos,
                         test,
                         b.table.set_bool(default, self.direction_prop(cw), true),
                         2,
                     );
                 } else if ccw_face && b.multiface_can_attach(self.state(ccw_test), ccw) {
-                    self.set_block(
+                    self.set_growth_spread(
+                        pos,
                         test,
                         b.table.set_bool(default, self.direction_prop(ccw), true),
                         2,
@@ -1496,7 +1529,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         && self.is_empty_block(cw_test)
                         && b.multiface_can_attach(self.rel_state(pos, cw), opposite)
                     {
-                        self.set_block(
+                        self.set_growth_spread(
+                            pos,
                             cw_test,
                             b.table
                                 .set_bool(default, self.direction_prop(opposite), true),
@@ -1506,7 +1540,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         && self.is_empty_block(ccw_test)
                         && b.multiface_can_attach(self.rel_state(pos, ccw), opposite)
                     {
-                        self.set_block(
+                        self.set_growth_spread(
+                            pos,
                             ccw_test,
                             b.table
                                 .set_bool(default, self.direction_prop(opposite), true),
@@ -1515,7 +1550,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     } else if self.random().next_float() < 0.05
                         && b.multiface_can_attach(self.state(above(test)), Direction::Up)
                     {
-                        self.set_block(test, b.table.set_bool(default, p.up, true), 2);
+                        self.set_growth_spread(pos, test, b.table.set_bool(default, p.up, true), 2);
                     }
                 }
             } else if b.multiface_can_attach(edge, direction) {
@@ -1549,7 +1584,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     .into_iter()
                     .any(|d| b.table.bool(above_state, self.direction_prop(d)))
                 {
-                    self.set_block(above_pos, above_state, 2);
+                    self.set_growth_spread(pos, above_pos, above_state, 2);
                 }
                 return;
             }
@@ -1574,7 +1609,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         .into_iter()
                         .any(|d| b.table.bool(after, self.direction_prop(d)))
                 {
-                    self.set_block(below_pos, after, 2);
+                    self.set_growth_spread(pos, below_pos, after, 2);
                 }
             }
         }
@@ -1608,7 +1643,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             return;
         }
         self.chorus_flower_grow(state, pos, age);
-        self.level.crop_grow_post(pos, state);
+        if self.state(pos) != state {
+            self.level.crop_grow_post(pos, state);
+        }
     }
     fn chorus_flower_grow(&mut self, state: BlockStateId, pos: BlockPos, age: i32) {
         let b = self.b;
@@ -1646,14 +1683,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         };
         let plant_state = b.default_of(plant);
         if grow_up && all_empty(self, above_pos, None) && self.is_empty_block(pos.offset(0, 2, 0)) {
-            let connected = self.chorus_plant_with_connections(pos, plant_state);
-            self.set_block(pos, connected, 2);
-            self.set_block(
-                above_pos,
-                b.table.set_int(b.default_of(block), p.age, age),
-                2,
-            );
-            self.level_event(1033, above_pos, 0);
+            let flower = b.table.set_int(b.default_of(block), p.age, age);
+            if self.set_growth_spread(pos, above_pos, flower, 2) {
+                let connected = self.chorus_plant_with_connections(pos, plant_state);
+                self.set_block(pos, connected, 2);
+                self.level_event(1033, above_pos, 0);
+            }
         } else if age < 4 {
             let mut attempts = self.rand_int(4);
             if pillar_on_support {
@@ -1666,12 +1701,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 if self.is_empty_block(target)
                     && self.is_empty_block(below(target))
                     && all_empty(self, target, Some(direction.opposite()))
-                {
-                    self.set_block(
+                    && self.set_growth_spread(
+                        pos,
                         target,
                         b.table.set_int(b.default_of(block), p.age, age + 1),
                         2,
-                    );
+                    )
+                {
                     self.level_event(1033, target, 0);
                     branched = true;
                 }
@@ -1823,6 +1859,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let modifier = if own == 0 { 0.75 } else { 1.0 };
         if self.random().next_float() < chance * chance * modifier
             && let Some(next) = self.copper_next(state)
+            && self.level.allow_block_form(pos, state, next)
         {
             self.set_block_and_update(pos, next);
         }
@@ -1853,6 +1890,35 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let block = b.table.block_by_name(&format!("minecraft:{next}"))?;
         Some(b.table.with_properties_of(block, state))
     }
+    pub(crate) fn lightning_clear_copper(&mut self, struck: BlockPos) {
+        self.b.lightning_clear_copper_with(self, struck);
+    }
+}
+
+/// World operations for copper cleaning. Writes may be vetoed by the entity's host.
+pub trait LightningCopperWorld {
+    fn block_state(&self, pos: BlockPos) -> BlockStateId;
+    fn random_index(&mut self, bound: i32) -> i32;
+    fn clean_copper(&mut self, pos: BlockPos, from: BlockStateId, to: BlockStateId);
+    fn emit_event(&mut self, event: LevelEvent);
+}
+
+impl<L: LevelAccess + ?Sized> LightningCopperWorld for Sim<'_, L> {
+    fn block_state(&self, pos: BlockPos) -> BlockStateId {
+        self.state(pos)
+    }
+    fn random_index(&mut self, bound: i32) -> i32 {
+        self.rand_int(bound)
+    }
+    fn clean_copper(&mut self, pos: BlockPos, _: BlockStateId, to: BlockStateId) {
+        self.set_block_and_update(pos, to);
+    }
+    fn emit_event(&mut self, event: LevelEvent) {
+        self.emit(event);
+    }
+}
+
+impl Behaviours {
     /// `WeatheringCopper.getPrevious` (and `getFirst` by repeating it) by
     /// registry naming: the block one oxidation step back.
     fn copper_previous_name(path: &str) -> Option<String> {
@@ -1873,60 +1939,73 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     /// One oxidation step back, or all of them: the world's
     /// `neoforge:oxidizables` inverse (`DataMapHooks.getPreviousOxidizedStage`)
     /// first, else by registry naming.
-    fn copper_stepped(&self, state: BlockStateId, all_the_way: bool) -> Option<BlockStateId> {
-        let b = self.b;
+    pub(super) fn copper_stepped(
+        &self,
+        state: BlockStateId,
+        all_the_way: bool,
+    ) -> Option<BlockStateId> {
         let previous = |name: &str| -> Option<String> {
-            b.read_block_maps(|maps| maps.previous_oxidation(name).map(str::to_owned))
+            self.read_block_maps(|maps| maps.previous_oxidation(name).map(str::to_owned))
                 .or_else(|| {
                     let path = Self::copper_previous_name(name.strip_prefix("minecraft:")?)?;
                     Some(format!("minecraft:{path}"))
                 })
         };
-        let start: &str = &b.table.info(b.block(state)).name;
+        let start: &str = &self.table.info(self.block(state)).name;
         let name = if all_the_way {
             first_stage(start, previous)?
         } else {
             previous(start)?
         };
-        let block = b.table.block_by_name(&name)?;
-        Some(b.table.with_properties_of(block, state))
+        let block = self.table.block_by_name(&name)?;
+        Some(self.table.with_properties_of(block, state))
     }
     /// `LightningBolt.clearCopperOnLightningStrike`: the struck copper goes
     /// back to unoxidized, then 3 to 5 random walks of up to 8 steps each
     /// scrape one step of oxidation off the weathering copper they land on.
     /// A waxed block is left as it is but still starts the walks.
-    pub(crate) fn lightning_clear_copper(&mut self, struck: BlockPos) {
-        let b = self.b;
-        let state = self.state(struck);
-        let weathering = b
+    pub fn lightning_clear_copper_with(
+        &self,
+        world: &mut impl LightningCopperWorld,
+        struck: BlockPos,
+    ) {
+        let state = world.block_state(struck);
+        let weathering = self
             .data(state)
             .implements(super::classes::Interface::WeatheringCopper);
-        let waxed = b.table.name(state).starts_with("minecraft:waxed_");
+        let waxed = self.table.name(state).starts_with("minecraft:waxed_");
         if !(weathering || waxed) {
             return;
         }
         if weathering && let Some(first) = self.copper_stepped(state, true) {
-            self.set_block_and_update(struck, first);
+            world.clean_copper(struck, state, first);
         }
-        for _ in 0..self.rand_int(3) + 3 {
+        for _ in 0..world.random_index(3) + 3 {
             let mut at = struck;
-            for _ in 0..self.rand_int(8) + 1 {
+            for _ in 0..world.random_index(8) + 1 {
                 // randomStepCleaningCopper: up to 10 random blocks in the
                 // 3x3x3 cube around the walk's position.
                 let mut next = None;
                 for _ in 0..10 {
-                    let x = at.x - 1 + self.rand_int(3);
-                    let y = at.y - 1 + self.rand_int(3);
-                    let z = at.z - 1 + self.rand_int(3);
+                    let x = at.x - 1 + world.random_index(3);
+                    let y = at.y - 1 + world.random_index(3);
+                    let z = at.z - 1 + world.random_index(3);
                     let candidate = BlockPos::new(x, y, z);
-                    let state = self.state(candidate);
-                    if b.data(state)
+                    let state = world.block_state(candidate);
+                    if self
+                        .data(state)
                         .implements(super::classes::Interface::WeatheringCopper)
                     {
                         if let Some(previous) = self.copper_stepped(state, false) {
-                            self.set_block_and_update(candidate, previous);
+                            world.clean_copper(candidate, state, previous);
                         }
-                        self.level_event(3002, candidate, -1);
+                        // The spark and the walk still advance when protection denies the write.
+                        world.emit_event(LevelEvent::LevelEvent {
+                            id: 3002,
+                            pos: candidate,
+                            data: -1,
+                            source: None,
+                        });
                         next = Some(candidate);
                         break;
                     }

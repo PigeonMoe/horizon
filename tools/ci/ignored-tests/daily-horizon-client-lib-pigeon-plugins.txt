@@ -1,1 +1,8 @@
 horizon-client-lib menu::tests::player_recipe_rules_leave_blocked_results_empty_and_inputs_untouched lib daily resources
+horizon-client-lib mobs::doors::tests::a_guarded_zombie_door_restarts_its_break_progress lib daily resources
+horizon-client-lib mobs::fox::berry_protection_tests::a_fox_leaves_protected_sweet_and_glow_berries_on_the_plant lib daily resources
+horizon-client-lib mobs::golem::tests::snow_trail_queues_each_sample_and_checks_mob_griefing lib daily resources
+horizon-client-lib mobs::living::tests::a_mob_asks_before_cracking_turtle_eggs_on_step_or_landing lib daily resources
+horizon-client-lib mobs::ravager::ravager_crush_tests::a_ravager_leaves_guarded_wheat_and_leaves_alone lib daily resources
+horizon-client-lib mobs::villager_brain::farming_tests::a_guarded_field_keeps_ripe_crops_and_consumes_no_seeds lib daily resources
+horizon-client-lib mobs::wither::tests::a_wither_breaks_only_unprotected_obstacles_and_only_then_plays_its_sound lib daily resources

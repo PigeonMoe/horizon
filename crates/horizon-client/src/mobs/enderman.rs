@@ -539,6 +539,9 @@ impl Goal for TakeBlock {
         {
             return;
         }
+        if !cx.w.may_change_block(m, [x, y, z]) {
+            return;
+        }
         // Enderman.takeBlock: the carried block is normalized to its
         // default state; the BLOCK_DESTROY event below keeps the real one.
         let carried = cx.w.registry.default_state(&name).unwrap_or(state);

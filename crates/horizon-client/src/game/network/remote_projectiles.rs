@@ -459,6 +459,7 @@ impl Game<'_> {
                 join: Default::default(),
                 id,
                 state: BlockStateId(data.max(0) as u32),
+                origin: None,
                 start_pos: BlockPos::default(),
                 position: at,
                 previous: at,

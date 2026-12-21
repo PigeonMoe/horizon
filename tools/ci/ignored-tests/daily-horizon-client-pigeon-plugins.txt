@@ -1,5 +1,8 @@
+horizon-client game::beehives::stay_tests::a_protected_hive_vetoes_honey_without_keeping_its_bee lib daily resources
 horizon-client game::block_entity_ticks::furnace_process_tests::a_live_furnace_timer_write_preserves_inventory_and_precedes_the_native_step lib daily resources
 horizon-client game::block_entity_ticks::furnace_process_tests::stock_furnace_process_preserves_its_generation_and_native_inventory lib daily resources
+horizon-client game::creatures::block_change_tests::living_block_changes_keep_powder_snow_and_grass_when_denied lib daily resources
+horizon-client game::enchant_effects::frost_walker_tests::frost_walker_leaves_refused_source_water_and_places_the_neighbor lib daily resources
 horizon-client game::lan_trading::tests::a_villager_career_reset_survives_another_guests_trade_closing lib daily resources
 horizon-client game::lan_trading::tests::canceling_a_merchant_slot_click_preserves_the_correct_stack lib daily resources
 horizon-client game::machines::dispenser_selection_tests::dispenser_selection_reports_the_slot_and_stack_before_ordinary_dispense lib daily resources
@@ -13,9 +16,13 @@ horizon-client game::native_block_entity_refs::tests::furnace_slots_restore_tran
 horizon-client game::native_block_states::tests::material_facts_match_solid_and_fallable_blocks lib daily resources
 horizon-client game::native_components::english_name_tests::a_default_english_name_uses_the_effective_prototype_and_ignores_the_hover_name lib daily resources
 horizon-client game::native_components::english_name_tests::a_saved_marker_and_item_passenger_keep_their_names_and_rollback_together lib daily resources
+horizon-client game::native_falling::tests::ghosts_keep_spawn_state_and_retire_without_block_effects lib daily resources
 horizon-client game::native_give_stack_tests::saved_gzip_item_export_keeps_count_and_typed_paper_components lib daily resources
 horizon-client game::native_give_stack_tests::saved_gzip_items_use_the_world_codec_and_refuse_partial_data lib daily resources
 horizon-client game::native_give_stack_tests::saved_paper_components_keep_stack_data_and_reject_partial_payloads lib daily resources
+horizon-client game::native_hooks::block_trigger_entity_pre::tests::a_denied_standing_entity_does_not_tilt_or_hide_an_allowed_one lib daily resources
+horizon-client game::native_hooks::block_trigger_entity_pre::tests::redstone_activation_checks_real_players_and_other_entities_per_trigger lib daily resources
+horizon-client game::native_hooks::on_mob_block_break::tests::direct_wither_block_break_respects_veto_and_chest_replacement lib daily resources
 horizon-client game::native_level_items::tests::natural_item_drop_uses_the_recipient_level_and_respects_transaction_close lib daily resources
 horizon-client game::native_level_refs::tests::mod_inventory_transfer_uses_the_vanilla_move_policy_for_both_endpoints lib daily resources
 horizon-client game::native_level_refs::tests::saved_block_host_accepts_only_the_calling_namespace_and_nonresident_current_handles lib daily resources

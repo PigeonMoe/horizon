@@ -277,6 +277,11 @@ impl Game<'_> {
             }
             self.remember_uuid(self.next_entity, uuid, &tag);
             let uuid = self.uuid_for(self.next_entity);
+            let origin = FallingBlock::origin_from_nbt(&tag);
+            let damage = horizon_client::falling_block::Damage::from_nbt(
+                &tag,
+                self.res.facts().get(state).name.ends_with("anvil"),
+            );
             self.falling.push(FallingBlock {
                 attachment_lifetime: Default::default(),
                 // Entity.load: the saved Rotation, as the save writes it back.
@@ -284,8 +289,14 @@ impl Game<'_> {
                 join: Default::default(),
                 id: self.next_entity,
                 state,
-                // DATA_START_POS is not persisted by vanilla.
-                start_pos: horizon_core::position::BlockPos::default(),
+                // DATA_START_POS is not persisted by vanilla. A visual-only
+                // mod spawn keeps its own recorded original model seed.
+                start_pos: if damage.discard_on_land {
+                    origin.map(|(_, pos)| pos).unwrap_or_default()
+                } else {
+                    Default::default()
+                },
+                origin,
                 position,
                 previous: position,
                 velocity,
@@ -301,10 +312,7 @@ impl Game<'_> {
                 on_ground: entity_nbt::flag(&tag, "OnGround"),
                 support: Default::default(),
                 stuck: Vec3::ZERO,
-                damage: horizon_client::falling_block::Damage::from_nbt(
-                    &tag,
-                    self.res.facts().get(state).name.ends_with("anvil"),
-                ),
+                damage,
                 saved: Some(Box::new((uuid, tag.clone()))),
                 size_answer: None,
             });

@@ -237,6 +237,9 @@ mod tests {
                 game.arrow_event(
                     Vec3::ZERO,
                     ArrowEvent::Block {
+                        projectile: 900,
+                        kind: "minecraft:arrow",
+                        owner_uuid: None,
                         pos: BlockPos::new(0, 1, 0),
                         reaction: BlockReaction::PrimeTnt,
                         owner: Some(Who::Mob(900)),

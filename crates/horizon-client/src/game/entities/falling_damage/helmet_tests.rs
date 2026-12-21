@@ -50,6 +50,7 @@ fn falling_impacts_wear_the_helmet_before_normal_armor_and_reduction() {
             .registry
             .default_state("minecraft:anvil")
             .unwrap(),
+        origin: None,
         start_pos: BlockPos::new(4, 100, 4),
         position,
         previous: position,

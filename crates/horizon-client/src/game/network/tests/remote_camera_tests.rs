@@ -255,6 +255,7 @@ fn a_server_camera_takes_carts_falling_blocks_paintings_and_crystals() {
         join: Default::default(),
         id: 43,
         state: BlockStateId(7),
+        origin: None,
         start_pos: BlockPos::new(3, 72, -2),
         position: Vec3::new(3.5, 70.25, -1.5),
         previous: Vec3::new(3.5, 71.0, -1.5),

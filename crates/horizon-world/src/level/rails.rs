@@ -426,7 +426,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let should = self.has_neighbor_signal(pos)
             || self.powered_rail_find(pos, state, true, 0)
             || self.powered_rail_find(pos, state, false, 0);
-        if should != powered {
+        if should != powered && self.allow_binary_redstone(pos, should) {
             self.set_block_and_update(pos, b.table.set_bool(state, b.props.powered, should));
             let block = b.block(state);
             self.update_neighbors_at(below(pos), block);
@@ -581,6 +581,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             > 0;
         let block = b.block(state);
         if pressed != was {
+            if !self.allow_binary_redstone(pos, pressed) {
+                return;
+            }
             let next = b.table.set_bool(state, b.props.powered, pressed);
             self.set_block_and_update(pos, next);
             let rail = self.rail_new(pos, next);
@@ -610,7 +613,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let was = b.table.bool(state, b.props.powered);
         // The shape's bounds: attached `column(16, 1, 2.5)`, not-attached
         // `column(16, 0, 8)` (`TripWireBlock`; `checkPressed` queries them).
-        let (bottom, top) = if b.table.bool(state, b.props.attached) {
+        let attached = b.table.bool(state, b.props.attached);
+        let (bottom, top) = if attached {
             (1.0 / 16.0, 2.5 / 16.0)
         } else {
             (0.0, 8.0 / 16.0)
@@ -627,10 +631,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 f64::from(pos.z) + 1.0,
             ),
         );
-        let pressed = self
-            .level
-            .count_entities(area, super::EntityQuery::Everything)
-            > 0;
+        let query = super::EntityQuery::Everything;
+        let count = if !was && attached {
+            self.level
+                .count_block_triggers(pos, area, query, super::BlockTriggerCount::Any)
+        } else {
+            self.level.count_entities(area, query)
+        };
+        let pressed = count > 0;
         let block = b.block(state);
         if pressed != was {
             let next = b.table.set_bool(state, b.props.powered, pressed);
@@ -756,19 +764,24 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if receiver > 0 {
             let test = pos.offset(dx * receiver, dy * receiver, dz * receiver);
             let opposite = direction.opposite();
-            self.set_block_and_update(test, b.table.set_dir(new_state, p.facing, opposite));
-            self.tripwire_hook_notify(block, test, opposite);
-            if !b.is_block(self.state(pos), b.named.tripwire_hook) {
-                self.tripwire_hook_removed(pos, new_state);
-                return;
+            let receiver_powered = b.table.bool(self.state(test), p.powered);
+            if receiver_powered == powered || self.allow_binary_redstone(test, powered) {
+                self.set_block_and_update(test, b.table.set_dir(new_state, p.facing, opposite));
+                self.tripwire_hook_notify(block, test, opposite);
+                if !b.is_block(self.state(pos), b.named.tripwire_hook) {
+                    self.tripwire_hook_removed(pos, new_state);
+                    return;
+                }
+                self.tripwire_emit(test, attached, powered, was_attached, was_powered);
             }
-            self.tripwire_emit(test, attached, powered, was_attached, was_powered);
         }
-        self.tripwire_emit(pos, attached, powered, was_attached, was_powered);
-        if !destroyed {
-            self.set_block_and_update(pos, b.table.set_dir(new_state, p.facing, direction));
-            if can_update {
-                self.tripwire_hook_notify(block, pos, direction);
+        if was_powered == powered || self.allow_binary_redstone(pos, powered) {
+            self.tripwire_emit(pos, attached, powered, was_attached, was_powered);
+            if !destroyed {
+                self.set_block_and_update(pos, b.table.set_dir(new_state, p.facing, direction));
+                if can_update {
+                    self.tripwire_hook_notify(block, pos, direction);
+                }
             }
         }
         if was_attached != attached {

@@ -2,7 +2,7 @@
 //! vanilla `BonemealableBlock` (`isValidBonemealTarget`, `isBonemealSuccess`,
 //! `performBonemeal`), ported in vanilla's random draw order.
 use super::{
-    Behaviours, LevelAccess, LevelEvent, Sim, Ticks,
+    Behaviours, LevelAccess, Sim, Ticks,
     classes::{Class, Interface},
     feature_world::LevelFeatureWorld,
     growth::grower,
@@ -248,18 +248,48 @@ impl Behaviours {
         crop: Option<bool>,
         check: Option<BonemealCheck>,
     ) -> bool {
+        self.use_bone_meal_by(level, ticks, pos, face, (crop, check), None)
+    }
+
+    /// As `use_bone_meal`, with the acting player's identity for growth policy.
+    pub fn use_bone_meal_by<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        face: Direction,
+        (crop, check): (Option<bool>, Option<BonemealCheck>),
+        player: Option<super::GrowthPlayer<'_>>,
+    ) -> bool {
         let mut sim = self.sim(level, ticks);
-        if crop.unwrap_or_else(|| sim.grow_crop(pos, check)) {
-            sim.level_event(1505, pos, 15);
-            return true;
-        }
-        let clicked = sim.state(pos);
         let relative = rel(pos, face);
-        if self.is_face_sturdy(clicked, face) && sim.grow_water_plant(relative, Some(face)) {
-            sim.level_event(1505, relative, 15);
-            return true;
+        let mut grown_at = pos;
+        let used = sim.capture_fertilizer(pos, player, |sim| {
+            if crop.unwrap_or_else(|| sim.grow_crop(pos, check)) {
+                return true;
+            }
+            let clicked = sim.state(pos);
+            grown_at = relative;
+            self.is_face_sturdy(clicked, face) && sim.grow_water_plant(relative, Some(face))
+        });
+        if used {
+            sim.level_event(1505, grown_at, 15);
         }
-        false
+        used
+    }
+
+    /// The dispenser's application uses a single capture for crop and water growth.
+    pub fn dispense_bone_meal<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        crop: Option<bool>,
+        check: Option<BonemealCheck>,
+    ) -> bool {
+        self.sim(level, ticks).capture_fertilizer(pos, None, |sim| {
+            crop.unwrap_or_else(|| sim.grow_crop(pos, check)) || sim.grow_water_plant(pos, None)
+        })
     }
     /// `BoneMealItem.useOn` on a client's level, where nothing grows: whether
     /// it succeeds there (the server's packet does the growing). A sapling,
@@ -584,7 +614,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             Kind::Fungus => {
                 let feature = b.data(state).feature.clone();
                 if let Some(feature) = self.grow_feature_event(pos, feature.as_deref()) {
-                    self.place_configured_feature(&feature, pos);
+                    self.capture_structure(pos, |sim| sim.place_configured_feature(&feature, pos));
                 }
             }
             Kind::Azalea => {
@@ -673,7 +703,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     {
                         return;
                     }
-                    self.bamboo_grow(top_state, top, total + i);
+                    if !self.bamboo_grow(top_state, top, total + i) {
+                        return;
+                    }
                 }
             }
             Kind::Cocoa => {
@@ -801,14 +833,6 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
 
     // ---- helpers ----
 
-    /// `Block.popResource(level, pos, new ItemStack(this))`.
-    fn pop_block_item(&mut self, pos: BlockPos, state: BlockStateId) {
-        self.emit(LevelEvent::BlockEvent {
-            pos,
-            state,
-            kind: "pop_block_item",
-        });
-    }
     /// `CropBlock.getMaxAge`.
     pub(crate) fn crop_max_age(&self, state: BlockStateId) -> i32 {
         let b = self.b;
@@ -1218,7 +1242,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     b.default_of(block)
                 };
                 let placed = b.table.set_bool(base, self.direction_prop(face), true);
-                if self.set_block(at, placed, 2) {
+                if self.set_growth_spread(pos, at, placed, 2) {
                     return;
                 }
             }

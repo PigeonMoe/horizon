@@ -32,6 +32,9 @@ fn arrow_hits_tnt(game: &mut Game<'_>, owner: Option<Who>, guest: Option<u32>) {
     game.arrow_event(
         Vec3::new(4.5, 65.0, 4.5),
         ArrowEvent::Block {
+            projectile: 900,
+            kind: "minecraft:arrow",
+            owner_uuid: None,
             pos: BlockPos::new(POS[0], POS[1], POS[2]),
             reaction: BlockReaction::PrimeTnt,
             owner,

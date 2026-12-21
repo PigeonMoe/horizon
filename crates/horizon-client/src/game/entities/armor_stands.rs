@@ -2043,6 +2043,7 @@ impl Game<'_> {
     /// still steps). `canDestroyEgg` wants mob griefing before the level's roll.
     fn armor_stand_turtle_eggs(&mut self, i: usize, landed: bool) -> Result<()> {
         let stand = &self.armor_stands[i];
+        let stand_id = stand.id;
         if !stand.on_ground || self.remote.is_some() || self.options.execution_role.is_client() {
             return Ok(());
         }
@@ -2070,6 +2071,7 @@ impl Game<'_> {
                     .rules
                     .bool_at(horizon_client::gamerules::vanilla::MOB_GRIEFING)
                 && self.world.random.next_int_bound(chance).unwrap_or(1) == 0
+                && self.allow_non_player_block_trigger(p, stand_id)
             {
                 self.crack_turtle_egg([p.x, p.y, p.z])?;
             }

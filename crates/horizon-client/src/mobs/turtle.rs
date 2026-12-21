@@ -247,25 +247,14 @@ impl Goal for LayEgg {
         if m.extra.counter < 1 {
             set_laying_egg(m, true);
         } else if m.extra.counter > 200 {
-            // `level.playSound(null, turtle.blockPosition(), ..., BLOCKS, ...)`:
-            // the `BlockPos` overload plays at the centre of the turtle's block,
-            // on the Blocks slider rather than the turtle's own Neutral one.
-            let feet = block_of(m);
-            let at = [
-                f64::from(feet[0]) + 0.5,
-                f64::from(feet[1]) + 0.5,
-                f64::from(feet[2]) + 0.5,
-            ];
-            // `TurtleLayEggGoal` plays the sound with the level's random, then
-            // draws the egg count from the turtle's own.
-            let pitch = 0.9 + cx.level.random().next_float() * 0.2;
-            cx.events.push(MobEvent::SourcedSound(
-                "entity.turtle.lay_egg",
-                SoundSource::Blocks,
-                at,
-                0.3,
-                pitch,
-            ));
+            let b = self.0.block;
+            let pos = [b[0], b[1] + 1, b[2]];
+            if !cx.w.may_change_block(m, pos) {
+                // Keep the egg. Dig again before retrying so a veto never
+                // consumes either RNG or asks the same listener every tick.
+                set_laying_egg(m, false);
+                return;
+            }
             // Blocks.TURTLE_EGG with EGGS = nextInt(4) + 1 above the sand.
             let eggs = m.random.next_int_bound(4).unwrap_or(0) + 1;
             let registry = cx.w.registry;
@@ -276,9 +265,25 @@ impl Goal for LayEgg {
                     s.properties.insert("eggs".into(), eggs.to_string());
                     registry.resolve(&s).ok()
                 });
-            let b = self.0.block;
             if let Some(state) = state {
-                let pos = [b[0], b[1] + 1, b[2]];
+                // `level.playSound(null, turtle.blockPosition(), ..., BLOCKS, ...)`:
+                // the `BlockPos` overload plays at the centre of the turtle's block,
+                // on the Blocks slider rather than the turtle's own Neutral one.
+                let feet = block_of(m);
+                let at = [
+                    f64::from(feet[0]) + 0.5,
+                    f64::from(feet[1]) + 0.5,
+                    f64::from(feet[2]) + 0.5,
+                ];
+                // The level supplies the pitch and the turtle the egg count.
+                let pitch = 0.9 + cx.level.random().next_float() * 0.2;
+                cx.events.push(MobEvent::SourcedSound(
+                    "entity.turtle.lay_egg",
+                    SoundSource::Blocks,
+                    at,
+                    0.3,
+                    pitch,
+                ));
                 cx.events.push(MobEvent::SetBlock { pos, state });
                 cx.events.push(MobEvent::GameEvent {
                     event: "minecraft:block_place",
@@ -756,6 +761,25 @@ mod tests {
                 block: [0, -1, 0],
                 ..Default::default()
             });
+            // A refused attempt makes no sound, changes no block and
+            // preserves the next egg and the pitch of its eventual placement.
+            let guard = crate::mobs::mob_hooks::BlockChangeGuard(&[[0, 0, 0]]);
+            let mut protected = w.clone();
+            protected.mob_hooks = Some(&guard);
+            let before = m.random.state();
+            goal.tick(
+                &mut m,
+                &mut Cx {
+                    w: &protected,
+                    level: cx.level,
+                    events: cx.events,
+                },
+            );
+            assert!(cx.events.is_empty());
+            assert!(has_egg(&m));
+            assert_eq!(m.extra.counter, 0);
+            assert_eq!(m.random.state(), before);
+            m.extra.counter = 201;
             goal.tick(&mut m, &mut cx);
             let base = w.registry.default_state("minecraft:turtle_egg").unwrap();
             let mut state = w.registry.state(base).unwrap().clone();

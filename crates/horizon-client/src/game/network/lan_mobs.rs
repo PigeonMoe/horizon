@@ -648,7 +648,7 @@ impl Game<'_> {
     ) -> (
         Vec<([f64; 3], [f64; 3])>,
         Vec<[f64; 3]>,
-        Vec<(Aabb, bool)>,
+        Vec<(u32, Aabb, bool)>,
         Vec<(i32, i32, i32)>,
     ) {
         let Some(host) = self.lan.as_ref() else {
@@ -673,7 +673,7 @@ impl Game<'_> {
                 && !g.dead
                 && let Some(hook) = host.play.get(&g.conn).and_then(|play| play.hook.as_ref())
             {
-                hooks.push((hook.bounds(), hook.applies_block_effects()));
+                hooks.push((hook.id(), hook.bounds(), hook.applies_block_effects()));
             }
             if let Some(pos) = g.menu.as_ref().and_then(|m| m.pos) {
                 containers.push(pos);

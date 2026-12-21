@@ -1570,6 +1570,7 @@ mod tests {
                     join: Default::default(),
                     id: falling_id,
                     state: sand,
+                    origin: None,
                     start_pos: BlockPos::new(4, 70, 4),
                     position: at,
                     previous: at,

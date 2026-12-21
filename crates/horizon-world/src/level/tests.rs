@@ -41,7 +41,7 @@ pub(crate) struct TestLevel {
     pub cake_asks: std::cell::Cell<u32>,
     pub tick_ready: bool,
     pub block_events_ready: bool,
-    /// Positions that refuse fluids, fire and piston moves, as a land claim would.
+    /// Positions that refuse fluids, fire, growth, formation, fading and piston moves.
     pub guarded: HashSet<BlockPos>,
     /// The states `template_suppressed` names: blocks of a mod that is off.
     pub suppressed: HashSet<BlockStateId>,
@@ -49,6 +49,14 @@ pub(crate) struct TestLevel {
     pub sent_block_updates: Vec<BlockPos>,
     /// How many times `allow_fluid_tick` was asked.
     pub fluid_asks: std::cell::Cell<u32>,
+    pub fade_checks: std::cell::RefCell<Vec<(BlockPos, BlockStateId, BlockStateId)>>,
+    pub form_checks: std::cell::RefCell<Vec<(BlockPos, BlockStateId, BlockStateId)>>,
+    pub growth_spread_checks: std::cell::RefCell<Vec<(BlockPos, BlockPos)>>,
+    pub guarded_current: HashSet<BlockPos>,
+    pub guarded_falling: HashSet<BlockPos>,
+    pub minecart_count: usize,
+    pub falling_checks: std::cell::RefCell<Vec<(BlockPos, Option<(LevelKey, BlockPos)>)>>,
+    pub experimental_redstone: bool,
     /// What `adjust_signal` answers at a position: the weak and direct signal,
     /// and the only direction they go in, if any.
     pub signals: HashMap<BlockPos, (i32, i32, Option<Direction>)>,
@@ -82,6 +90,8 @@ pub(crate) struct TestLevel {
     /// every ask: position, tilt and entity.
     pub light_feet: HashSet<u32>,
     pub tilt_asks: std::cell::RefCell<Vec<(BlockPos, &'static str, u32)>>,
+    pub unignitable: HashSet<BlockPos>,
+    pub unformable: HashSet<BlockPos>,
     /// Every `on_caught_fire`: position, old state, face and the level events before it.
     pub caught_fire: Vec<(BlockPos, BlockStateId, Direction, usize)>,
     /// What `before_smoke_source` answers for a state.
@@ -152,6 +162,14 @@ impl TestLevel {
             suppressed: HashSet::new(),
             sent_block_updates: Vec::new(),
             fluid_asks: Default::default(),
+            fade_checks: Default::default(),
+            form_checks: Default::default(),
+            growth_spread_checks: std::cell::RefCell::new(Vec::new()),
+            guarded_current: HashSet::new(),
+            guarded_falling: HashSet::new(),
+            minecart_count: 0,
+            falling_checks: Default::default(),
+            experimental_redstone: false,
             fire_asks: Default::default(),
             source_asks: Default::default(),
             lava_asks: Default::default(),
@@ -162,6 +180,8 @@ impl TestLevel {
             unburnable: HashSet::new(),
             light_feet: HashSet::new(),
             tilt_asks: Default::default(),
+            unignitable: HashSet::new(),
+            unformable: HashSet::new(),
             caught_fire: Vec::new(),
             smoke_sources: HashMap::new(),
             openers: HashMap::new(),
@@ -314,7 +334,10 @@ impl LevelAccess for TestLevel {
     fn is_client_side(&self) -> bool {
         self.client_side
     }
-    fn count_entities(&self, area: Aabb, _query: EntityQuery) -> usize {
+    fn count_entities(&self, area: Aabb, query: EntityQuery) -> usize {
+        if query == EntityQuery::Minecart && self.minecart_count != 0 {
+            return self.minecart_count;
+        }
         self.entity_boxes
             .iter()
             .filter(|b| area.intersects(**b))
@@ -360,22 +383,34 @@ impl LevelAccess for TestLevel {
     fn template_suppressed(&self, state: BlockStateId) -> bool {
         self.suppressed.contains(&state)
     }
-    fn allow_spread(&self, _kind: Spread, _from: BlockPos, to: BlockPos) -> bool {
+    fn allow_block_fade(&self, pos: BlockPos, from: BlockStateId, to: BlockStateId) -> bool {
+        self.fade_checks.borrow_mut().push((pos, from, to));
+        !self.guarded.contains(&pos)
+    }
+    fn allow_block_form(&self, pos: BlockPos, from: BlockStateId, to: BlockStateId) -> bool {
+        self.form_checks.borrow_mut().push((pos, from, to));
+        !self.guarded.contains(&pos) && !self.unformable.contains(&pos)
+    }
+    fn allow_spread(&self, kind: Spread, from: BlockPos, to: BlockPos) -> bool {
+        if kind == Spread::Growth {
+            self.growth_spread_checks.borrow_mut().push((from, to));
+        }
         !self.guarded.contains(&to)
     }
     fn allow_piston_move(
         &self,
-        _piston: BlockPos,
+        piston: BlockPos,
         direction: Direction,
         _extending: bool,
         push: &[BlockPos],
         destroy: &[BlockPos],
     ) -> bool {
-        !push
-            .iter()
-            .flat_map(|&p| [p, update::rel(p, direction)])
-            .chain(destroy.iter().copied())
-            .any(|p| self.guarded.contains(&p))
+        !self.guarded.contains(&piston)
+            && !push
+                .iter()
+                .flat_map(|&p| [p, update::rel(p, direction)])
+                .chain(destroy.iter().copied())
+                .any(|p| self.guarded.contains(&p))
     }
     fn before_fire_odds(
         &self,
@@ -404,6 +439,33 @@ impl LevelAccess for TestLevel {
     ) {
         self.lava_asks.borrow_mut().push((state, pos, face));
         *ignites = self.lava_ignites.get(&state).copied();
+    }
+    fn has_sponge_absorb_policy(&self) -> bool {
+        !self.guarded.is_empty()
+    }
+    fn allow_sponge_absorb(&self, _sponge: BlockPos, pos: BlockPos) -> bool {
+        !self.guarded.contains(&pos)
+    }
+    fn allow_falling_block_change(
+        &self,
+        pos: BlockPos,
+        origin: Option<(LevelKey, BlockPos)>,
+    ) -> bool {
+        self.falling_checks.borrow_mut().push((pos, origin));
+        !self.guarded_falling.contains(&pos)
+    }
+    fn redstone_current(&self, pos: BlockPos, old: i32, new: i32) -> i32 {
+        if self.guarded_current.contains(&pos) {
+            old
+        } else {
+            new
+        }
+    }
+    fn redstone_experiments(&self) -> bool {
+        self.experimental_redstone
+    }
+    fn allow_block_ignite(&self, pos: BlockPos, _cause: &'static str) -> bool {
+        !self.unignitable.contains(&pos)
     }
     fn allow_block_burn(&self, pos: BlockPos) -> bool {
         !self.unburnable.contains(&pos)
@@ -1013,6 +1075,44 @@ fn a_viewed_copper_chest_does_not_weather() {
 
 #[test]
 #[ignore = "daily"]
+fn copper_weathering_checks_the_proposed_state_after_both_random_rolls() {
+    let cases: &[(&str, &str, &[(&str, &str)])] = &[
+        ("copper_block", "exposed_copper", &[]),
+        (
+            "copper_chest",
+            "exposed_copper_chest",
+            &[("facing", "east"), ("type", "single")],
+        ),
+    ];
+    let pos = BlockPos::new(1, 64, 1);
+    for &(base, weathered, properties) in cases {
+        let mut w = world!();
+        let from = w.id(base, properties);
+        let to = w.id(weathered, properties);
+        w.put(pos, from);
+        w.level.guarded.insert(pos);
+
+        w.level.random.set_seed(42);
+        w.b().random_tick(&mut w.level, &mut w.ticks, pos);
+        assert!(w.level.form_checks.take().is_empty());
+        assert_eq!(w.get(pos), from);
+
+        // This seed passes both weathering rolls when there is no nearby copper.
+        w.level.random.set_seed(4608);
+        w.b().random_tick(&mut w.level, &mut w.ticks, pos);
+        assert_eq!(w.level.form_checks.take(), [(pos, from, to)]);
+        assert_eq!(w.get(pos), from);
+
+        w.level.guarded.remove(&pos);
+        w.level.random.set_seed(4608);
+        w.b().random_tick(&mut w.level, &mut w.ticks, pos);
+        assert_eq!(w.level.form_checks.take(), [(pos, from, to)]);
+        assert_eq!(w.get(pos), to);
+    }
+}
+
+#[test]
+#[ignore = "daily"]
 fn random_tick_hook_can_change_the_block_and_skip_its_own_tick() {
     use std::cell::Cell;
 
@@ -1486,6 +1586,70 @@ fn torch_and_door_halves_break_with_support() {
 
 #[test]
 #[ignore = "daily"]
+fn sponge_leaves_protected_water_but_reaches_water_beyond_it() {
+    let mut w = world!();
+    let sponge = BlockPos::new(0, 1, 0);
+    let protected = BlockPos::new(1, 1, 0);
+    let beyond = BlockPos::new(2, 1, 0);
+    let water = w.id("water", &[("level", "0")]);
+    w.put(protected, water);
+    w.put(beyond, water);
+    w.level.guarded.insert(protected);
+
+    let dry = w.id("sponge", &[]);
+    assert!(w.set(sponge, dry));
+    assert_eq!(w.get(protected), water);
+    assert_eq!(w.get(beyond), w.b().air());
+    assert_eq!(w.get(sponge), w.id("wet_sponge", &[]));
+}
+
+#[test]
+#[ignore = "daily"]
+fn falling_policy_preserves_block_on_takeoff_and_discards_at_denied_landing() {
+    let mut w = world!();
+    let source = BlockPos::new(0, 5, 0);
+    let target = BlockPos::new(2, 1, 0);
+    let sand = w.id("sand", &[]);
+    w.level.guarded_falling.insert(source);
+    w.level.guarded_falling.insert(target);
+    w.set(source, sand);
+    w.tick();
+    w.tick();
+    assert_eq!(w.get(source), sand);
+    assert!(
+        !w.level
+            .events
+            .iter()
+            .any(|event| matches!(event, LevelEvent::FallingBlock { .. }))
+    );
+    assert!(
+        w.level
+            .falling_checks
+            .borrow()
+            .contains(&(source, Some((LevelKey::OVERWORLD, source))))
+    );
+
+    w.floor(0, 3, "stone");
+    let origin = Some((LevelKey::NETHER, source));
+    let result = w.b().falling_block_landed_from(
+        &mut w.level,
+        &mut w.ticks,
+        target,
+        sand,
+        false,
+        false,
+        origin,
+    );
+    assert_eq!(result, falling::Landing::Denied);
+    assert_eq!(w.get(target), w.b().air());
+    assert_eq!(
+        w.level.falling_checks.borrow().last(),
+        Some(&(target, origin))
+    );
+}
+
+#[test]
+#[ignore = "daily"]
 fn snowy_grass_and_chests_pair() {
     let mut w = world!();
     let grass = w.id("grass_block", &[]);
@@ -1535,6 +1699,71 @@ fn sand_falls_and_concrete_solidifies() {
         landing,
         falling::Landing::Placed(w.id("white_concrete", &[]))
     );
+}
+
+#[test]
+#[ignore = "daily"]
+fn concrete_formation_is_checked_for_placement_neighbor_updates_and_landings() {
+    let pos = BlockPos::new(0, 1, 0);
+    let ground = pos.offset(0, -1, 0);
+    let adjacent = pos.offset(1, 0, 0);
+    for allowed in [false, true] {
+        let mut w = world!();
+        let air = w.b().air();
+        let stone = w.id("stone", &[]);
+        let water = w.id("water", &[]);
+        let powder = w.id("white_concrete_powder", &[]);
+        let concrete = w.id("white_concrete", &[]);
+        let expected = if allowed { concrete } else { powder };
+        w.put(ground, stone);
+        w.put(adjacent, water);
+        w.put(adjacent.offset(0, -1, 0), stone);
+        if !allowed {
+            w.level.guarded.insert(pos);
+        }
+
+        let context = PlaceContext {
+            clicked_pos: ground,
+            face: Direction::Up,
+            hit: horizon_core::geometry::Vec3::new(0.5, 1.0, 0.5),
+            inside: false,
+            source: PlacementSource::Player {
+                yaw: 0.0,
+                pitch: 90.0,
+                sneaking: false,
+            },
+            item: "minecraft:white_concrete_powder".into(),
+            can_use_game_master_blocks: false,
+        };
+        let preview = w
+            .b()
+            .placement_preview(&mut w.level, &mut w.ticks, &context);
+        assert_eq!(preview.unwrap().state, concrete);
+        assert!(w.level.form_checks.take().is_empty());
+        assert_eq!(w.get(pos), air);
+        assert_eq!(
+            w.b().place_block(&mut w.level, &mut w.ticks, &context),
+            PlaceOutcome::Placed {
+                pos,
+                state: expected
+            }
+        );
+        assert_eq!(w.level.form_checks.take(), [(pos, air, concrete)]);
+
+        w.put(pos, powder);
+        w.put(adjacent, air);
+        w.set(adjacent, water);
+        assert_eq!(w.get(pos), expected);
+        assert_eq!(w.level.form_checks.take(), [(pos, powder, concrete)]);
+
+        w.put(pos, air);
+        assert_eq!(
+            w.b()
+                .falling_block_landed(&mut w.level, &mut w.ticks, pos, powder, false, false),
+            falling::Landing::Placed(expected)
+        );
+        assert_eq!(w.level.form_checks.take(), [(pos, powder, concrete)]);
+    }
 }
 
 #[test]
@@ -1695,6 +1924,79 @@ fn lava_meets_water() {
         "{}",
         w.name(BlockPos::new(1, 1, 0))
     );
+}
+
+#[test]
+#[ignore = "daily"]
+fn fluid_solidification_checks_formation_before_writing_or_playing_its_fizz() {
+    let lava_pos = BlockPos::new(0, 5, 0);
+    let side = lava_pos.offset(1, 0, 0);
+    let below = lava_pos.offset(0, -1, 0);
+    for (level, neighbour, formed) in [
+        ("0", "water", "obsidian"),
+        ("1", "water", "cobblestone"),
+        ("0", "blue_ice", "basalt"),
+    ] {
+        let mut w = world!();
+        let lava = w.id("lava", &[("level", level)]);
+        let outcome = w.id(formed, &[]);
+        w.put(lava_pos, lava);
+        w.put(side, w.id(neighbour, &[]));
+        w.put(below, w.id("soul_soil", &[]));
+        w.level.guarded.insert(lava_pos);
+        w.b()
+            .sim(&mut w.level, &mut w.ticks)
+            .liquid_block_changed(lava_pos, lava);
+        assert_eq!(w.level.form_checks.take(), [(lava_pos, lava, outcome)]);
+        assert_eq!(w.get(lava_pos), lava);
+        assert!(w.level.events.is_empty());
+        w.level.guarded.remove(&lava_pos);
+        w.b()
+            .sim(&mut w.level, &mut w.ticks)
+            .liquid_block_changed(lava_pos, lava);
+        assert_eq!(w.level.form_checks.take(), [(lava_pos, lava, outcome)]);
+        assert_eq!(w.get(lava_pos), outcome);
+        assert!(w.level.events.iter().any(|event| matches!(event, LevelEvent::LevelEvent { id: 1501, pos, .. } if *pos == lava_pos)));
+    }
+
+    let mut w = world!();
+    let water = w.id("water", &[]);
+    let lava = w.id("lava", &[]);
+    let stone = w.id("stone", &[]);
+    w.put(lava_pos, lava);
+    w.put(below, water);
+    w.level.unformable.insert(below);
+    w.b().sim(&mut w.level, &mut w.ticks).fluid_tick(lava_pos);
+    assert_eq!(w.level.form_checks.take(), [(below, water, stone)]);
+    assert_eq!(w.get(below), water);
+    assert!(w.level.events.is_empty());
+    w.level.unformable.remove(&below);
+    w.b().sim(&mut w.level, &mut w.ticks).fluid_tick(lava_pos);
+    assert_eq!(w.level.form_checks.take(), [(below, water, stone)]);
+    assert_eq!(w.get(below), stone);
+    assert_eq!(w.get(lava_pos), lava);
+}
+
+#[test]
+#[ignore = "daily"]
+fn refusing_downward_flow_does_not_spread_sideways_even_beside_three_sources() {
+    let mut w = world!();
+    let water = w.id("water", &[]);
+    let at = BlockPos::new(0, 5, 0);
+    let below = at.offset(0, -1, 0);
+    let east = at.offset(1, 0, 0);
+    for (x, z) in [(0, 0), (-1, 0), (0, -1), (0, 1)] {
+        w.put(at.offset(x, 0, z), water);
+    }
+    w.level.guarded.insert(below);
+    w.b().sim(&mut w.level, &mut w.ticks).fluid_tick(at);
+    assert_eq!(w.get(below), w.b().air());
+    assert_eq!(w.get(east), w.b().air());
+    assert_eq!(w.get(at), water);
+    w.level.guarded.remove(&below);
+    w.b().sim(&mut w.level, &mut w.ticks).fluid_tick(at);
+    assert_ne!(w.get(below), w.b().air());
+    assert_ne!(w.get(east), w.b().air());
 }
 
 #[test]
@@ -2610,6 +2912,49 @@ fn refused_piston_move_leaves_the_piston_retracted() {
 
 #[test]
 #[ignore = "daily"]
+fn a_guarded_ordinary_piston_refuses_its_empty_retraction() {
+    let mut w = world!();
+    w.floor(0, 10, "stone");
+    let base = BlockPos::new(0, 1, 0);
+    let head = BlockPos::new(1, 1, 0);
+    let power = BlockPos::new(-1, 1, 0);
+    let piston = w.id("piston", &[("facing", "east")]);
+    let block = w.id("redstone_block", &[]);
+    let air = w.b().air();
+    w.set(base, piston);
+    w.set(power, block);
+    for _ in 0..4 {
+        w.full_tick();
+    }
+    let extended = w.get(head);
+    assert_eq!(w.prop(base, "extended"), "true");
+    assert_ne!(extended, air);
+    w.level.guarded.insert(base);
+    w.level.events.clear();
+    w.set(power, air);
+    for _ in 0..4 {
+        w.full_tick();
+    }
+    assert_eq!(w.prop(base, "extended"), "true");
+    assert_eq!(w.get(head), extended);
+    assert!(
+        !w.level
+            .events
+            .iter()
+            .any(|event| matches!(event, LevelEvent::BlockEntityEvent { pos, .. } if *pos == base))
+    );
+    w.level.guarded.clear();
+    w.set(power, block);
+    w.set(power, air);
+    for _ in 0..4 {
+        w.full_tick();
+    }
+    assert_eq!(w.prop(base, "extended"), "false");
+    assert_eq!(w.get(head), air);
+}
+
+#[test]
+#[ignore = "daily"]
 fn refused_sticky_pull_keeps_the_block_and_sends_no_event() {
     let mut w = world!();
     w.floor(0, 10, "stone");
@@ -3221,6 +3566,36 @@ fn a_dripstone_tip_grows_only_under_a_water_source() {
 
 #[test]
 #[ignore = "daily"]
+fn a_guarded_dripstone_destination_stays_empty_while_other_tips_grow() {
+    let mut w = world!();
+    let block = w.id("dripstone_block", &[]);
+    let tip = w.id(
+        "pointed_dripstone",
+        &[("vertical_direction", "down"), ("thickness", "tip")],
+    );
+    let water = w.id("water", &[("level", "0")]);
+    let guarded = BlockPos::new(0, 9, 0);
+    let allowed = BlockPos::new(4, 9, 0);
+    let guarded_below = guarded.offset(0, -1, 0);
+    let allowed_below = allowed.offset(0, -1, 0);
+    w.level.guarded.insert(guarded_below);
+    for source in [guarded, allowed] {
+        w.put(source, tip);
+        w.put(source.offset(0, 1, 0), block);
+        w.put(source.offset(0, 2, 0), water);
+        for _ in 0..4000 {
+            w.b().random_tick(&mut w.level, &mut w.ticks, source);
+        }
+    }
+    let checks = w.level.growth_spread_checks.borrow();
+    assert!(checks.contains(&(guarded, guarded_below)));
+    assert!(checks.contains(&(allowed, allowed_below)));
+    assert_eq!(w.get(guarded_below), w.b().air());
+    assert!(w.name(allowed_below).starts_with("pointed_dripstone"));
+}
+
+#[test]
+#[ignore = "daily"]
 fn a_level_can_answer_for_a_blocks_signal() {
     let mut w = world!();
     let source = BlockPos::new(0, 1, 0);
@@ -3365,6 +3740,132 @@ fn calibrated_sensor_is_active_for_ten_ticks() {
             .calibrated_back_signal(&mut w.level, &mut w.ticks, pos),
         15
     );
+}
+
+#[test]
+#[ignore = "daily"]
+fn grass_spreads_to_each_allowed_target_from_the_original_block() {
+    let mut w = world!();
+    let source = BlockPos::new(0, 4, 0);
+    let guarded = source.offset(-1, 0, 0);
+    let open = source.offset(1, 0, 0);
+    let grass = w.id("grass_block", &[]);
+    let dirt = w.id("dirt", &[]);
+    w.put(source, grass);
+    w.put(guarded, dirt);
+    w.put(open, dirt);
+    w.level.guarded.insert(guarded);
+    for _ in 0..128 {
+        w.b().random_tick(&mut w.level, &mut w.ticks, source);
+    }
+    let checks = w.level.growth_spread_checks.borrow();
+    assert!(checks.contains(&(source, guarded)));
+    assert!(checks.contains(&(source, open)));
+    assert_eq!(w.get(guarded), dirt);
+    assert_eq!(w.get(open), grass);
+}
+
+#[test]
+#[ignore = "daily"]
+fn refusing_chorus_spread_keeps_the_source_flower_and_skips_the_growth_event() {
+    let mut w = world!();
+    let flower = w.id("chorus_flower", &[("age", "0")]);
+    let plant = w.id("chorus_plant", &[("up", "true"), ("down", "true")]);
+    let end_stone = w.id("end_stone", &[]);
+    let source = BlockPos::new(0, 4, 0);
+    let target = source.offset(0, 1, 0);
+    w.put(source.offset(0, -1, 0), end_stone);
+    w.put(source, flower);
+    w.level.guarded.insert(target);
+    w.b().random_tick(&mut w.level, &mut w.ticks, source);
+    assert_eq!(*w.level.growth_spread_checks.borrow(), [(source, target)]);
+    assert_eq!(w.get(source), flower);
+    assert_eq!(w.get(target), w.b().air());
+    assert!(
+        !w.level
+            .events
+            .iter()
+            .any(|event| matches!(event, LevelEvent::LevelEvent { id: 1033, .. }))
+    );
+
+    w.level.guarded.remove(&target);
+    w.b().random_tick(&mut w.level, &mut w.ticks, source);
+    assert_eq!(w.get(source), plant);
+    assert_eq!(w.get(target), flower);
+}
+
+#[test]
+#[ignore = "daily"]
+fn bamboo_does_not_rewrite_adjacent_leaves_if_the_top_cannot_spread() {
+    let mut w = world!();
+    let top = BlockPos::new(0, 4, 0);
+    let lower = top.offset(0, -1, 0);
+    let bottom = top.offset(0, -2, 0);
+    let target = top.offset(0, 1, 0);
+    let large = w.id("bamboo", &[("leaves", "large")]);
+    let small = w.id("bamboo", &[("leaves", "small")]);
+    let dirt = w.id("dirt", &[]);
+    w.put(bottom.offset(0, -1, 0), dirt);
+    w.put(bottom, small);
+    w.put(lower, large);
+    w.put(top, large);
+    w.level.guarded.insert(target);
+    for _ in 0..40 {
+        w.b().random_tick(&mut w.level, &mut w.ticks, top);
+    }
+    assert!(
+        w.level
+            .growth_spread_checks
+            .borrow()
+            .contains(&(top, target))
+    );
+    assert_eq!(w.get(target), w.b().air());
+    assert_eq!(w.get(lower), large);
+    assert_eq!(w.get(bottom), small);
+
+    w.level.guarded.remove(&target);
+    for _ in 0..40 {
+        w.b().random_tick(&mut w.level, &mut w.ticks, top);
+    }
+    assert_eq!(w.prop(target, "leaves"), "large");
+    assert_eq!(w.prop(lower, "leaves"), "small");
+    assert_eq!(w.prop(bottom, "leaves"), "none");
+}
+
+#[test]
+#[ignore = "daily"]
+fn sculk_block_conversion_checks_the_catalyst_and_does_not_displace_on_refusal() {
+    let mut w = world!();
+    let origin = BlockPos::new(0, 1, 0);
+    let vein = BlockPos::new(2, 1, 0);
+    let support = vein.offset(0, -1, 0);
+    let catalyst = w.id("sculk_catalyst", &[]);
+    let stone = w.id("stone", &[]);
+    let sculk = w.id("sculk", &[]);
+    let vein_state = w.id("sculk_vein", &[("down", "true")]);
+    w.put(origin, catalyst);
+    w.put(vein, vein_state);
+    w.put(support, stone);
+    w.level.guarded.insert(support);
+    let mut spreader = sculk::SculkSpreader::default();
+    spreader.add_cursors(vein, 40);
+    w.b()
+        .sculk_update_cursors(&mut w.level, &mut w.ticks, &mut spreader, origin, true);
+    assert!(
+        w.level
+            .growth_spread_checks
+            .borrow()
+            .contains(&(origin, support))
+    );
+    assert_eq!(w.get(support), stone);
+    assert!(!w.level.events.iter().any(|event| matches!(event, LevelEvent::BlockEvent { pos, kind: "push_entities_up", .. } if *pos == support)));
+
+    w.level.guarded.remove(&support);
+    let mut spreader = sculk::SculkSpreader::default();
+    spreader.add_cursors(vein, 40);
+    w.b()
+        .sculk_update_cursors(&mut w.level, &mut w.ticks, &mut spreader, origin, true);
+    assert_eq!(w.get(support), sculk);
 }
 
 #[test]
@@ -4636,6 +5137,9 @@ fn diodes_on_downward_pistons_survive_retraction() {
 
 #[path = "cake_tests.rs"]
 mod cake_tests;
+
+#[path = "tests/fade.rs"]
+mod fade;
 
 #[test]
 #[ignore = "daily"]

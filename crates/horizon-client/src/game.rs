@@ -418,12 +418,21 @@ struct LevelViewSnapshots<'a> {
     building_player_boxes: Option<Vec<([f64; 3], [f64; 3])>>,
     player_collision: Option<PlayerCollision>,
     cart_boxes: Vec<([f64; 3], [f64; 3])>,
-    arrow_boxes: Vec<([f64; 3], [f64; 3])>,
+    arrow_boxes: Vec<(u32, Aabb)>,
     fire_players: Vec<[f64; 3]>,
-    trigger_hooks: Vec<(Aabb, bool)>,
-    trigger_extras: Vec<Aabb>,
+    trigger_hooks: Vec<(u32, Aabb, bool)>,
+    trigger_extras: Vec<(u32, Aabb)>,
     open_containers: &'a [(i32, i32, i32)],
     golem_chests: &'a [(i32, i32, i32)],
+}
+
+/// The shell of the local or currently acting player given to trigger listeners.
+#[derive(Clone, Copy)]
+struct BlockTriggerPlayer<'a> {
+    entity: u32,
+    uuid: Option<u128>,
+    name: &'a str,
+    permission_level: u8,
 }
 
 struct GameLevel<'w> {
@@ -457,6 +466,8 @@ struct GameLevel<'w> {
     /// The world's enabled feature flags as this side knows them (`LevelReader.enabledFeatures`).
     enabled_features: &'w std::sync::Arc<[String]>,
     player_box: Option<([f64; 3], [f64; 3])>,
+    block_trigger_player: Option<BlockTriggerPlayer<'w>>,
+    lan_hub: Option<&'w horizon_client::lan::hub::Hub>,
     /// The LAN guests in this level who trigger blocks (not spectators).
     guest_boxes: Vec<([f64; 3], [f64; 3])>,
     /// Other players that block placement during a guest turn, including live
@@ -470,7 +481,7 @@ struct GameLevel<'w> {
     /// The minecarts, in `cart_boxes` order, for a detector rail's comparator.
     carts: &'w mut horizon_client::join_seq::JoinList<minecarts::Minecart, false>,
     /// Arrow and thrown trident boxes (wooden buttons).
-    arrow_boxes: Vec<([f64; 3], [f64; 3])>,
+    arrow_boxes: Vec<(u32, Aabb)>,
     /// Every entity on the walk; see `entity::for_each_entity`.
     other_entities: entity::EntityLists<'w>,
     /// End crystals, which aren't on the walk yet.
@@ -479,10 +490,10 @@ struct GameLevel<'w> {
     /// block triggers, so each counts on a plate or tripwire. The flag says
     /// whether it also reaches `entityInside` (`applyEffectsFromBlocks`): not
     /// a hook on an entity, whose tick skips that step.
-    trigger_hooks: Vec<(Aabb, bool)>,
+    trigger_hooks: Vec<(u32, Aabb, bool)>,
     /// The lightning bolts here: none ignores block triggers
     /// (`Entity.isIgnoringBlockTriggers`).
-    trigger_extras: Vec<Aabb>,
+    trigger_extras: Vec<(u32, Aabb)>,
     biomes: &'w Biomes,
     seed: i64,
     behaviours: &'w Behaviours,
@@ -601,10 +612,6 @@ fn server_only_block_use(
         .any(|class| block.has_class(class))
 }
 impl GameLevel<'_> {
-    /// `LilyPadBlock.entityInside`: the boxes of the boats that can break a pad.
-    fn boat_trigger_boxes(&self) -> impl Iterator<Item = Aabb> + '_ {
-        self.entities().boats.iter().map(boats::Boat::bounds)
-    }
     /// How many entities in `area` press plates and tripwires, or with
     /// `LIVING` only the living ones; a constant so a list of other kinds
     /// compiles to no loop at all.
@@ -676,6 +683,8 @@ struct FallingBlock {
     state: BlockStateId,
     /// `DATA_START_POS`: spawn position used to select weighted block models.
     start_pos: BlockPos,
+    /// Where this entity first began falling, preserved through saves and portals.
+    origin: Option<(horizon_core::LevelKey, BlockPos)>,
     position: Vec3,
     previous: Vec3,
     velocity: Vec3,
@@ -3387,12 +3396,9 @@ impl Game<'_> {
             .projectiles
             .iter()
             .filter(|p| p.arrow.is_some())
-            .map(|p| p.position)
-            .chain(self.tridents.iter().map(|t| t.position))
-            .map(|at| {
-                let b = horizon_client::arrows::arrow_bounds(at);
-                (b.min_position().components(), b.max_position().components())
-            })
+            .map(|p| (p.id, p.position))
+            .chain(self.tridents.iter().map(|t| (t.id, t.position)))
+            .map(|(id, at)| (id, horizon_client::arrows::arrow_bounds(at)))
             .collect();
         let (guest_boxes, guest_fire, guest_hooks, guest_containers) = if players {
             self.lan_level_guests()
@@ -3408,19 +3414,19 @@ impl Game<'_> {
             .map(|p| [p.position.x, p.position.y, p.position.z])
             .chain(guest_fire)
             .collect();
-        let mut trigger_hooks: Vec<(Aabb, bool)> = self
+        let mut trigger_hooks: Vec<(u32, Aabb, bool)> = self
             .hook
             .iter()
-            .map(|h| (h.bounds(), h.applies_block_effects()))
+            .map(|h| (h.id(), h.bounds(), h.applies_block_effects()))
             .collect();
         trigger_hooks.extend(guest_hooks);
         // EntityType.LIGHTNING_BOLT: 0 x 0.
-        let trigger_extras: Vec<Aabb> = self
+        let trigger_extras: Vec<(u32, Aabb)> = self
             .bolts
             .iter()
             .map(|b| {
                 let at = Vec3::new(b.at[0], b.at[1], b.at[2]);
-                Aabb::new(at, at)
+                (b.id, Aabb::new(at, at))
             })
             .collect();
         // `ContainerOpenersCounter.getEntitiesWithContainerOpen`: the players
@@ -3523,6 +3529,32 @@ impl Game<'_> {
         }
         let other_entities = entity::entity_lists_of!(self, without_carts);
         let state_transforms = self.state_transforms();
+        let block_trigger_player = if native_authoritative
+            && (mod_api::__private::listened(mod_api::HookId::BlockTriggerEntityPre)
+                || mod_api::__private::listened(mod_api::HookId::PlayerBlockIgnitePre))
+        {
+            self.player.as_ref().map(|player| {
+                let uuid = if self.lan_acting_fake {
+                    None
+                } else {
+                    self.lan_acting_uuid.or_else(|| {
+                        self.level
+                            .player_uuid
+                            .map(horizon_client::lan::playerdata::ints_uuid)
+                    })
+                };
+                BlockTriggerPlayer {
+                    entity: player.entity_id as u32,
+                    uuid,
+                    name: self.lan_acting_name.as_deref().unwrap_or(chat::PLAYER_NAME),
+                    permission_level: self
+                        .lan_acting_permission
+                        .unwrap_or(self.ui.registries.permission),
+                }
+            })
+        } else {
+            None
+        };
         let mut level = GameLevel {
             provenance_mint: provenance_mint::MintHost::new(self.lan.as_ref(), self.dim),
             cake_probe: false,
@@ -3621,6 +3653,8 @@ impl Game<'_> {
             client_side: self.remote.is_some(),
             client_block_changes: Vec::new(),
             native_authoritative,
+            block_trigger_player,
+            lan_hub: self.lan.as_ref().map(|host| &host.hub),
             native_player: self.lan_acting_uuid,
             native_player_entity: self.lan_acting_entity.map(|id| id as i32),
             debug: self.world_debug,
@@ -3689,6 +3723,24 @@ impl Game<'_> {
     /// Level.setBlock(pos, state, UPDATE_ALL) with neighbour/shape updates.
     fn level_set(&mut self, pos: [i32; 3], state: BlockStateId) -> Result<()> {
         self.level_set_with_flags(pos, state, level_flags::UPDATE_ALL)
+    }
+    /// Applies a natural formation only if its loaded position and the
+    /// authoritative BlockForm hook allow the write.
+    fn level_form_block(&mut self, pos: [i32; 3], state: BlockStateId) -> Result<bool> {
+        let [x, y, z] = pos;
+        if !self.world.is_loaded_at(x, y, z) {
+            return Ok(false);
+        }
+        let from = self.world.block(x, y, z);
+        let target = BlockPos::new(x, y, z);
+        let formed = self.with_level(|blocks, level, ticks| {
+            level.allow_block_form(target, from, state)
+                && blocks.set_block(level, ticks, target, state, level_flags::UPDATE_ALL)
+        });
+        if formed {
+            self.process_level_events()?;
+        }
+        Ok(formed)
     }
     /// Level.setBlock with the caller's update flags.
     fn level_set_with_flags(
@@ -4359,6 +4411,7 @@ impl Game<'_> {
                         id: self.next_entity,
                         state,
                         start_pos: pos,
+                        origin: Some((self.dim.level().key(), pos)),
                         position: p,
                         previous: p,
                         velocity: Vec3::ZERO,
@@ -7460,10 +7513,20 @@ impl Game<'_> {
             if !self.may_build() && !self.can_place_on_in_adventure(hit.pos) {
                 return Ok(UseResult::Fail);
             }
+            let charge = item == "fire_charge";
+            let cause = if charge {
+                "fireball"
+            } else {
+                "flint_and_steel"
+            };
             let player = self.player.is_some().then(|| self.own_entity_id() as u32);
             if let Some(lit) =
                 self.fire_starter_lit(hit.pos, hit.face, hit.point, player, self.hand, stack)
             {
+                if !self.player_block_ignite_allowed(hit.pos, cause) {
+                    self.spend_fire_starter(charge);
+                    return Ok(UseResult::Pass);
+                }
                 self.level_set(hit.pos, lit)?;
                 let sound = if item == "fire_charge" {
                     "minecraft:item.firecharge.use"
@@ -7502,6 +7565,10 @@ impl Game<'_> {
                 hit.pos[2] + hit.face[2],
             ];
             if self.can_place_used_fire(target) {
+                if !self.player_block_ignite_allowed(target, cause) {
+                    self.spend_fire_starter(charge);
+                    return Ok(UseResult::Pass);
+                }
                 // With mods, the fire goes in and `BaseFireBlock.onPlace`
                 // fills the frame, as vanilla's order is, so that
                 // `portal_spawn` is asked once, where vanilla asks it.
@@ -7554,6 +7621,13 @@ impl Game<'_> {
             _ => Direction::East,
         };
         self.with_level(|b, level, ticks| b.fire_can_be_placed_at(level, ticks, pos, direction))
+    }
+    fn spend_fire_starter(&mut self, charge: bool) {
+        if charge {
+            self.consume_held();
+        } else {
+            self.damage_held_in_slot(1, self.acting_hand_slot());
+        }
     }
     fn place_used_fire(&mut self, target: [i32; 3]) -> Result<()> {
         let pos = BlockPos::new(target[0], target[1], target[2]);

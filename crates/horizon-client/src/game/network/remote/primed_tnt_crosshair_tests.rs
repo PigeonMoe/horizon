@@ -514,6 +514,7 @@ fn spawn_test_falling_block(
         join: Default::default(),
         id,
         state,
+        origin: None,
         start_pos: BlockPos::new(
             at.x.floor() as i32,
             at.y.floor() as i32,

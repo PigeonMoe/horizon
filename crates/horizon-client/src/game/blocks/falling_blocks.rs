@@ -1,6 +1,40 @@
 //! Falling block entities (`FallingBlockEntity.tick`): one block's tick (`tick_one_falling`), its move
 //! (`fall_step`) and the item entity it leaves as a drop (`drop_falling_block`, `Entity.spawnAtLocation`).
 use super::*;
+use horizon_core::{LevelKey, nbt::Tag};
+
+impl FallingBlock {
+    pub(in crate::game) fn origin_from_nbt(tag: &Tag) -> Option<(LevelKey, BlockPos)> {
+        let Tag::String(level) = tag.get("horizon:falling_origin_level")? else {
+            return None;
+        };
+        let Tag::IntArray(pos) = tag.get("horizon:falling_origin_pos")? else {
+            return None;
+        };
+        let [x, y, z] = pos.as_slice() else {
+            return None;
+        };
+        Some((
+            LevelKey::parse(&level.to_string().ok()?).ok()?,
+            BlockPos::new(*x, *y, *z),
+        ))
+    }
+
+    pub(in crate::game) fn write_origin(&self, tag: &mut Tag) {
+        if let Some((level, pos)) = self.origin
+            && let Tag::Compound(fields) = tag
+        {
+            fields.insert(
+                "horizon:falling_origin_level".into(),
+                Tag::String(level.id().into()),
+            );
+            fields.insert(
+                "horizon:falling_origin_pos".into(),
+                Tag::IntArray(vec![pos.x, pos.y, pos.z]),
+            );
+        }
+    }
+}
 
 /// The most model variants cached for one block state: past it a falling
 /// block rebuilds its model each frame instead of growing the cache. A
@@ -417,11 +451,13 @@ impl Game<'_> {
             stuck_in_water = true;
         }
         if !on_ground && !stuck_in_water && (f.age > 100 && outside || f.age > 600) {
-            return Ok(if f.drop_item && entity_drops {
-                FallStep::Dropped(next)
-            } else {
-                FallStep::Gone
-            });
+            return Ok(
+                if f.drop_item && entity_drops && !f.damage.discard_on_land {
+                    FallStep::Dropped(next)
+                } else {
+                    FallStep::Gone
+                },
+            );
         }
         if on_ground || stuck_in_water {
             // On the ground the motion is multiplied by (0.7, -0.5, 0.7); in a

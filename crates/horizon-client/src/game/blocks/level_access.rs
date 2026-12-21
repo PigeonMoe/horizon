@@ -151,6 +151,8 @@ impl LevelAccess for GameLevel<'_> {
             let kind = match kind {
                 horizon_world::level::Spread::Fluid => "fluid",
                 horizon_world::level::Spread::Fire => "fire",
+                horizon_world::level::Spread::Growth => "growth",
+                horizon_world::level::Spread::DragonEgg => "dragon_egg",
             };
             self.native_block_spread(self.dimension, kind, from, to, &mut canceled);
         }
@@ -240,6 +242,35 @@ impl LevelAccess for GameLevel<'_> {
             self.native_structure_grow(self.dimension, source, placed);
         }
     }
+    fn has_growth_policy(&self) -> bool {
+        self.native_authoritative
+            && mod_api::__private::listened(mod_api::HookId::BlockGrowthCandidatePre)
+    }
+    fn allow_growth_candidate(
+        &self,
+        origin: BlockPos,
+        pos: BlockPos,
+        structure: bool,
+        fertilized: bool,
+        player: Option<horizon_world::level::GrowthPlayer<'_>>,
+    ) -> bool {
+        let (id, name, permission) = player.map_or((None, "", 0), |player| {
+            (Some(player.uuid), player.name, player.permission_level)
+        });
+        let mut cancel = false;
+        self.native_block_growth_candidate_pre(mod_api::__private::BlockGrowthCandidatePreCall {
+            dimension: self.dimension,
+            origin,
+            pos,
+            structure,
+            fertilized,
+            player: id,
+            name,
+            permission_level: permission,
+            cancel: &mut cancel,
+        });
+        !cancel
+    }
     fn crop_grow_pre(&mut self, pos: BlockPos, state: BlockStateId, vanilla: bool) -> bool {
         if !self.native_authoritative || !mod_api::__private::listened(mod_api::HookId::CropGrowPre)
         {
@@ -285,10 +316,51 @@ impl LevelAccess for GameLevel<'_> {
         }
         !cancel
     }
+    fn has_sponge_absorb_policy(&self) -> bool {
+        self.native_authoritative && mod_api::__private::listened(mod_api::HookId::SpongeAbsorbPre)
+    }
+    fn allow_sponge_absorb(&self, sponge: BlockPos, pos: BlockPos) -> bool {
+        let mut cancel = false;
+        self.native_sponge_absorb_pre(self.dimension, sponge, pos, &mut cancel);
+        !cancel
+    }
     fn observe_sponge_absorb(&self, pos: BlockPos) {
         if self.native_authoritative {
             self.native_sponge_absorb(self.dimension, pos);
         }
+    }
+    fn allow_falling_block_change(
+        &self,
+        pos: BlockPos,
+        origin: Option<(horizon_core::LevelKey, BlockPos)>,
+    ) -> bool {
+        if !self.native_authoritative
+            || !mod_api::__private::listened(mod_api::HookId::FallingBlockChangePre)
+        {
+            return true;
+        }
+        let (origin_dimension, origin_pos) =
+            origin.map_or(("", BlockPos::default()), |(level, pos)| (level.id(), pos));
+        let mut cancel = false;
+        self.native_falling_block_change_pre(
+            self.dimension,
+            pos,
+            origin_dimension,
+            origin_pos,
+            &mut cancel,
+        );
+        !cancel
+    }
+    fn redstone_current(&self, pos: BlockPos, old: i32, new: i32) -> i32 {
+        if old == new
+            || !self.native_authoritative
+            || !mod_api::__private::listened(mod_api::HookId::BlockRedstoneCurrentPre)
+        {
+            return new;
+        }
+        let mut cancel = false;
+        self.native_block_redstone_current_pre(self.dimension, pos, old, new, &mut cancel);
+        if cancel { old } else { new }
     }
     fn allow_block_fade(&self, pos: BlockPos, from: BlockStateId, to: BlockStateId) -> bool {
         let mut cancel = false;
@@ -1256,12 +1328,17 @@ impl LevelAccess for GameLevel<'_> {
             self.crystals
                 .iter()
                 .map(dragon::Crystal::bounds)
-                .chain(self.trigger_hooks.iter().map(|&(bounds, _)| bounds))
-                .chain(self.trigger_extras.iter().copied())
+                .chain(self.trigger_hooks.iter().map(|&(_, bounds, _)| bounds))
+                .chain(self.trigger_extras.iter().map(|&(_, bounds)| bounds))
                 .filter(|b| area.intersects(*b))
                 .count()
         };
-        let arrows = || self.arrow_boxes.iter().filter(|b| hit(b)).count();
+        let arrows = || {
+            self.arrow_boxes
+                .iter()
+                .filter(|(_, b)| area.intersects(*b))
+                .count()
+        };
         let players = || {
             self.player_box
                 .iter()
@@ -1275,6 +1352,34 @@ impl LevelAccess for GameLevel<'_> {
             EntityQuery::Mobs => players() + self.count_triggers::<true>(area),
             EntityQuery::Everything => players() + self.count_triggers::<false>(area) + others(),
         }
+    }
+    fn count_block_triggers(
+        &self,
+        pos: BlockPos,
+        area: Aabb,
+        query: EntityQuery,
+        count: horizon_world::level::BlockTriggerCount,
+    ) -> usize {
+        use horizon_world::level::BlockTriggerCount;
+        if !self.native_authoritative
+            || !mod_api::__private::listened(mod_api::HookId::BlockTriggerEntityPre)
+        {
+            let observed = self.count_entities(area, query);
+            return if count == BlockTriggerCount::All {
+                observed
+            } else {
+                observed.min(1)
+            };
+        }
+        self.count_allowed_block_triggers(pos, area, query, count)
+    }
+    fn allow_entity_block_trigger(&self, pos: BlockPos, entity: u32) -> bool {
+        if !self.native_authoritative
+            || !mod_api::__private::listened(mod_api::HookId::BlockTriggerEntityPre)
+        {
+            return true;
+        }
+        self.allow_known_block_trigger(pos, entity)
     }
     fn emit(&mut self, event: LevelEvent) {
         match event {

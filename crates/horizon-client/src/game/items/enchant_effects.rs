@@ -1929,9 +1929,12 @@ impl Game<'_> {
                         f64::from(pos[2]) + 0.5 - at[2],
                     );
                     if x * x + z * z >= f64::from(radius * radius)
+                        || !self.world.is_loaded_at(pos[0], pos[1], pos[2])
                         || !self.disk_predicate(&effect["predicate"], pos, new)
-                        || self.level_set(pos, new).is_err()
                     {
+                        continue;
+                    }
+                    if !matches!(self.level_form_block(pos, new), Ok(true)) {
                         continue;
                     }
                     if event {
@@ -3200,6 +3203,10 @@ mod tests {
         assert_eq!(out_mp.hook_calls[0].3, 2);
     }
 }
+
+#[cfg(test)]
+#[path = "enchant_effects/frost_walker_tests.rs"]
+mod frost_walker_tests;
 
 #[cfg(test)]
 mod impulse_rounding_tests {
