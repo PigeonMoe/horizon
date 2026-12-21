@@ -25,6 +25,10 @@ pub fn check_starts(program: &Path) -> Result<(), String> {
     let mut command = crate::process::command(program);
     let output = command
         .arg("--help")
+        .env_remove("HORIZON_PIGEONAUTH_KEY")
+        .env_remove("HORIZON_PIGEONAUTH_URL")
+        .env_remove("HORIZON_PIGEONAUTH_OFFLINE_HOST")
+        .env_remove(horizon_server_launch::config::PANEL_ACCESS_KEY_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -84,7 +88,8 @@ const PREPARED_DIRS: [&str; 2] = ["assets/minecraft/font", "assets/minecraft/tex
 /// instead of surfacing as the engine's `os error 2` at every restart. Checks what the manifest
 /// (`horizon-resources.json`, written last by `horizon-prepare`) records: the derived files are there and
 /// match the hashes it holds, and the asset folders the engine loads from aren't empty.
-pub fn check_prepared(resources: &Path) -> Result<(), String> {
+pub(super) fn prepared_problems(resources: &Path) -> Vec<String> {
+    use horizon_server_launch::GAME_VERSION;
     let manifest = std::fs::read_to_string(resources.join("horizon-resources.json"))
         .map_err(|e| format!("horizon-resources.json: {e}"))
         .and_then(|text| {
@@ -99,6 +104,13 @@ pub fn check_prepared(resources: &Path) -> Result<(), String> {
     }
     match &manifest {
         Ok(manifest) => {
+            match manifest.get("minecraft").and_then(|v| v.as_str()) {
+                Some(GAME_VERSION) => {}
+                Some(other) => problems.push(format!(
+                    "prepared for Minecraft {other}, this server needs {GAME_VERSION}: prepare {GAME_VERSION} and import that"
+                )),
+                None => problems.push("horizon-resources.json names no Minecraft version".into()),
+            }
             for (name, key) in [
                 ("facts.json", "facts_sha256"),
                 ("block-tags.json", "block_tags_sha256"),
@@ -124,6 +136,11 @@ pub fn check_prepared(resources: &Path) -> Result<(), String> {
             problems.push(format!("{dir} is missing or empty"));
         }
     }
+    problems
+}
+
+pub fn check_prepared(resources: &Path) -> Result<(), String> {
+    let problems = prepared_problems(resources);
     if problems.is_empty() {
         return Ok(());
     }
@@ -584,11 +601,33 @@ mod tests {
             std::fs::write(root.join(file), file).unwrap();
         }
         let manifest = serde_json::json!({
+            "minecraft": horizon_server_launch::GAME_VERSION,
             "facts_sha256": sha256_file(&root.join("facts.json")).unwrap(),
             "block_tags_sha256": sha256_file(&root.join("block-tags.json")).unwrap(),
         });
         std::fs::write(root.join("horizon-resources.json"), manifest.to_string()).unwrap();
         root
+    }
+
+    #[test]
+    fn a_complete_folder_from_the_previous_minecraft_release_is_refused() {
+        let root = prepared_folder("other-minecraft");
+        let file = root.join("horizon-resources.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        manifest["minecraft"] = serde_json::json!("26.3");
+        std::fs::write(&file, manifest.to_string()).unwrap();
+        let error = check_prepared(&root).unwrap_err();
+        assert!(error.contains("prepared for Minecraft 26.3"));
+        assert!(error.contains(horizon_server_launch::GAME_VERSION));
+        manifest.as_object_mut().unwrap().remove("minecraft");
+        std::fs::write(&file, manifest.to_string()).unwrap();
+        assert!(
+            check_prepared(&root)
+                .unwrap_err()
+                .contains("names no Minecraft version")
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

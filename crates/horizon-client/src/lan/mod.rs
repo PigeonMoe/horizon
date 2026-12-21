@@ -52,6 +52,7 @@ pub mod outgoing_watch;
 pub mod packet_counts;
 #[cfg(test)]
 mod payload_bounds_tests;
+pub mod pigeon_auth;
 pub mod ping_ledger;
 pub mod player_shown;
 pub mod playerdata;
@@ -312,6 +313,8 @@ pub struct NetConfig {
     pub favicon: Option<Vec<u8>>,
     /// Secure chat: a dedicated server's, or a signed-in host's integrated server (not enforced).
     pub secure_chat: Option<Arc<SecureChat>>,
+    /// Direct dedicated logins only. Mutually exclusive with proxy forwarding.
+    pub pigeon_auth: Option<Arc<pigeon_auth::Config>>,
     pub accepts_transfers: bool,
     /// LanServerPinger: announce the world on the local network.
     pub announce: bool,
@@ -398,6 +401,7 @@ impl NetConfig {
             hide_online_players: false,
             favicon: None,
             secure_chat: None,
+            pigeon_auth: None,
             accepts_transfers: false,
             announce: true,
             listen: true,

@@ -2,7 +2,10 @@
 //! `[panel] bind` (127.0.0.1:8130 by default; a tailnet address to reach it from the owner's devices). It
 //! uses the control API's routes with a browser session instead of the token.
 //!
-//! - **Login.** `horizon-server panel` asks the API for a link with a one-time code, good for 10 minutes;
+//! - **HTTPS proxy.** A configured public origin disables one-time links. Its only listener is
+//!   loopback. Only that host can log in using the operator key. Its session uses a host-only,
+//!   short-lived secure cookie and exact Origin checks on writes.
+//! - **Private login.** `horizon-server panel` asks the API for a link with a one-time code, good for 10 minutes;
 //!   opening it swaps the code for a session the page keeps for its tab (`sessionStorage`, which a browser
 //!   keeps per origin, port included) and sends in the `X-Horizon-Session` header. There is no cookie, so only
 //!   the panel's own page ever holds or sends the session. Anyone who can read the server
@@ -17,6 +20,8 @@ use crate::{
     api::{self, Shared},
     http::{self, Request, Response},
 };
+use horizon_server_launch::config::PANEL_ACCESS_KEY_ENV;
+use serde::Deserialize;
 use std::{
     collections::VecDeque,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
@@ -25,6 +30,9 @@ use std::{
 };
 
 mod plugins;
+
+const PUBLIC_COOKIE: &str = "__Host-horizon_panel";
+const PUBLIC_SESSION_LIFE: Duration = Duration::from_secs(12 * 60 * 60);
 
 /// The header that carries the session on every request the page makes.
 const SESSION_HEADER: &str = "x-horizon-session";
@@ -104,16 +112,40 @@ impl Session {
 /// The panel's address, its pending login codes and its sessions.
 #[derive(Default)]
 pub struct Auth {
+    public: Option<PublicAccess>,
     address: Option<SocketAddr>,
     codes: Vec<(String, Instant)>,
     sessions: VecDeque<Session>,
     failures: VecDeque<Instant>,
 }
 
+pub(super) struct PublicAccess {
+    origin: String,
+    key: String,
+}
+
+impl PublicAccess {
+    fn new(origin: String, key: String) -> Result<Self, String> {
+        if !(32..=128).contains(&key.len()) || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(format!(
+                "{PANEL_ACCESS_KEY_ENV} must contain a random access key of 32 to 128 printable ASCII characters without spaces"
+            ));
+        }
+        Ok(Self { origin, key })
+    }
+
+    fn host(&self) -> &str {
+        self.origin.trim_start_matches("https://")
+    }
+}
+
 impl Auth {
-    /// A one-time login link; `None` when the panel is off.
+    /// A one-time login link or the public address; `None` when the panel is off.
     pub fn login_link(&mut self) -> Option<String> {
         let address = self.address?;
+        if let Some(public) = &self.public {
+            return Some(public.origin.clone());
+        }
         self.codes.retain(|(_, at)| at.elapsed() < LINK_LIFE);
         let code = api::random_token();
         self.codes.push((code.clone(), Instant::now()));
@@ -122,35 +154,55 @@ impl Auth {
 
     /// Swaps a login code for a new session.
     fn redeem(&mut self, code: &str) -> Result<String, Response> {
-        self.failures
-            .retain(|at| at.elapsed() < Duration::from_secs(60));
         self.codes.retain(|(_, at)| at.elapsed() < LINK_LIFE);
         let Some(i) = self
             .codes
             .iter()
             .position(|(c, _)| api::same_token(c, code))
         else {
-            // Only wrong codes are slowed: a stranger's guesses must not lock the owner's real
-            // link out (a code is 256 random bits, so the limit only spares the log).
-            if self.failures.len() >= FAILURES_PER_MINUTE {
-                return Err(page_error(
-                    429,
-                    "Too many failed logins: wait a minute, then open a new link.",
-                ));
-            }
-            self.failures.push_back(Instant::now());
-            return Err(page_error(
-                403,
+            let (status, message) = self.login_failure(
                 "This login link was used already or has expired. Run `horizon-server panel` for a new one.",
-            ));
+            );
+            return Err(page_error(status, message));
         };
         self.codes.remove(i);
         Ok(self.open_session(Instant::now()))
     }
 
+    fn with_access_key(&mut self, key: &str) -> Result<String, Response> {
+        if self
+            .public
+            .as_ref()
+            .is_some_and(|public| api::same_token(&public.key, key))
+        {
+            return Ok(self.open_session(Instant::now()));
+        }
+        let (status, message) = self.login_failure("The access key is incorrect.");
+        Err(Response::error(status, message))
+    }
+
+    fn login_failure(&mut self, invalid: &'static str) -> (u16, &'static str) {
+        self.failures
+            .retain(|at| at.elapsed() < Duration::from_secs(60));
+        // Failed attempts must not lock the owner's valid, randomly generated key or code out.
+        if self.failures.len() >= FAILURES_PER_MINUTE {
+            return (429, "Too many failed logins. Wait a minute and try again.");
+        }
+        self.failures.push_back(Instant::now());
+        (403, invalid)
+    }
+
+    fn discard_expired(&mut self, now: Instant) {
+        let public = self.public.is_some();
+        self.sessions.retain(|s| {
+            s.live(now)
+                && (!public || now.saturating_duration_since(s.signed_in) < PUBLIC_SESSION_LIFE)
+        });
+    }
+
     /// A new session signed in at `now`; expired ones go first, so they never push out a live one.
     fn open_session(&mut self, now: Instant) -> String {
-        self.sessions.retain(|s| s.live(now));
+        self.discard_expired(now);
         if self.sessions.len() == SESSIONS {
             self.sessions.pop_front();
         }
@@ -165,7 +217,7 @@ impl Auth {
 
     /// Whether `token` is a live session at `now`; using it restarts its idle time, never its life.
     fn use_session(&mut self, token: &str, now: Instant) -> bool {
-        self.sessions.retain(|s| s.live(now));
+        self.discard_expired(now);
         match self
             .sessions
             .iter_mut()
@@ -179,14 +231,37 @@ impl Auth {
         }
     }
 
+    fn cookie(session: Option<&str>) -> String {
+        let age = if session.is_some() {
+            PUBLIC_SESSION_LIFE.as_secs()
+        } else {
+            0
+        };
+        format!(
+            "{PUBLIC_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/; Secure; Max-Age={age}",
+            session.unwrap_or_default()
+        )
+    }
+
+    fn token<'a>(&self, request: &'a Request) -> Option<&'a str> {
+        if self.public.is_none() {
+            return request.header(SESSION_HEADER);
+        }
+        let mut tokens = request.header("cookie")?.split(';').filter_map(|part| {
+            let (name, token) = part.trim().split_once('=')?;
+            (name == PUBLIC_COOKIE).then_some(token)
+        });
+        let token = tokens.next()?;
+        tokens.next().is_none().then_some(token)
+    }
+
     fn signed_in(&mut self, request: &Request) -> bool {
-        request
-            .header(SESSION_HEADER)
+        self.token(request)
             .is_some_and(|s| self.use_session(s, Instant::now()))
     }
 
     fn sign_out(&mut self, request: &Request) {
-        if let Some(s) = request.header(SESSION_HEADER) {
+        if let Some(s) = self.token(request) {
             self.sessions.retain(|t| !api::same_token(&t.token, s));
         }
     }
@@ -280,15 +355,53 @@ fn secure(response: Response) -> Response {
 }
 
 fn handle(shared: &Arc<Shared>, address: SocketAddr, request: &Request) -> Response {
-    if !request
-        .header("host")
-        .is_some_and(|h| host_allowed(h, address))
-    {
-        return Response::error(403, "wrong Host");
-    }
     let method = request.method.as_str();
     let path = request.path.as_str();
+    let key_login = {
+        // Avoid ambiguous routing or credentials when a proxy forwards duplicate headers.
+        if ["host", "origin", "cookie", SESSION_HEADER, "x-horizon"]
+            .iter()
+            .any(|name| {
+                request
+                    .headers
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .count()
+                    > 1
+            })
+        {
+            return Response::error(400, "ambiguous panel headers");
+        }
+        let auth = shared.panel.lock().unwrap();
+        let host = request.header("host").unwrap_or_default();
+        if let Some(public) = &auth.public {
+            if !host.eq_ignore_ascii_case(public.host()) {
+                return Response::error(403, "wrong Host");
+            }
+            let origin = request.header("origin");
+            if (method != "GET" || origin.is_some()) && origin != Some(public.origin.as_str()) {
+                return Response::error(403, "wrong Origin");
+            }
+            true
+        } else {
+            if !host_allowed(host, address) {
+                return Response::error(403, "wrong Host");
+            }
+            false
+        }
+    };
     match (method, path) {
+        ("GET", "/") if key_login => {
+            return Response::text(
+                200,
+                "text/html; charset=utf-8",
+                PAGE.replacen(
+                    "<head>",
+                    "<head>\n<meta name=\"horizon-key-login\" content=\"1\">",
+                    1,
+                ),
+            );
+        }
         ("GET", "/") => return Response::text(200, "text/html; charset=utf-8", PAGE),
         ("GET", "/panel.js") => {
             return Response::text(200, "text/javascript; charset=utf-8", SCRIPT);
@@ -297,7 +410,7 @@ fn handle(shared: &Arc<Shared>, address: SocketAddr, request: &Request) -> Respo
         ("GET", _) if let Some((_, kind, body)) = ASSETS.iter().find(|(p, _, _)| *p == path) => {
             return asset(kind, body);
         }
-        ("GET", "/login") => {
+        ("GET", "/login") if !key_login => {
             let code = request.param("code").unwrap_or_default();
             return match shared.panel.lock().unwrap().redeem(code) {
                 // The page itself, carrying the new session for panel.js to keep (never cached).
@@ -318,18 +431,45 @@ fn handle(shared: &Arc<Shared>, address: SocketAddr, request: &Request) -> Respo
     if method != "GET" && request.header("x-horizon") != Some("1") {
         return Response::error(403, "missing the X-Horizon header");
     }
+    if key_login && (method, path) == ("POST", "/login") {
+        if !request.query.is_empty() || request.body.len() > 1024 {
+            return Response::error(400, "send the access key only in a JSON request body");
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Login {
+            key: String,
+        }
+        let Ok(login) = serde_json::from_slice::<Login>(&request.body) else {
+            return Response::error(400, "an access key is required");
+        };
+        let mut auth = shared.panel.lock().unwrap();
+        return match auth.with_access_key(&login.key) {
+            Ok(session) => Response::json(200, &serde_json::json!({ "ok": true }))
+                .with("Set-Cookie", Auth::cookie(Some(&session))),
+            Err(response) => response,
+        };
+    }
     if (method, path) == ("POST", "/logout") {
-        shared.panel.lock().unwrap().sign_out(request);
-        return Response::json(200, &serde_json::json!({ "ok": true }));
+        let mut auth = shared.panel.lock().unwrap();
+        auth.sign_out(request);
+        let response = Response::json(200, &serde_json::json!({ "ok": true }));
+        return if key_login {
+            response.with("Set-Cookie", Auth::cookie(None))
+        } else {
+            response
+        };
     }
     if !path.starts_with("/api/v1/") {
         return Response::error(404, "no such page");
     }
     if !shared.panel.lock().unwrap().signed_in(request) {
-        return Response::error(
-            401,
-            "sign in with a link from `horizon-server panel` on the server",
-        );
+        let message = if key_login {
+            "sign in with the panel access key"
+        } else {
+            "sign in with a link from `horizon-server panel` on the server"
+        };
+        return Response::error(401, message);
     }
     if path == "/api/v1/panel/login" {
         return Response::error(403, "login links come from `horizon-server panel` only");
@@ -341,10 +481,32 @@ fn handle(shared: &Arc<Shared>, address: SocketAddr, request: &Request) -> Respo
     }
 }
 
-/// Starts the panel on `address`.
-pub fn start(shared: Arc<Shared>, address: SocketAddr) -> Result<(), String> {
+/// Starts the panel on `address`. A public origin requires the access key before it can listen.
+pub(super) fn access(origin: Option<String>) -> Result<Option<PublicAccess>, String> {
+    origin
+        .map(|origin| {
+            let key = std::env::var(PANEL_ACCESS_KEY_ENV)
+                .map_err(|_| format!("{PANEL_ACCESS_KEY_ENV} is required for panel.public_url"))?;
+            PublicAccess::new(origin, key)
+        })
+        .transpose()
+}
+
+pub(super) fn start(
+    shared: Arc<Shared>,
+    address: SocketAddr,
+    public: Option<PublicAccess>,
+) -> Result<(), String> {
+    if public.is_some() && !address.ip().is_loopback() {
+        return Err("a public panel requires a local HTTPS proxy".into());
+    }
     let listener = TcpListener::bind(address).map_err(|e| e.to_string())?;
-    shared.panel.lock().unwrap().address = Some(address);
+    let address = listener.local_addr().map_err(|e| e.to_string())?;
+    *shared.panel.lock().unwrap() = Auth {
+        address: Some(address),
+        public,
+        ..Auth::default()
+    };
     http::serve(listener, move |request| {
         secure(handle(&shared, address, request))
     })
@@ -490,6 +652,176 @@ mod tests {
         (head.to_owned(), body.to_owned())
     }
 
+    #[test]
+    fn public_panel_key_issues_an_https_session_with_origin_checks() {
+        const ORIGIN: &str = "https://panel.example.test";
+        let key = api::random_token();
+        assert!(PublicAccess::new(ORIGIN.into(), "short".into()).is_err());
+        let public = PublicAccess::new(ORIGIN.into(), key.clone()).unwrap();
+        let shared = Shared::new(std::path::Path::new("."));
+        start(shared.clone(), "127.0.0.1:0".parse().unwrap(), Some(public)).unwrap();
+        let address = shared.panel.lock().unwrap().address.unwrap();
+        let call = |method: &str, path: &str, host: &str, headers: &str, body: &str| {
+            send(
+                address,
+                &format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+        let host = "panel.example.test";
+        let get = |path: &str, headers: &str| call("GET", path, host, headers, "");
+        let post = |path: &str, headers: &str, body: &str| call("POST", path, host, headers, body);
+        let scope = format!("Origin: {ORIGIN}\r\nX-Horizon: 1\r\n");
+        let credentials = serde_json::json!({ "key": key }).to_string();
+
+        assert_eq!(
+            shared.panel.lock().unwrap().login_link().as_deref(),
+            Some(ORIGIN)
+        );
+        assert!(get("/login?code=ignored", "").0.starts_with("HTTP/1.1 404"));
+        assert!(
+            get("/api/v1/panel/plugins", "")
+                .0
+                .starts_with("HTTP/1.1 401")
+        );
+        assert!(
+            call("GET", "/", "other.example.test", "", "")
+                .0
+                .starts_with("HTTP/1.1 403")
+        );
+        assert!(
+            post(
+                "/login",
+                "X-Horizon: 1\r\nOrigin: http://panel.example.test\r\n",
+                &credentials
+            )
+            .0
+            .starts_with("HTTP/1.1 403")
+        );
+        assert!(
+            post("/login", &format!("Origin: {ORIGIN}\r\n"), &credentials)
+                .0
+                .starts_with("HTTP/1.1 403")
+        );
+        assert!(
+            post("/login", &scope, r#"{"key":"incorrect"}"#)
+                .0
+                .starts_with("HTTP/1.1 403")
+        );
+
+        assert!(get("/", "").1.contains("name=\"horizon-key-login\""));
+        assert!(
+            get("/", "Host: other.example.test\r\n")
+                .0
+                .starts_with("HTTP/1.1 400")
+        );
+        assert!(
+            post(
+                "/login",
+                &format!("{scope}Origin: {ORIGIN}\r\n"),
+                &credentials
+            )
+            .0
+            .starts_with("HTTP/1.1 400")
+        );
+        assert!(
+            post("/login?key=ignored", &scope, &credentials)
+                .0
+                .starts_with("HTTP/1.1 400")
+        );
+
+        let (head, body) = post("/login", &scope, &credentials);
+        assert!(!body.contains(&key));
+        assert!(head.starts_with("HTTP/1.1 200"), "{head} {body}");
+        assert!(head.contains("Cache-Control: no-store"));
+        let cookie = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Set-Cookie: "))
+            .unwrap();
+        assert!(cookie.starts_with("__Host-horizon_panel="));
+        assert!(cookie.contains("; HttpOnly; SameSite=Strict; Path=/; Secure; Max-Age=43200"));
+        let token = cookie.split(';').next().unwrap().split_once('=').unwrap().1;
+        assert!(
+            get("/api/v1/status", &format!("X-Horizon-Session: {token}\r\n"))
+                .0
+                .starts_with("HTTP/1.1 401")
+        );
+        let cookie_header = format!("Cookie: {}\r\n", cookie.split(';').next().unwrap());
+        assert!(
+            get("/api/v1/status", &cookie_header)
+                .0
+                .starts_with("HTTP/1.1 200")
+        );
+        assert!(
+            post(
+                "/api/v1/panel/plugins/action",
+                &format!("X-Horizon: 1\r\n{cookie_header}"),
+                "{}"
+            )
+            .0
+            .starts_with("HTTP/1.1 403")
+        );
+        assert!(
+            post("/logout", &format!("{scope}{cookie_header}"), "")
+                .0
+                .contains("; Max-Age=0")
+        );
+        assert!(
+            get("/api/v1/status", &cookie_header)
+                .0
+                .starts_with("HTTP/1.1 401")
+        );
+    }
+
+    #[test]
+    fn public_sessions_expire_even_during_continuous_use() {
+        let mut auth = Auth {
+            public: Some(
+                PublicAccess::new("https://panel.test".into(), api::random_token()).unwrap(),
+            ),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let token = auth.open_session(start);
+        assert!(auth.use_session(&token, start + PUBLIC_SESSION_LIFE - Duration::from_secs(1)));
+        assert!(!auth.use_session(&token, start + PUBLIC_SESSION_LIFE));
+    }
+
+    /// Run with tools/pigeonmoe/test_panel.cjs. A temporary panel for each login mode.
+    /// The caller provides a mock directory and an ephemeral HTTPS proxy, never a game process.
+    #[test]
+    #[ignore = "manual"]
+    fn isolated_browser_fixture() {
+        let origin = std::env::var("HORIZON_TEST_PANEL_ORIGIN").expect("use test_panel.cjs");
+        let dir = std::env::temp_dir().join(format!("panel-browser-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
+        let private = Shared::with_install(&dir, None);
+        let public = Shared::with_install(&dir, None);
+        let address = "127.0.0.1:0".parse().unwrap();
+        let key = api::random_token();
+        start(private.clone(), address, None).unwrap();
+        start(
+            public.clone(),
+            address,
+            Some(PublicAccess::new(origin, key.clone()).unwrap()),
+        )
+        .unwrap();
+        let addrs = serde_json::json!({
+            "link": private.panel.lock().unwrap().login_link().unwrap(),
+            "port": public.panel.lock().unwrap().address.unwrap().port(),
+            "key": key,
+        });
+        println!("PANEL_FIXTURE {addrs}");
+        std::io::stdout().flush().unwrap();
+        let mut done = String::new();
+        std::io::stdin().read_line(&mut done).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(done.trim(), "passed");
+    }
+
     /// The session a login page hands to panel.js.
     fn handed_session(body: &str) -> Option<String> {
         let rest = body
@@ -508,7 +840,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);
-        start(shared.clone(), address).unwrap();
+        start(shared.clone(), address, None).unwrap();
         let host = format!("Host: {address}\r\n");
         let get = |path: &str, extra: &str| {
             send(
@@ -590,7 +922,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);
-        start(shared.clone(), address).unwrap();
+        start(shared.clone(), address, None).unwrap();
         let request = |method: &str, path: &str, extra: &str| {
             send(
                 address,

@@ -1,5 +1,5 @@
 // The Horizon server panel (docs/server.md, section 6). It polls the control API once a second through the
-// panel's session, sent in the X-Horizon-Session header; every request carries the X-Horizon header too. Text from the server is only ever set with
+// panel's session. Every request carries the X-Horizon header. Text from the server is only ever set with
 // textContent, never as HTML.
 "use strict";
 
@@ -9,7 +9,11 @@ const $ = (id) => document.getElementById(id);
 
 class SignedOut extends Error {}
 
-// The session: the login page hands it over once, then this tab keeps it (sessionStorage is per origin, so
+// Only a public HTTPS origin uses a secure, HttpOnly cookie. Its key never goes to storage or a URL.
+const keyLogin = !!document.querySelector('meta[name="horizon-key-login"]');
+const credentials = keyLogin ? "same-origin" : "omit";
+
+// A private link hands over the session once, then this tab keeps it (sessionStorage is per origin, so
 // per port too) and sends it with each request. No cookie carries it.
 const SESSION_KEY = "horizon-session";
 let session = null;
@@ -47,7 +51,7 @@ async function api(method, path, body) {
   try {
     response = await fetch(path, {
       method,
-      credentials: "omit",
+      credentials,
       headers: headers({ "Content-Type": "application/json" }),
       body: body === undefined ? undefined : JSON.stringify(body),
     });
@@ -549,7 +553,7 @@ function renderCrashes() {
 
 async function readCrash(name) {
   try {
-    const response = await fetch(`/api/v1/crash-reports/read?name=${encodeURIComponent(name)}`, { credentials: "omit", headers: headers() });
+    const response = await fetch(`/api/v1/crash-reports/read?name=${encodeURIComponent(name)}`, { credentials, headers: headers() });
     if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || `error ${response.status}`);
     crashShown = name;
     $("crash-name").textContent = name;
@@ -697,7 +701,39 @@ async function poll() {
 // --- Wiring ---------------------------------------------------------------------------------------------
 
 function setUp() {
-  takeSession();
+  $("link-help").hidden = keyLogin;
+  $("key-login").hidden = !keyLogin;
+  if (keyLogin) {
+    const input = $("access-key");
+    const submit = $("submit-key");
+    const error = $("login-error");
+    if (window.location.protocol !== "https:") {
+      submit.disabled = input.disabled = true;
+      error.textContent = "Open the panel through its configured HTTPS address.";
+      show("signed-out");
+      return;
+    }
+    $("key-login").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      submit.disabled = true;
+      error.textContent = "";
+      const key = input.value;
+      input.value = "";
+      try {
+        await api("POST", "/login", { key });
+        await poll();
+        if (!$("signed-out").hidden) error.textContent = "Allow secure cookies for this panel and sign in again.";
+      } catch (e) {
+        error.textContent = e.message || "Sign-in failed.";
+        input.focus();
+      } finally {
+        submit.disabled = false;
+      }
+    });
+  } else {
+    takeSession();
+  }
   window.addEventListener("hashchange", route);
   window.addEventListener("resize", renderCharts);
 
@@ -720,8 +756,15 @@ function setUp() {
     }
   });
   $("sign-out").addEventListener("click", async () => {
-    await fetch("/logout", { method: "POST", credentials: "omit", headers: headers() }).catch(() => {});
-    dropSession();
+    try {
+      await api("POST", "/logout");
+    } catch (e) {
+      if (keyLogin && !(e instanceof SignedOut)) {
+        toast("Could not sign out. Try again when the server is reachable.", true);
+        return;
+      }
+    }
+    if (!keyLogin) dropSession();
     show("signed-out");
   });
 
@@ -789,7 +832,9 @@ function setUp() {
 
   route();
   poll();
-  setInterval(poll, 1000);
+  setInterval(() => {
+    if ($("signed-out").hidden) poll();
+  }, 1000);
 }
 
 document.addEventListener("DOMContentLoaded", setUp);

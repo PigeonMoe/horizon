@@ -58,36 +58,14 @@ pub fn problems(source: &Path) -> Vec<String> {
         return vec![format!("{} is not a folder", source.display())];
     }
     let manifest = source.join("horizon-resources.json");
-    let Ok(text) = std::fs::read_to_string(&manifest) else {
+    if !manifest.is_file() {
         return vec![format!(
             "{} has no horizon-resources.json: it is not a prepared folder (the launcher writes one, or \
              `horizon-prepare --prepare`)",
             source.display()
         )];
-    };
-    let mut out = Vec::new();
-    match serde_json::from_str::<serde_json::Value>(&text) {
-        Ok(manifest) => match manifest.get("minecraft").and_then(|v| v.as_str()) {
-            Some(GAME_VERSION) => {}
-            Some(other) => out.push(format!(
-                "prepared for Minecraft {other}, this server needs {GAME_VERSION}: prepare {GAME_VERSION} \
-                 and import that"
-            )),
-            None => out.push("horizon-resources.json names no Minecraft version".into()),
-        },
-        Err(e) => out.push(format!("horizon-resources.json is not valid JSON ({e})")),
     }
-    // The file and checksum checks the engine makes at start; its message lists one problem per line.
-    if let Err(e) = engine::check_prepared(source) {
-        out.extend(
-            e.lines()
-                .filter(|l| l.starts_with("  "))
-                .map(|l| l.trim().to_owned())
-                // The version problem above already covers an unreadable or invalid manifest.
-                .filter(|l| !l.starts_with("horizon-resources.json")),
-        );
-    }
-    out
+    engine::prepared_problems(source)
 }
 
 /// Checks `source`, copies it next to `target`, and swaps it in; `target` keeps its old content on any

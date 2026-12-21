@@ -10,6 +10,8 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
+#[cfg(feature = "minecraft-services-http")]
+pub mod minecraft_services;
 pub mod power;
 pub mod scrub;
 

@@ -13,11 +13,12 @@ use super::config_payloads::{
     send_payload_control,
 };
 use super::{
-    source_handover::ReturnAuthorization,
     Body, Joined, NetEvent, OneOrMany, Out, Shared, chunk_cache,
     data::{CORE_PACK, SyncData},
     forwarding,
     io_pool::{self, Session as _},
+    pigeon_auth,
+    source_handover::ReturnAuthorization,
 };
 use crate::raw_payloads::{Side, Transport};
 use crate::text::Text;
@@ -183,12 +184,12 @@ impl ConfigurationWatch {
         s.fired
     }
 
-    fn set(&self, deadline: Option<Instant>) {
+    fn set(&self, deadline: Option<Instant>) -> bool {
         if let Some(shared) = &self.shared {
             let (state, wake) = &**shared;
             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
             if self.expired(&mut s) {
-                return;
+                return false;
             }
             s.deadline = deadline;
             #[cfg(windows)]
@@ -197,6 +198,7 @@ impl ConfigurationWatch {
             }
             wake.notify_one();
         }
+        true
     }
 
     /// A queued write can start while the automatic clock is paused and still
@@ -513,6 +515,7 @@ pub enum Ruling {
 /// The sending half given to the game thread.
 #[derive(Clone)]
 pub struct PlayerSender {
+    pub(super) pigeon_auth_prompt: bool,
     profile_return: Option<Arc<ReturnAuthorization>>,
     payload_transport: Arc<Transport>,
     /// This guest has not matched the content registry that declares this optional type.
@@ -659,6 +662,7 @@ impl PlayerSender {
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
             packet_counts: Arc::default(),
+            pigeon_auth_prompt: false,
             profile_return: None,
             connect: None,
             older_client: None,
@@ -707,6 +711,7 @@ impl PlayerSender {
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
             packet_counts: Arc::default(),
+            pigeon_auth_prompt: false,
             profile_return: None,
             connect: None,
             older_client: None,
@@ -749,6 +754,7 @@ impl PlayerSender {
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
             packet_counts: Arc::default(),
+            pigeon_auth_prompt: false,
             profile_return: None,
             connect: None,
             older_client: None,
@@ -1920,15 +1926,7 @@ struct Admission<'a> {
     armed: bool,
 }
 
-impl<'a> Admission<'a> {
-    fn new(shared: &'a Shared, uuid: u128) -> Self {
-        Self {
-            shared,
-            uuid,
-            armed: true,
-        }
-    }
-
+impl Admission<'_> {
     /// The login reached play, whose connection releases the uuid when it closes.
     fn disarm(&mut self) {
         self.armed = false;
@@ -2012,8 +2010,49 @@ fn serve_login(
         .as_ref()
         .filter(|(owner_name, _)| c.is_memory() && hello.name.eq_ignore_ascii_case(owner_name))
         .map(|(owner_name, uuid)| (owner_name.clone(), *uuid));
+    // Only a configured direct, encrypted login uses the password route.
+    // Integrated/memory logins and signed proxy transfers never consult the sidecar.
+    let auth = shared
+        .config
+        .pigeon_auth
+        .as_deref()
+        .filter(|_| online.is_some());
+    let offline = auth.filter(|config| {
+        typed
+            .as_ref()
+            .is_some_and(|(host, _)| config.offline_host(host))
+    });
+    let mut pending = None;
     let mut verified_forwarding = false;
     let (uuid, mut properties) = match (online, forwarding) {
+        (Some(online), _) if let Some(config) = offline => {
+            if protocol != PROTOCOL_VERSION {
+                login_disconnect(&mut c, &literal("This login requires Minecraft 26.4.1."));
+                return Ok(());
+            }
+            // Use the current protocol's encrypted transport. Requesting a local identity
+            // never changes the verified hostname's session-service check, below.
+            horizon_protocol::login_server::encrypt_for_local_login(
+                &mut c,
+                &online.key,
+                &online.public_der,
+                &name,
+            )
+            .map_err(e)?;
+            let (uuid, form) = match pigeon_auth::begin(config, &name, address) {
+                Ok(identity) => identity,
+                Err(message) => {
+                    login_disconnect(&mut c, &message.tag());
+                    return Ok(());
+                }
+            };
+            pending = Some(pigeon_auth::Pending {
+                config,
+                address,
+                form,
+            });
+            (uuid, Vec::new())
+        }
         (Some(online), _) => {
             match authenticate(&mut c, shared, online, &hello.name, address, &user) {
                 Ok(Ok(profile)) => {
@@ -2149,8 +2188,9 @@ fn serve_login(
     };
     // verifyLoginAndFinishConnectionSetup: PlayerList.canPlayerLogin, then
     // duplicates and a full server.
-    if let Some(reason) =
-        shared.admit_transfer(address, uuid, &name, counted.as_ref(), returning.is_none())
+    if pending.is_none()
+        && let Some(reason) =
+            shared.admit_transfer(address, uuid, &name, counted.as_ref(), returning.is_none())
     {
         put_back(required_expectation);
         let text = refuse(&mut c, shared, "Server thread", &user, &reason);
@@ -2159,10 +2199,15 @@ fn serve_login(
     }
     // Holds the admitted uuid until the login reaches play. A panic in a mod listener or in a
     // later login step drops it, which releases the uuid.
-    let mut admitted = Admission::new(shared.as_ref(), uuid);
+    // Do not release another connection's reservation when authentication fails.
+    let mut admitted = Admission {
+        shared,
+        uuid,
+        armed: pending.is_none(),
+    };
     // The mods may change the profile the login success carries, before it is sent: a skin mod
     // replaces the `textures` property here. A list past the profile limits keeps the login's own.
-    if mod_api::__private::listened(mod_api::HookId::PlayerLoginProfile) {
+    if pending.is_none() && mod_api::__private::listened(mod_api::HookId::PlayerLoginProfile) {
         let mut changed = api_profile_properties(&properties);
         native_player_login_profile(uuid, &name, &mut changed);
         match login_profile_properties(changed) {
@@ -2189,7 +2234,25 @@ fn serve_login(
                     .take_until(uuid, std::time::Instant::now())
             })
     });
-    let result = login_and_configure(&mut c, shared, uuid, &name, &user, properties);
+    let premium_setup = auth
+        .filter(|_| pending.is_none() && protocol == PROTOCOL_VERSION)
+        .map_or_else(pigeon_auth::PremiumSetup::default, |config| {
+            pigeon_auth::PremiumSetup::observe(config, &name, uuid, address.ip())
+        });
+    let password_login = pending.map(|auth| PasswordLogin {
+        auth,
+        counted: counted.as_ref(),
+        admission: &mut admitted,
+    });
+    let result = login_and_configure(
+        &mut c,
+        shared,
+        uuid,
+        &name,
+        &user,
+        properties,
+        password_login,
+    );
     match result {
         Ok(Some(parts)) => {
             // Asked while the admission still releases the uuid if the mod's factory panics.
@@ -2205,6 +2268,7 @@ fn serve_login(
                 counted,
                 expected.is_some() || returning.is_some(),
                 returning.and_then(|connection| connection.returning),
+                premium_setup,
             );
             Ok(())
         }
@@ -2265,6 +2329,14 @@ struct Parts {
     channels: super::config_payloads::EngineChannels,
 }
 
+/// A pending password login owns no player slot. Only a successful sidecar
+/// decision may arm the guard which returns that slot on a subsequent error.
+struct PasswordLogin<'a, 'server> {
+    auth: pigeon_auth::Pending<'a>,
+    counted: Option<&'a super::Counted>,
+    admission: &'a mut Admission<'server>,
+}
+
 fn login_and_configure(
     c: &mut Connection,
     shared: &Arc<Shared>,
@@ -2272,12 +2344,13 @@ fn login_and_configure(
     name: &str,
     user: &str,
     properties: Vec<login::Property>,
+    password_login: Option<PasswordLogin<'_, '_>>,
 ) -> Result<Option<Parts>, String> {
     let limits = *shared
         .configuration_limits
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    // The place is taken already (`try_admit`): from here each step runs to a deadline, its
+    // Whether or not a slot is reserved yet, each step runs to a deadline, its
     // writes included, and the watch closes the connection when one passes.
     let mut watch = ConfigurationWatch::start(c, limits.automatic)?;
     #[cfg(windows)]
@@ -2289,6 +2362,7 @@ fn login_and_configure(
         properties,
         limits,
         &mut watch,
+        password_login,
     );
     if watch.finish() {
         return Err(horizon_protocol::Error::timed_out().to_string());
@@ -2307,6 +2381,7 @@ fn configure(
     properties: Vec<login::Property>,
     limits: ConfigurationLimits,
     watch: &mut ConfigurationWatch,
+    password_login: Option<PasswordLogin<'_, '_>>,
 ) -> Result<Option<Parts>, String> {
     let e = |e: horizon_protocol::Error| e.to_string();
     // The steps the client completes by itself, its login acknowledgment first, share one
@@ -2358,6 +2433,38 @@ fn configure(
     // The acknowledgement itself is uncompressed; from here on both directions are.
     if compress && !legacy {
         c.set_compression(threshold);
+    }
+    let mut buffered = std::collections::VecDeque::new();
+    if let Some(mut password) = password_login {
+        let disconnect = |c: &mut Connection, reason| {
+            c.send(&cfg::Clientbound::Disconnect(cfg::Disconnect { reason }).encode())
+                .map_err(e)?;
+            Ok(None)
+        };
+        // Human input gets a bounded prompt deadline, not the automatic pack budget.
+        let limit = limits.prompt.min(pigeon_auth::LOGIN_LIMIT);
+        let deadline = Instant::now() + limit;
+        watch.pause(Some(limit));
+        match password.auth.authenticate(c, name, uuid, deadline) {
+            Ok(packets) => buffered = packets,
+            Err(message) => return disconnect(c, message.tag()),
+        }
+        // A late response must never displace an already authenticated connection.
+        if Instant::now() >= deadline || !watch.set(None) {
+            return Ok(None);
+        }
+        if let Some(counted) = password.counted {
+            shared.verified(counted);
+        }
+        // Only a verified account can pass bans and whitelist checks, reserve
+        // its UUID, displace an earlier session or join the mod handshake.
+        if let Some(reason) =
+            shared.admit_transfer(password.auth.address, uuid, name, password.counted, true)
+        {
+            return disconnect(c, reason);
+        }
+        password.admission.armed = true;
+        watch.resume();
     }
     c.reader.set_read_timeout(Some(READ_TIMEOUT)).map_err(e)?;
     super::flood::reached(super::flood::Stage::Configuration);
@@ -2439,7 +2546,10 @@ fn configure(
     // Empty until the client names itself, as `PlayerRef::client_brand` says.
     let mut brand = String::new();
     let known_pack = loop {
-        let (id, payload) = recv_within(c, &mut automatic)?;
+        let (id, payload) = match buffered.pop_front() {
+            Some(packet) => packet,
+            None => recv_within(c, &mut automatic)?,
+        };
         let Some(packet) = receive_configuration(
             c,
             id,
@@ -3199,6 +3309,7 @@ fn play(
     counted: Option<super::Counted>,
     expected: bool,
     profile_return: Option<Arc<ReturnAuthorization>>,
+    premium_setup: pigeon_auth::PremiumSetup,
 ) {
     let Some(conn) = shared.next_id() else {
         shared.release(parts.uuid);
@@ -3240,6 +3351,7 @@ fn play(
         viewed_levels: parts.channels.viewed_levels.answer(),
         menu_extra_rev: parts.channels.menu_extra_rev.revision(),
         packet_counts: packet_counts.clone(),
+        pigeon_auth_prompt: premium_setup.can_set_password(),
         profile_return,
         connect: typed,
         older_client: c.older_client(),
@@ -3262,6 +3374,9 @@ fn play(
         });
     let session = PlayConn {
         payload_sender: sender.clone(),
+        premium_setup,
+        pigeon_auth_ip: address.ip(),
+        pigeon_auth_last_attempt: None,
         payload_transport: parts.payload_transport,
         conn,
         shared: shared.clone(),
@@ -3337,6 +3452,9 @@ fn play(
 /// A player's play state on its network thread.
 struct PlayConn {
     payload_sender: PlayerSender,
+    premium_setup: pigeon_auth::PremiumSetup,
+    pigeon_auth_ip: std::net::IpAddr,
+    pigeon_auth_last_attempt: Option<Instant>,
     payload_transport: Arc<Transport>,
     conn: u32,
     shared: Arc<Shared>,
@@ -3369,6 +3487,41 @@ fn counted_id(id: i32) -> i32 {
 }
 
 impl PlayConn {
+    fn set_offline_password(&mut self, click: &cfg::CustomClickAction, now: Instant) {
+        if !self.premium_setup.can_set_password() {
+            return;
+        }
+        let Some(config) = self.shared.config.pigeon_auth.clone() else {
+            return;
+        };
+        let Some(password) = pigeon_auth::begin_set(
+            &self.payload_sender,
+            click,
+            &mut self.pigeon_auth_last_attempt,
+            now,
+        ) else {
+            return;
+        };
+        let (name, uuid, ip, sender) = (
+            self.name.clone(),
+            self.uuid,
+            self.pigeon_auth_ip,
+            self.payload_sender.clone(),
+        );
+        // Keep password hashing and the local HTTP wait off the shared network loops.
+        let result = std::thread::Builder::new()
+            .name("pigeonauth-set".into())
+            .spawn(move || {
+                pigeon_auth::send_set_result(
+                    &sender,
+                    config.request("set", &name, uuid, ip, Some(&password)),
+                );
+            });
+        if result.is_err() {
+            pigeon_auth::send_set_result(&self.payload_sender, Err(pigeon_auth::UNAVAILABLE));
+        }
+    }
+
     /// `IntegratedServer.isSingleplayerOwner`: the integrated server's own player,
     /// by name (ignoring case).
     fn is_owner(&self) -> bool {
@@ -3495,7 +3648,18 @@ impl io_pool::Session for PlayConn {
                 translatable("multiplayer.disconnect.unexpected_query_response", &[]),
                 "Unexpected custom data from client".to_owned(),
             )),
+            Ok(play::Serverbound::CustomClickAction(click)) if click.id == pigeon_auth::SET => {
+                self.set_offline_password(&click, now);
+                Verdict::Go
+            }
+            // Never pass a password intended for a configuration form to a mod.
+            Ok(play::Serverbound::CustomClickAction(click)) if click.id == pigeon_auth::SUBMIT => {
+                Verdict::Go
+            }
             Ok(p) => {
+                if matches!(p, play::Serverbound::PlayerLoaded(_)) {
+                    self.premium_setup.player_loaded(now);
+                }
                 let p = match p {
                     play::Serverbound::CustomPayload(payload) => {
                         match crate::raw_payloads::Incoming::classify(
@@ -3606,6 +3770,17 @@ impl io_pool::Session for PlayConn {
     /// after the last was answered. The game thread times a client out
     /// ([`PlayerSender::timed_out`]).
     fn tick(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if !self.payload_transport.closed()
+            && self.premium_setup.tick(
+                now,
+                self.shared.config.pigeon_auth.as_ref(),
+                &self.name,
+                self.uuid,
+                self.pigeon_auth_ip,
+            )
+        {
+            pigeon_auth::show_setup(&self.payload_sender, None);
+        }
         // The keep-alive goes out through the I/O thread, not the player's sender: counted here.
         let body = self.payload_tick(now)?;
         self.packet_counts.add_body(&body);
@@ -6150,6 +6325,9 @@ mod tests {
         let lan = crate::lan::Lan::start_with(Arc::new(SyncData::empty()), config).unwrap();
         let mut c = PlayConn {
             payload_sender: PlayerSender::disabled(),
+            premium_setup: pigeon_auth::PremiumSetup::default(),
+            pigeon_auth_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            pigeon_auth_last_attempt: None,
             payload_transport: Transport::empty(),
             conn: 1,
             shared: lan.shared.clone(),
@@ -6249,6 +6427,9 @@ mod tests {
         seat.settle([0.0; 3], "minecraft:overworld", None, None);
         let mut c = PlayConn {
             payload_sender: PlayerSender::disabled(),
+            premium_setup: pigeon_auth::PremiumSetup::default(),
+            pigeon_auth_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            pigeon_auth_last_attempt: None,
             payload_transport: Transport::empty(),
             conn: 1,
             shared: lan.shared.clone(),
@@ -6437,6 +6618,9 @@ mod tests {
         let lan = crate::lan::Lan::start_with(Arc::new(SyncData::empty()), config).unwrap();
         let conn = |uuid: u128, pending: Option<i64>| PlayConn {
             payload_sender: PlayerSender::disabled(),
+            premium_setup: pigeon_auth::PremiumSetup::default(),
+            pigeon_auth_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            pigeon_auth_last_attempt: None,
             payload_transport: Transport::empty(),
             conn: 1,
             shared: lan.shared.clone(),
@@ -6500,6 +6684,9 @@ mod tests {
         let lan = crate::lan::Lan::start_with(Arc::new(SyncData::empty()), config).unwrap();
         let conn = |uuid: u128| PlayConn {
             payload_sender: PlayerSender::disabled(),
+            premium_setup: pigeon_auth::PremiumSetup::default(),
+            pigeon_auth_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            pigeon_auth_last_attempt: None,
             payload_transport: Transport::empty(),
             conn: 1,
             shared: lan.shared.clone(),
@@ -6607,6 +6794,7 @@ mod outgoing_budget_tests {
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
             packet_counts: Arc::default(),
+            pigeon_auth_prompt: false,
             profile_return: None,
             connect: None,
             older_client: None,
@@ -7079,6 +7267,9 @@ mod handshake_hook_tests {
         let undrained = Arc::new(Undrained::default());
         let mut c = PlayConn {
             payload_sender: PlayerSender::disabled(),
+            premium_setup: pigeon_auth::PremiumSetup::default(),
+            pigeon_auth_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            pigeon_auth_last_attempt: None,
             payload_transport: Transport::empty(),
             conn: 7,
             shared: lan.shared.clone(),
@@ -7137,6 +7328,9 @@ mod handshake_hook_tests {
         let undrained = Arc::new(Undrained::default());
         let mut c = PlayConn {
             payload_sender: PlayerSender::disabled(),
+            premium_setup: pigeon_auth::PremiumSetup::default(),
+            pigeon_auth_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            pigeon_auth_last_attempt: None,
             payload_transport: Transport::empty(),
             conn: 9,
             shared: lan.shared.clone(),
@@ -7180,6 +7374,9 @@ mod handshake_hook_tests {
         let undrained = Arc::new(Undrained::default());
         let mut c = PlayConn {
             payload_sender: PlayerSender::disabled(),
+            premium_setup: pigeon_auth::PremiumSetup::default(),
+            pigeon_auth_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            pigeon_auth_last_attempt: None,
             payload_transport: Transport::empty(),
             conn: 8,
             shared: lan.shared.clone(),

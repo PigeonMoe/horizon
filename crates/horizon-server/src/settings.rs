@@ -380,6 +380,7 @@ mod tests {
             "discord.webhook ",
             " properties.enable-rcon",
             "properties. rcon.password",
+            "panel.public_url",
             "panel\n.allow_public",
             "anticheat.log",
             "anticheat.strikes",

@@ -1,0 +1,1191 @@
+//! PigeonAuth's local service and the admission screen before any player state exists.
+use horizon_core::nbt::Tag;
+use horizon_protocol::{
+    connection::Connection,
+    packets::{Empty, configuration as cfg, play},
+};
+use serde::Deserialize;
+use std::{
+    collections::VecDeque,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
+};
+
+pub const MOD_ID: &str = "pigeonauth";
+pub(super) const LOGIN_LIMIT: Duration = Duration::from_secs(60);
+const STATUS_INTERVAL: Duration = Duration::from_secs(15);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(1);
+/// Custom dialog actions for offline admission and premium password setup.
+pub const SUBMIT: &str = "pigeonauth:submit";
+pub const SET: &str = "pigeonauth:set";
+pub(super) const UNAVAILABLE: Message =
+    Message("unavailable", "PigeonAuth 暂时无法处理登录，请稍后再试。");
+pub(super) const RESERVED: Message = Message(
+    "reserved",
+    "此 ID 归正版玩家所有。请从正版入口登录后设置离线密码。",
+);
+const RETRY: Message = Message("retry", "账号状态已变更，请重新连接。");
+const BUSY: Message = Message("busy", "尝试次数过多，请稍后再试。");
+const TIMEOUT: Message = Message("timeout", "认证超时，请重新连接。");
+const FORMAT: Message = Message(
+    "password_format",
+    "请输入 10–64 个字符的服务器专用密码，不能含控制字符。",
+);
+const SET_COOLDOWN: Message = Message("set_cooldown", "每 8 秒可提交一次离线密码，请稍后重试。");
+const WRONG: Message = Message("wrong_password", "密码错误，请再试一次。");
+const REGISTERED: Message = Message("registered", "注册成功。请重新输入密码完成登录。");
+const SET_OK: Message = Message(
+    "set_ok",
+    "[PigeonAuth] 已设置离线密码。改名后请用新的正版 ID 连接。",
+);
+
+#[derive(Clone, Copy)]
+pub(super) struct Message(&'static str, &'static str);
+impl Message {
+    pub fn tag(self) -> Tag {
+        Tag::compound([
+            ("translate", string(&format!("pigeonauth.{}", self.0))),
+            ("fallback", string(self.1)),
+        ])
+    }
+}
+
+fn string(value: &str) -> Tag {
+    Tag::String(value.into())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(super) enum Decision {
+    Ready,
+    Prompt,
+    Register { uuid: String },
+    Login { uuid: String },
+    Denied,
+    BadPassword,
+    BadFormat,
+    Retry,
+    Busy,
+}
+
+pub struct Config {
+    host: String,
+    origin: String,
+    key: String,
+    agent: ureq::Agent,
+    version: Mutex<Option<String>>,
+}
+
+impl Config {
+    /// Dedicated-only. Installations without this environment retain vanilla authentication.
+    pub fn from_env(online: bool, forwarding: bool) -> Result<Option<Arc<Self>>, String> {
+        use horizon_server_files::pigeon_auth::Settings;
+        let Some(Settings { host, origin, key }) =
+            Settings::from_env(std::path::Path::new("."), online, forwarding)?
+        else {
+            return Ok(None);
+        };
+        let config = Arc::new(Self {
+            host,
+            origin,
+            key,
+            agent: ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(7))
+                .try_proxy_from_env(false)
+                .redirects(0)
+                .build(),
+            version: Mutex::new(None),
+        });
+        Self::watch_sidecar_version(&config);
+        Ok(Some(config))
+    }
+
+    /// Reads the last status probe without making the game or Panel wait on HTTP.
+    pub fn sidecar_version(&self) -> Option<String> {
+        self.version.lock().ok()?.clone()
+    }
+
+    fn watch_sidecar_version(config: &Arc<Self>) {
+        let weak = Arc::downgrade(config);
+        let _ = std::thread::Builder::new()
+            .name("pigeonauth-status".into())
+            .spawn(move || {
+                let agent = ureq::builder()
+                    .timeout_connect(STATUS_TIMEOUT)
+                    .timeout(STATUS_TIMEOUT)
+                    .try_proxy_from_env(false)
+                    .redirects(0)
+                    .build();
+                while let Some(config) = weak.upgrade() {
+                    config.refresh_sidecar_version(&agent);
+                    drop(config);
+                    std::thread::sleep(STATUS_INTERVAL);
+                }
+            });
+    }
+
+    fn refresh_sidecar_version(&self, agent: &ureq::Agent) {
+        #[derive(Deserialize)]
+        struct Status {
+            version: String,
+        }
+
+        let version = agent
+            .get(&format!("{}/v1/status", self.origin))
+            .set("Authorization", &format!("Bearer {}", self.key))
+            .call()
+            .ok()
+            .and_then(|response| {
+                serde_json::from_reader::<_, Status>(std::io::Read::take(
+                    response.into_reader(),
+                    256,
+                ))
+                .ok()
+            })
+            .map(|status| status.version)
+            .filter(|version| {
+                (1..=64).contains(&version.len())
+                    && version.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+')
+                    })
+            });
+        if let Ok(mut observed) = self.version.lock() {
+            *observed = version;
+        }
+    }
+
+    pub(super) fn offline_host(&self, host: &str) -> bool {
+        host.strip_suffix('.')
+            .unwrap_or(host)
+            .eq_ignore_ascii_case(&self.host)
+    }
+
+    pub(super) fn request(
+        &self,
+        action: &str,
+        name: &str,
+        uuid: u128,
+        ip: IpAddr,
+        password: Option<&str>,
+    ) -> Result<Decision, Message> {
+        #[derive(serde::Serialize)]
+        struct Request<'a> {
+            action: &'a str,
+            name: &'a str,
+            uuid: String,
+            ip: IpAddr,
+            password: Option<&'a str>,
+        }
+        let body = serde_json::to_vec(&Request {
+            action,
+            name,
+            uuid: format!("{uuid:032x}"),
+            ip,
+            password,
+        })
+        .map_err(|_| UNAVAILABLE)?;
+        let mut request = self.agent.post(&format!("{}/v1/auth", self.origin));
+        if action == "observe" {
+            request = request.timeout(Duration::from_secs(1));
+        }
+        let response = request
+            .set("Authorization", &format!("Bearer {}", self.key))
+            .set("Content-Type", "application/json")
+            .send_bytes(&body)
+            .map_err(|_| UNAVAILABLE)?;
+        serde_json::from_reader(std::io::Read::take(response.into_reader(), 1024))
+            .map_err(|_| UNAVAILABLE)
+    }
+}
+
+const PREMIUM_OBSERVE_RETRIES: u8 = 4;
+const PREMIUM_OBSERVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Setup is authorized only after the service confirms the verified profile has no password.
+#[derive(Default)]
+pub(super) enum PremiumSetup {
+    #[default]
+    Inactive,
+    Prompt,
+    AwaitingPlay,
+    Retry {
+        remaining: u8,
+        next: Instant,
+        response: Option<mpsc::Receiver<Result<Decision, Message>>>,
+    },
+}
+
+impl PremiumSetup {
+    /// The caller has already verified the profile with the session service.
+    pub(super) fn observe(config: &Config, name: &str, uuid: u128, ip: IpAddr) -> Self {
+        match config.request("observe", name, uuid, ip, None) {
+            Ok(Decision::Prompt) => Self::Prompt,
+            Ok(_) => Self::Inactive,
+            Err(_) => Self::AwaitingPlay,
+        }
+    }
+
+    pub(super) fn can_set_password(&self) -> bool {
+        matches!(self, Self::Prompt)
+    }
+
+    pub(super) fn player_loaded(&mut self, now: Instant) {
+        if matches!(self, Self::AwaitingPlay) {
+            *self = Self::Retry {
+                remaining: PREMIUM_OBSERVE_RETRIES,
+                next: now + PREMIUM_OBSERVE_INTERVAL,
+                response: None,
+            };
+        }
+    }
+
+    /// Poll without blocking the network thread. True delivers the one deferred dialog.
+    pub(super) fn tick(
+        &mut self,
+        now: Instant,
+        config: Option<&Arc<Config>>,
+        name: &str,
+        uuid: u128,
+        ip: IpAddr,
+    ) -> bool {
+        let Self::Retry {
+            remaining,
+            next,
+            response,
+        } = self
+        else {
+            return false;
+        };
+        if let Some(receiver) = response {
+            match receiver.try_recv() {
+                Ok(Ok(Decision::Prompt)) => {
+                    *self = Self::Prompt;
+                    return true;
+                }
+                Ok(Ok(_)) => {
+                    *self = Self::Inactive;
+                    return false;
+                }
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => *response = None,
+            }
+        }
+        if *remaining == 0 {
+            *self = Self::Inactive;
+            return false;
+        }
+        let Some(config) = config.filter(|_| now >= *next) else {
+            return false;
+        };
+        *remaining -= 1;
+        *next = now + PREMIUM_OBSERVE_INTERVAL;
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let (config, name) = (Arc::clone(config), name.to_owned());
+        if std::thread::Builder::new()
+            .name("pigeonauth-observe".into())
+            .spawn(move || {
+                let _ = sender.send(config.request("observe", &name, uuid, ip, None));
+            })
+            .is_ok()
+        {
+            *response = Some(receiver);
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Form {
+    Register,
+    Login,
+    Set,
+}
+
+fn form(kind: Form, error: Option<Message>) -> Tag {
+    let (title, button, action) = match kind {
+        Form::Register => (
+            Message("register", "注册离线账号"),
+            Message("submit_register", "注册"),
+            SUBMIT,
+        ),
+        Form::Login => (
+            Message("login", "登录离线账号"),
+            Message("submit_login", "登录"),
+            SUBMIT,
+        ),
+        Form::Set => (
+            Message("set", "设置离线登录密码"),
+            Message("submit_set", "保存密码"),
+            SET,
+        ),
+    };
+    Tag::compound([
+        ("type", string("minecraft:multi_action")),
+        ("title", title.tag()),
+        (
+            "can_close_with_escape",
+            Tag::Byte(i8::from(matches!(kind, Form::Set))),
+        ),
+        (
+            "after_action",
+            string(if matches!(kind, Form::Set) {
+                "close"
+            } else {
+                "wait_for_response"
+            }),
+        ),
+        (
+            "body",
+            Tag::compound([
+                ("type", string("minecraft:plain_message")),
+                ("contents", error.unwrap_or(FORMAT).tag()),
+            ]),
+        ),
+        (
+            "inputs",
+            Tag::List(vec![Tag::compound([
+                ("type", string("minecraft:text")),
+                ("key", string("password")),
+                ("label", Message("password", "密码").tag()),
+                ("max_length", Tag::Int(64)),
+            ])]),
+        ),
+        (
+            "actions",
+            Tag::List(vec![Tag::compound([
+                ("label", button.tag()),
+                (
+                    "action",
+                    Tag::compound([
+                        ("type", string("minecraft:dynamic/custom")),
+                        ("id", string(action)),
+                    ]),
+                ),
+            ])]),
+        ),
+    ])
+}
+
+pub(super) fn show_setup(sender: &super::PlayerSender, error: Option<Message>) {
+    sender.send(setup_dialog(error).encode());
+}
+
+fn setup_dialog(error: Option<Message>) -> play::Clientbound {
+    play::Clientbound::ShowDialog(play::ShowDialog {
+        dialog: play::DialogHolder::Direct(form(Form::Set, error)),
+    })
+}
+
+pub(super) fn send_set_result(sender: &super::PlayerSender, result: Result<Decision, Message>) {
+    let message = match result {
+        Ok(Decision::Ready) => SET_OK,
+        Ok(Decision::BadFormat) => return show_setup(sender, Some(FORMAT)),
+        Ok(Decision::Denied) => RETRY,
+        _ => UNAVAILABLE,
+    };
+    send_chat(sender, message.tag());
+}
+
+fn send_chat(sender: &super::PlayerSender, content: Tag) {
+    sender.send(
+        play::Clientbound::SystemChat(play::SystemChat {
+            content,
+            overlay: false,
+        })
+        .encode(),
+    );
+}
+
+fn password(click: &cfg::CustomClickAction) -> Option<String> {
+    let Tag::String(value) = click.payload.as_ref()?.get("password")? else {
+        return None;
+    };
+    let password = value.to_string_lossy();
+    (password.len() <= 256).then_some(password)
+}
+
+/// The play dialog closes on submit. Reopen it with an empty field on rejection.
+pub(super) fn begin_set(
+    sender: &super::PlayerSender,
+    click: &cfg::CustomClickAction,
+    last_attempt: &mut Option<Instant>,
+    now: Instant,
+) -> Option<String> {
+    // Match the sidecar's valid_password before charging an attempt for hashing.
+    let Some(password) = password(click).filter(|value| {
+        (10..=64).contains(&value.chars().count()) && !value.chars().any(char::is_control)
+    }) else {
+        show_setup(sender, Some(FORMAT));
+        return None;
+    };
+    if last_attempt.is_some_and(|last| now.duration_since(last) < Duration::from_secs(8)) {
+        show_setup(sender, Some(SET_COOLDOWN));
+        return None;
+    }
+    *last_attempt = Some(now);
+    Some(password)
+}
+
+type BufferedPackets = VecDeque<(i32, Vec<u8>)>;
+
+pub(super) struct Pending<'a> {
+    pub config: &'a Config,
+    pub address: SocketAddr,
+    pub form: Form,
+}
+
+impl Pending<'_> {
+    /// Hold the client in configuration. Only PigeonAuth can advance the connection;
+    /// ordinary client metadata waits here and mod callbacks cannot run yet.
+    pub fn authenticate(
+        &mut self,
+        c: &mut Connection,
+        name: &str,
+        uuid: u128,
+        deadline: Instant,
+    ) -> Result<BufferedPackets, Message> {
+        let mut packets = VecDeque::new();
+        let mut error = None;
+        for _ in 0..5 {
+            c.send(
+                &cfg::Clientbound::ShowDialog(cfg::ShowDialog {
+                    dialog: form(self.form, error),
+                })
+                .encode(),
+            )
+            .map_err(|_| TIMEOUT)?;
+            let password = loop {
+                let remaining = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(25));
+                if remaining.is_zero() {
+                    return Err(TIMEOUT);
+                }
+                c.reader
+                    .set_read_timeout(Some(remaining))
+                    .map_err(|_| TIMEOUT)?;
+                let (id, bytes) = c.recv().map_err(|_| TIMEOUT)?;
+                if bytes.len() > 8192 {
+                    return Err(RETRY);
+                }
+                let packet = cfg::Serverbound::decode(id, &bytes).map_err(|_| RETRY)?;
+                match packet {
+                    cfg::Serverbound::CustomClickAction(click) if click.id == SUBMIT => {
+                        break password(&click);
+                    }
+                    cfg::Serverbound::ClientInformation(_) | cfg::Serverbound::CustomPayload(_)
+                        if packets.len() < 16 =>
+                    {
+                        packets.push_back((id, bytes))
+                    }
+                    _ => return Err(RETRY),
+                }
+            };
+            let Some(password) = password else {
+                error = Some(FORMAT);
+                continue;
+            };
+            let action = if matches!(self.form, Form::Register) {
+                "register"
+            } else {
+                "verify"
+            };
+            let decision =
+                self.config
+                    .request(action, name, uuid, self.address.ip(), Some(&password));
+            if Instant::now() >= deadline {
+                return Err(TIMEOUT);
+            }
+            let decision = match decision {
+                Ok(decision) => decision,
+                Err(message) => {
+                    error = Some(message);
+                    continue;
+                }
+            };
+            match decision {
+                Decision::Ready if matches!(self.form, Form::Login) => {
+                    c.send(&cfg::Clientbound::ClearDialog(Empty).encode())
+                        .map_err(|_| TIMEOUT)?;
+                    return Ok(packets);
+                }
+                Decision::Login { uuid: account }
+                    if matches!(self.form, Form::Register)
+                        && u128::from_str_radix(&account, 16) == Ok(uuid) =>
+                {
+                    self.form = Form::Login;
+                    error = Some(REGISTERED);
+                }
+                Decision::BadPassword => error = Some(WRONG),
+                Decision::BadFormat => error = Some(FORMAT),
+                Decision::Denied => return Err(RESERVED),
+                Decision::Busy => return Err(BUSY),
+                _ => return Err(RETRY),
+            }
+        }
+        Err(BUSY)
+    }
+}
+
+pub(super) fn begin(
+    config: &Config,
+    name: &str,
+    address: SocketAddr,
+) -> Result<(u128, Form), Message> {
+    // Namespace separate from pre-PigeonAuth playerdata, which did not prove ownership.
+    let candidate = horizon_protocol::crypto::offline_uuid(&format!(
+        "PigeonAuth:offline:{}",
+        name.to_ascii_lowercase()
+    ));
+    let (uuid, form) = match config.request("begin", name, candidate, address.ip(), None)? {
+        Decision::Register { uuid } => (uuid, Form::Register),
+        Decision::Login { uuid } => (uuid, Form::Login),
+        Decision::Denied => return Err(RESERVED),
+        Decision::Busy => return Err(BUSY),
+        _ => return Err(UNAVAILABLE),
+    };
+    if uuid.len() != 32 || !uuid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(UNAVAILABLE);
+    }
+    let uuid = u128::from_str_radix(&uuid, 16).map_err(|_| UNAVAILABLE)?;
+    if uuid == 0 || (matches!(form, Form::Register) && uuid != candidate) {
+        return Err(UNAVAILABLE);
+    }
+    Ok((uuid, form))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lan::{Lan, NetConfig, OnlineMode, data::SyncData};
+    use horizon_protocol::{
+        PROTOCOL_VERSION,
+        crypto::{
+            KeyExchange, OPTION_ENCRYPTION, Peer, SessionInfo, SessionKeys, offline_uuid,
+            public_key_from_der,
+        },
+        login_client::apply_connection_options,
+        packets::{handshake, login},
+    };
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::{TcpListener, TcpStream},
+    };
+
+    fn accept_request(listener: &TcpListener, deadline: Instant) -> TcpStream {
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "no PigeonAuth request received");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+    }
+
+    fn service_request(
+        listener: &TcpListener,
+        deadline: Instant,
+    ) -> (TcpStream, serde_json::Value) {
+        let mut stream = accept_request(listener, deadline);
+        let mut reader = BufReader::new(&mut stream);
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = Some(value.trim().parse().unwrap());
+            }
+        }
+        let mut body = vec![0; length.unwrap()];
+        reader.read_exact(&mut body).unwrap();
+        (stream, serde_json::from_slice(&body).unwrap())
+    }
+
+    fn service_reply(stream: &mut TcpStream, result: serde_json::Value) {
+        let result = result.to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{result}",
+            result.len()
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn sidecar_version_uses_keyed_status_with_an_empty_fallback_for_older_sidecars() {
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        backend.set_nonblocking(true).unwrap();
+        let config = Config {
+            host: "offline.example.com".into(),
+            origin: format!("http://{}", backend.local_addr().unwrap()),
+            key: "test-status-key".into(),
+            agent: ureq::builder()
+                .try_proxy_from_env(false)
+                .timeout(Duration::from_secs(3))
+                .try_proxy_from_env(false)
+                .redirects(0)
+                .build(),
+            version: Mutex::new(None),
+        };
+        let (request_seen, first_request) = mpsc::channel();
+        let (send_version, allow_reply) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                for first in [true, false] {
+                    let mut stream = accept_request(&backend, deadline);
+                    let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+                    assert_eq!(lines.next().as_deref(), Some("GET /v1/status HTTP/1.1"));
+                    let headers: Vec<_> = lines.take_while(|line| !line.is_empty()).collect();
+                    assert!(headers.iter().any(|line| line.split_once(": ").is_some_and(|(name, value)| {
+                        name.eq_ignore_ascii_case("Authorization") && value == "Bearer test-status-key"
+                    })));
+                    if first {
+                        request_seen.send(()).unwrap();
+                        allow_reply.recv_timeout(Duration::from_secs(3)).unwrap();
+                        service_reply(&mut stream, serde_json::json!({"version":"0.1.4"}));
+                    } else {
+                        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    }
+                }
+            });
+            let refresh = scope.spawn(|| config.refresh_sidecar_version(&config.agent));
+            first_request.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(config.sidecar_version(), None);
+            send_version.send(()).unwrap();
+            refresh.join().unwrap();
+            assert_eq!(config.sidecar_version().as_deref(), Some("0.1.4"));
+
+            config.refresh_sidecar_version(&config.agent);
+            assert_eq!(config.sidecar_version(), None);
+        });
+    }
+
+    #[test]
+    fn verified_players_receive_a_dismissible_password_dialog_in_play() {
+        let play::Clientbound::ShowDialog(play::ShowDialog {
+            dialog: play::DialogHolder::Direct(dialog),
+        }) = setup_dialog(None)
+        else {
+            panic!("expected the setup dialog to open directly");
+        };
+        assert_eq!(
+            dialog.get("title").unwrap().get("translate"),
+            Some(&string("pigeonauth.set"))
+        );
+        let dialog = crate::dialog::Dialog::parse(&dialog).expect("valid play dialog");
+        assert!(dialog.can_close_with_escape);
+        assert_eq!(dialog.inputs.len(), 1);
+        assert_eq!(dialog.after_action, crate::dialog::AfterAction::Close);
+    }
+
+    #[test]
+    fn premium_setup_accepts_immediate_format_corrections_and_reports_the_cooldown() {
+        let (tx, rx) = mpsc::channel();
+        let sender = crate::lan::PlayerSender::new(tx, Arc::default());
+        let mut last_attempt = None;
+        let mut submit = |input: &str, now| {
+            let click = cfg::CustomClickAction {
+                id: SET.into(),
+                payload: Some(Tag::compound([("password", string(input))])),
+            };
+            begin_set(&sender, &click, &mut last_attempt, now)
+        };
+        let check_dialog = |input: &str, message: &str| {
+            let crate::lan::Out::Packet(bytes) = rx.try_recv().expect("missing setup feedback")
+            else {
+                panic!("expected a play packet");
+            };
+            assert!(!bytes.windows(input.len()).any(|s| s == input.as_bytes()));
+            let mut reader = horizon_protocol::buf::Reader::new(&bytes);
+            let id = reader.varint().unwrap();
+            let play::Clientbound::ShowDialog(play::ShowDialog {
+                dialog: play::DialogHolder::Direct(dialog),
+            }) = play::Clientbound::decode(id, reader.rest()).unwrap()
+            else {
+                panic!("expected a fresh password dialog");
+            };
+            assert_eq!(
+                dialog.get("title").unwrap().get("translate"),
+                Some(&string("pigeonauth.set"))
+            );
+            assert_eq!(
+                dialog
+                    .get("body")
+                    .unwrap()
+                    .get("contents")
+                    .unwrap()
+                    .get("translate"),
+                Some(&string(message))
+            );
+        };
+
+        let now = Instant::now();
+        for invalid in ["字".repeat(9), "x".repeat(65), "test\nformat".into()] {
+            assert!(submit(&invalid, now).is_none());
+            check_dialog(&invalid, "pigeonauth.password_format");
+        }
+        let corrected = "字".repeat(10);
+        assert!(submit(&corrected, now).as_deref() == Some(corrected.as_str()));
+        let next = "y".repeat(64);
+        assert!(submit(&next, now + Duration::from_secs(7)).is_none());
+        check_dialog(&next, "pigeonauth.set_cooldown");
+        assert!(submit(&next, now + Duration::from_secs(8)).as_deref() == Some(next.as_str()));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_unavailable_premium_observation_retries_once_at_a_time_after_world_load() {
+        let ip = std::net::Ipv4Addr::LOCALHOST.into();
+        let (name, uuid) = ("VerifiedFixture", 42);
+        for (status, should_prompt) in [("prompt", true), ("ready", false)] {
+            let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+            backend.set_nonblocking(true).unwrap();
+            let config = Arc::new(Config {
+                host: "offline.example.com".into(),
+                origin: format!("http://{}", backend.local_addr().unwrap()),
+                key: "test-key".into(),
+                agent: ureq::AgentBuilder::new().build(),
+                version: Mutex::new(None),
+            });
+            let (retry_seen, retry_received) = mpsc::channel();
+            let (reply, released) = mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let expected = serde_json::json!({
+                        "action": "observe", "name": name, "uuid": format!("{uuid:032x}"),
+                        "ip": "127.0.0.1", "password": null,
+                    });
+                    // The initial request waits for its one-second HTTP deadline.
+                    let (_unanswered, first) = service_request(&backend, deadline);
+                    assert_eq!(first, expected);
+                    let (mut retry, second) = service_request(&backend, deadline);
+                    assert_eq!(second, expected);
+                    retry_seen.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(3)).unwrap();
+                    assert!(matches!(backend.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+                    service_reply(&mut retry, serde_json::json!({"status": status}));
+                });
+
+                let mut setup = PremiumSetup::observe(&config, name, uuid, ip);
+                assert!(matches!(setup, PremiumSetup::AwaitingPlay));
+                let now = Instant::now();
+                let due = now + PREMIUM_OBSERVE_INTERVAL;
+                let mut offline = PremiumSetup::default();
+                offline.player_loaded(now);
+                assert!(!offline.tick(due, Some(&config), name, uuid, ip));
+                assert!(!offline.can_set_password());
+                assert!(!setup.tick(due, Some(&config), name, uuid, ip));
+                assert!(!setup.can_set_password());
+                setup.player_loaded(now);
+                assert!(!setup.tick(now, Some(&config), name, uuid, ip));
+                assert!(!setup.tick(due, Some(&config), name, uuid, ip));
+                retry_received.recv_timeout(Duration::from_secs(3)).unwrap();
+                setup.player_loaded(due);
+                assert!(!setup.tick(
+                    due + PREMIUM_OBSERVE_INTERVAL,
+                    Some(&config),
+                    name,
+                    uuid,
+                    ip
+                ));
+                assert!(matches!(setup, PremiumSetup::Retry {
+                    remaining, response: Some(_), ..
+                } if remaining == PREMIUM_OBSERVE_RETRIES - 1));
+                assert!(!setup.can_set_password());
+                reply.send(()).unwrap();
+
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let prompted = loop {
+                    let prompted = setup.tick(due, Some(&config), name, uuid, ip);
+                    if !matches!(setup, PremiumSetup::Retry { .. }) {
+                        break prompted;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "the recovered sidecar did not answer"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+                assert_eq!(prompted, should_prompt);
+                assert_eq!(setup.can_set_password(), should_prompt);
+                setup.player_loaded(due);
+                assert!(!setup.tick(
+                    due + PREMIUM_OBSERVE_INTERVAL,
+                    Some(&config),
+                    name,
+                    uuid,
+                    ip
+                ));
+            });
+        }
+    }
+
+    fn fixture_auth(backend: &TcpListener) -> Config {
+        Config {
+            host: "offline.example.com".into(),
+            origin: format!("http://{}", backend.local_addr().unwrap()),
+            key: "test-key".into(),
+            agent: ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(3))
+                .try_proxy_from_env(false)
+                .redirects(0)
+                .build(),
+            version: Mutex::new(None),
+        }
+    }
+
+    fn connect(auth: Config, online: Option<u128>, prompt: Duration) -> (Lan, Connection) {
+        let config = NetConfig {
+            online: Some(Arc::new(OnlineMode::generate(false).unwrap())),
+            pigeon_auth: Some(Arc::new(auth)),
+            listen: false,
+            ..NetConfig::loopback(0, "PigeonAuth".into(), 8)
+        };
+        let mut lan = Lan::start_with(Arc::new(SyncData::empty()), config).unwrap();
+        lan.shared.configuration_limits.lock().unwrap().prompt = prompt;
+        if let Some(uuid) = online {
+            assert!(
+                lan.shared
+                    .try_admit("127.0.0.1:41111".parse().unwrap(), uuid, "MockPlayer")
+                    .is_none()
+            );
+        }
+        let listener = Lan::bind(Some(std::net::Ipv4Addr::LOCALHOST.into()), 0).unwrap();
+        let address = listener.local_addr().unwrap();
+        lan.listen_on(listener, false).unwrap();
+        let mut client = Connection::from_stream(TcpStream::connect(address).unwrap()).unwrap();
+        client
+            .reader
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        client
+            .send(
+                &handshake::Serverbound::Intention(handshake::Intention {
+                    protocol: PROTOCOL_VERSION,
+                    host: "Offline.Example.Com".into(),
+                    port: address.port(),
+                    intent: handshake::LOGIN,
+                })
+                .encode(),
+            )
+            .unwrap();
+        client
+            .send(
+                &login::Serverbound::Hello(login::ServerHello {
+                    name: "MockPlayer".into(),
+                    uuid: offline_uuid("MockPlayer"),
+                })
+                .encode(),
+            )
+            .unwrap();
+        let (id, raw) = client.recv().unwrap();
+        let login::Clientbound::Key(hello) = login::Clientbound::decode(id, &raw).unwrap() else {
+            panic!("expected encrypted login challenge")
+        };
+        assert!(!hello.should_authenticate);
+        let server_key = public_key_from_der(&hello.public_key).unwrap();
+        let exchange = KeyExchange::generate().unwrap();
+        let shared = exchange.agree(&server_key).unwrap();
+        let client_der = exchange.public_key_der();
+        let keys = SessionKeys::derive(
+            &shared,
+            SessionInfo {
+                protocol: PROTOCOL_VERSION,
+                salt: hello.salt,
+                authentication_requested: hello.should_authenticate,
+            },
+            Peer {
+                name: &hello.server_id,
+                key_der: &hello.public_key,
+            },
+            Peer {
+                name: "MockPlayer",
+                key_der: &client_der,
+            },
+        );
+        client
+            .send(
+                &login::Serverbound::Key(login::ClientKey {
+                    client_key: client_der.to_vec(),
+                    signature: keys.integrity_digest(),
+                })
+                .encode(),
+            )
+            .unwrap();
+        let (id, raw) = client.recv().unwrap();
+        let login::Clientbound::ApplyOptions(p) = login::Clientbound::decode(id, &raw).unwrap()
+        else {
+            panic!("expected encrypted login")
+        };
+        assert_ne!(p.options & OPTION_ENCRYPTION, 0);
+        apply_connection_options(
+            &mut client,
+            p.options,
+            None,
+            Some(&keys),
+            &login::Serverbound::OptionsApplied(Empty).encode(),
+        )
+        .unwrap();
+        let mut threshold = None;
+        loop {
+            let (id, raw) = client.recv().unwrap();
+            match login::Clientbound::decode(id, &raw).unwrap() {
+                login::Clientbound::SetupCompression(p) => threshold = Some(p.threshold),
+                login::Clientbound::LoginFinished(p) => {
+                    assert_ne!(p.profile.uuid, offline_uuid("MockPlayer"));
+                    if let Some(expected) = online {
+                        assert_eq!(p.profile.uuid, expected);
+                    }
+                    apply_connection_options(
+                        &mut client,
+                        p.options,
+                        threshold,
+                        None,
+                        &login::Serverbound::LoginAcknowledged(Empty).encode(),
+                    )
+                    .unwrap();
+                    break;
+                }
+                packet => panic!("unexpected packet {packet:?}"),
+            }
+        }
+        (lan, client)
+    }
+
+    #[test]
+    fn timeout_and_denial_never_release_the_existing_players_slot() {
+        for timeout in [false, true] {
+            let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+            let auth = fixture_auth(&backend);
+            let owner = 0x40000000000000000002u128;
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    backend.set_nonblocking(true).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(8);
+                    let (mut stream, request) = service_request(&backend, deadline);
+                    assert_eq!(request["action"], "begin");
+                    service_reply(
+                        &mut stream,
+                        serde_json::json!({"status":"login", "uuid":format!("{owner:032x}")}),
+                    );
+                    if !timeout {
+                        let (mut stream, request) = service_request(&backend, deadline);
+                        assert_eq!(request["action"], "verify");
+                        service_reply(&mut stream, serde_json::json!({"status":"denied"}));
+                    }
+                });
+                let (lan, mut client) = connect(
+                    auth,
+                    Some(owner),
+                    if timeout {
+                        Duration::from_millis(500)
+                    } else {
+                        LOGIN_LIMIT
+                    },
+                );
+                let (id, raw) = client.recv().unwrap();
+                assert!(matches!(
+                    cfg::Clientbound::decode(id, &raw).unwrap(),
+                    cfg::Clientbound::ShowDialog(_)
+                ));
+                if !timeout {
+                    client
+                        .send(
+                            &cfg::Serverbound::CustomClickAction(cfg::CustomClickAction {
+                                id: SUBMIT.into(),
+                                payload: Some(Tag::compound([(
+                                    "password",
+                                    string("denied-password"),
+                                )])),
+                            })
+                            .encode(),
+                        )
+                        .unwrap();
+                }
+                match client.recv() {
+                    Ok((id, raw)) => assert!(matches!(
+                        cfg::Clientbound::decode(id, &raw).unwrap(),
+                        cfg::Clientbound::Disconnect(_)
+                    )),
+                    Err(_) => assert!(timeout),
+                }
+                assert_eq!(lan.shared.online(), 1);
+                assert!(lan.poll().is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn malformed_or_substituted_registration_id_is_not_accepted() {
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        let auth = fixture_auth(&backend);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                backend.set_nonblocking(true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(8);
+                for uuid in [
+                    "+1",
+                    "00000000000000000000000000000000",
+                    "00000000000040000000000000000002",
+                ] {
+                    let (mut stream, request) = service_request(&backend, deadline);
+                    assert_eq!(request["action"], "begin");
+                    service_reply(
+                        &mut stream,
+                        serde_json::json!({"status":"register", "uuid":uuid}),
+                    );
+                }
+            });
+            for _ in 0..3 {
+                assert!(begin(&auth, "MockPlayer", "127.0.0.1:41111".parse().unwrap()).is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn offline_player_stays_out_of_the_world_until_register_then_login() {
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        let auth = fixture_auth(&backend);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                backend.set_nonblocking(true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                for i in 0..6 {
+                    let (mut stream, request) = service_request(&backend, deadline);
+                    let result = match i {
+                        0 => {
+                            assert_eq!(request["action"], "begin");
+                            serde_json::json!({"status":"register", "uuid":request["uuid"]})
+                        }
+                        1 => {
+                            assert_eq!(request["action"], "register");
+                            stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                            continue;
+                        }
+                        2 => {
+                            assert_eq!(request["action"], "register");
+                            serde_json::json!({"status":"login", "uuid":request["uuid"]})
+                        }
+                        3 => {
+                            assert_eq!(request["action"], "verify");
+                            stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                            continue;
+                        }
+                        _ => {
+                            assert_eq!(request["action"], "verify");
+                            let status = if request["password"] == "my-test-password" {
+                                "ready"
+                            } else {
+                                "bad_password"
+                            };
+                            serde_json::json!({"status":status})
+                        }
+                    };
+                    service_reply(&mut stream, result);
+                }
+            });
+            let (lan, mut client) = connect(auth, None, LOGIN_LIMIT);
+            let read = |client: &mut Connection| {
+                let (id, raw) = client.recv().unwrap();
+                cfg::Clientbound::decode(id, &raw).unwrap()
+            };
+            for (password, expected_title, expected_message) in [
+                (
+                    "my-test-password",
+                    "pigeonauth.register",
+                    "pigeonauth.password_format",
+                ),
+                (
+                    "my-test-password",
+                    "pigeonauth.register",
+                    "pigeonauth.unavailable",
+                ),
+                (
+                    "my-test-password",
+                    "pigeonauth.login",
+                    "pigeonauth.registered",
+                ),
+                (
+                    "bad-test-password",
+                    "pigeonauth.login",
+                    "pigeonauth.unavailable",
+                ),
+                (
+                    "my-test-password",
+                    "pigeonauth.login",
+                    "pigeonauth.wrong_password",
+                ),
+            ] {
+                let cfg::Clientbound::ShowDialog(p) = read(&mut client) else {
+                    panic!("expected a dialog before any world data")
+                };
+                let dialog = crate::dialog::Dialog::parse(&p.dialog).expect("valid client dialog");
+                assert_eq!(dialog.inputs.len(), 1);
+                assert!(!dialog.can_close_with_escape);
+                assert_eq!(
+                    dialog.after_action,
+                    crate::dialog::AfterAction::WaitForResponse
+                );
+                assert_eq!(
+                    p.dialog.get("title").unwrap().get("translate"),
+                    Some(&string(expected_title))
+                );
+                assert_eq!(
+                    p.dialog
+                        .get("body")
+                        .unwrap()
+                        .get("contents")
+                        .unwrap()
+                        .get("translate"),
+                    Some(&string(expected_message))
+                );
+                assert_eq!(lan.shared.online(), 0);
+                assert!(lan.poll().is_empty());
+                client
+                    .send(
+                        &cfg::Serverbound::CustomClickAction(cfg::CustomClickAction {
+                            id: SUBMIT.into(),
+                            payload: Some(Tag::compound([("password", string(password))])),
+                        })
+                        .encode(),
+                    )
+                    .unwrap();
+            }
+            assert!(matches!(
+                read(&mut client),
+                cfg::Clientbound::ClearDialog(_)
+            ));
+            loop {
+                match read(&mut client) {
+                    cfg::Clientbound::SelectKnownPacks(p) => client
+                        .send(&cfg::Serverbound::SelectKnownPacks(p).encode())
+                        .unwrap(),
+                    cfg::Clientbound::FinishConfiguration(_) => {
+                        client
+                            .send(&cfg::Serverbound::FinishConfiguration(Empty).encode())
+                            .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(lan.shared.online(), 1);
+        });
+    }
+}

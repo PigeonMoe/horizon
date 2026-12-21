@@ -10,6 +10,8 @@
 | Slimefun | `76ae29ad8` | `0.1.0-dev.33` | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
 | PurtmarsArea | `7bd2be0` | `2.1.1-horizon.31` | 原生源码包按服务端 SDK 编译，库和 `native-mods.json` 放在引擎程序旁，清单和代码放在 `horizon-native-mods/purtmarsarea/` |
 
+[PigeonAuth 与面板 HTTPS](pigeonauth.md) 已接入服务端。认证进程采用 `PigeonMoe/PigeonAuth` 的 `2481798`（0.1.4），独立保存账号。HTTPS 由同机反向代理终止，面板只监听回环地址。未配置时沿用普通正版入口和私有面板。下文的两个游戏插件均不负责登录鉴权。
+
 两者均仅在服务端安装。客户端协议兼容性要单独确认。Horizon 的加载器支持原生模组与 WebAssembly 包，不能直接运行 Bukkit、Spigot 或 Paper 插件 JAR。
 
 在接口与标准库兼容时，Slimefun 可以单独换包，重启加载。原生插件与引擎提交、目标架构和 Rust 版本绑定。相同 SDK 下重编插件即可复用引擎，更新引擎要重新生成原生库和清单。不要将预编译的客户端库放进专用服务端。
@@ -66,4 +68,4 @@ python3 tools/pigeonmoe_bundle.py --sdk "$WORK/server-sdk" \
 
 带领地备选包时，`runtime/` 保留服务端引擎及配套库，`instance/` 提供游戏目录和面板配置示例，`packages/` 保留原生源码包。需要领地保护时，将 `optional/purtmarsarea/` 下的 `runtime/` 和 `instance/` 分别合并到同一次构建的对应目录。已有其他原生插件的服务器需统一重建清单，不能直接覆盖。打包工具分别用双插件和仅 Slimefun 的布局验证注册。项目不会覆盖已有输出目录。先将新配置逐项合并到隔离实例中，保留现有的模组开关、面板授权、玩家档案和世界数据。资源须来自合法的 26.4.1 安装，按需配置 `engine.path` 和 `engine.resources`。不要直接用旧服唯一存档测试升级，也不要把升级后的世界交回旧版引擎。
 
-后台检查覆盖编译、包校验、插件注册及模拟行为。没有真实玩家、真实世界、Air 部署或跨服数据库验收。资源依赖的 `daily` 用例在 `tools/ci/ignored-tests/` 登记。旧分支自定义登录验证、外网面板配置和其它非插件改动不在本次兼容承诺内。保留原 PigeonMoe 生产环境验证策略，未核对前不要将此候选版接入公网。
+后台检查覆盖编译、包校验、插件注册、登录协议、浏览器会话和模拟行为。资源依赖的 `daily` 用例在 `tools/ci/ignored-tests/` 登记。使用 `horizon-server --dir DIR preflight` 可只读检查旧实例。生产切换前另行核对资源版本、额外插件、玩家档案及完整回滚备份。

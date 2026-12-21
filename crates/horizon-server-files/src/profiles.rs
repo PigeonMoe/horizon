@@ -39,6 +39,17 @@ pub fn resolve(name: &str, online: bool) -> Option<NameAndId> {
     }
 }
 
+fn services_agent(url: &str) -> ureq::Agent {
+    horizon_system::minecraft_services::agent(
+        url,
+        &format!("Horizon/{}", horizon_core::release::VERSION),
+    )
+}
+
+fn get(url: &str) -> Option<String> {
+    services_agent(url).get(url).call().ok()?.into_string().ok()
+}
+
 /// The profile repository's find-by-name: the account named
 /// `name` (any case), or None when there is none or the services don't
 /// answer (vanilla logs both as "Couldn't find profile with name").
@@ -71,11 +82,7 @@ impl fmt::Display for NoAnswer {
 /// find_by_name, telling an account that doesn't exist (`Ok(None)`: the endpoint's 404, or 204)
 /// from services that didn't answer (`Err`).
 pub fn look_up_by_name(discovery: &str, name: &str) -> Result<Option<NameAndId>, NoAnswer> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
-        .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION))
-        .build();
-    let get = |url: &str| match agent.get(url).call() {
+    let get = |url: &str| match services_agent(url).get(url).call() {
         Ok(answer) if answer.status() == 204 => Ok(None),
         Ok(answer) => answer
             .into_string()
@@ -122,20 +129,11 @@ pub fn look_up_by_name_patiently(
 /// Finding a player by id on the session service, as the management protocol does for a player given by
 /// id that the user cache doesn't know: the `session` / `getProfileById` endpoint, or None.
 pub fn find_by_id(discovery: &str, id: u128) -> Option<NameAndId> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
-        .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION))
-        .build();
-    let doc = json::parse(&agent.get(discovery).call().ok()?.into_string().ok()?, true).ok()?;
+    let doc = json::parse(&get(discovery)?, true).ok()?;
     let url =
         endpoint(&doc, "session", "getProfileById")?.replace("{profileId}", &format!("{id:032x}"));
     let separator = if url.contains('?') { '&' } else { '?' };
-    let answer = agent
-        .get(&format!("{url}{separator}unsigned=false"))
-        .call()
-        .ok()?
-        .into_string()
-        .ok()?;
+    let answer = get(&format!("{url}{separator}unsigned=false"))?;
     let name = json::parse(&answer, true).ok()?.get("name")?.as_string()?;
     found(&answer, &name).filter(|user| user.id == id)
 }
@@ -157,11 +155,6 @@ pub struct ServicesKeySets {
 /// line vanilla logs, after which it has no keys.
 pub fn fetch_services_key_sets(discovery: &str) -> Result<ServicesKeySets, &'static str> {
     const FAILED: &str = "Failed to request Minecraft Services public key";
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
-        .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION))
-        .build();
-    let get = |url: &str| agent.get(url).call().ok()?.into_string().ok();
     let doc = get(discovery)
         .and_then(|d| json::parse(&d, true).ok())
         .ok_or(FAILED)?;

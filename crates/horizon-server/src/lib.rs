@@ -83,13 +83,14 @@ Usage: horizon-server [--dir DIR] <command>
   service install|uninstall|print [--system]
               Start the server at boot or login: a systemd unit on Linux (--system: for every user,
               with sudo), a launchd agent on macOS, a task at logon on Windows
-  panel       A one-time login link for the web panel ([panel] in server.toml; 127.0.0.1:8130 by
+  panel       The public address or a one-time login link ([panel] in server.toml; 127.0.0.1:8130 by
               default)
   update [--check [--json]] [--version TAG] [--timeout SECONDS]
               Install the newest release in Horizon's signed list, back up the world and restart on
               it; goes back by itself if the game isn't up within the timeout (300 s).
               --archive FILE --version NAME installs an archive you have, unverified
   rollback    Back to the release used before the update
+  preflight   Read-only configuration, authentication, engine and resource checks (JSON)
   config [--json]
               The settings in server.toml
   config set KEY=VALUE... [--json]
@@ -134,6 +135,7 @@ pub fn main() -> ExitCode {
             println!("horizon-server {VERSION}");
             Ok(())
         }
+        Some("preflight") if args.len() == 1 => supervisor::preflight(&dir),
         Some("init") => init_answers(&args[1..]).and_then(|a| init::run(&dir, a)),
         Some("run") => {
             let done = supervisor::run(&dir);

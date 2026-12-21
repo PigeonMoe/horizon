@@ -2157,7 +2157,10 @@ mod new_world_preset_tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         };
-        write("pack.mcmeta", r#"{"pack":{"description":"fixture","min_format":107,"max_format":107}}"#);
+        write(
+            "pack.mcmeta",
+            r#"{"pack":{"description":"fixture","min_format":107,"max_format":107}}"#,
+        );
         write(
             "data/fixture/worldgen/world_preset/islands.json",
             r#"{"dimensions":{"minecraft:overworld":{"type":"minecraft:overworld","generator":{"type":"minecraft:noise","settings":"minecraft:overworld","biome_source":{"type":"minecraft:fixed","biome":"minecraft:plains"}}}}}"#,
@@ -2166,8 +2169,8 @@ mod new_world_preset_tests {
         let game = server_game(&mut resources);
         let file = root.join("server.properties");
         std::fs::write(&file, format!("level-type={level_type}\n")).unwrap();
-        let props =
-            super::ServerProperties::from_file(&file, &mut super::SystemEntropy::default()).unwrap();
+        let props = super::ServerProperties::from_file(&file, &mut super::SystemEntropy::default())
+            .unwrap();
         game.write_world_gen(&root, &props, false, false).unwrap();
         let (preset, _) = horizon_client::save::read_saved_preset(&root).unwrap();
         let _ = std::fs::remove_dir_all(&root);
@@ -2543,6 +2546,10 @@ impl Game<'_> {
             .get()
             .and_then(|m| m.lock().unwrap().take())
             .ok_or("dedicated server not prepared")?;
+        let pigeon_auth = horizon_client::lan::pigeon_auth::Config::from_env(
+            props.online_mode,
+            self.options.transfers.is_some(),
+        )?;
         // Who gets a vanilla root two mods take over, before the world's commands are built.
         self.native_commands.overrides = crate::game::native_server::command_overrides(&props.raw);
         // Main's WorldLoader: a new world's dimensions come from
@@ -2625,7 +2632,7 @@ impl Game<'_> {
         // Services.create: the services' public keys, fetched in the
         // background (they check players' chat keys).
         let secure_chat = Arc::new(horizon_client::lan::SecureChat::new(
-            props.enforce_secure_profile && props.online_mode,
+            props.enforce_secure_profile && props.online_mode && pigeon_auth.is_none(),
             || {
                 let discovery = profiles::discovery_url();
                 profiles::fetch_profile_key_keys(&discovery).unwrap_or_else(|e| {
@@ -2925,6 +2932,7 @@ impl Game<'_> {
             gate: Some(gate),
             online,
             forwarding_secret,
+            pigeon_auth,
             arrivals: transfers.as_ref().map(|t| t.expected.clone()),
             source_handovers: Some(Arc::new(source_handovers)),
             log: Some(NetLog {
@@ -4697,8 +4705,14 @@ mod tests {
                 "{owner}"
             );
         }
-        assert_eq!(super::user_cache_legacy_owner_uuid_in(&cache, "ExpiredOwner"), None);
-        assert_eq!(super::user_cache_legacy_owner_uuid_in(&cache, "NobodyHere"), None);
+        assert_eq!(
+            super::user_cache_legacy_owner_uuid_in(&cache, "ExpiredOwner"),
+            None
+        );
+        assert_eq!(
+            super::user_cache_legacy_owner_uuid_in(&cache, "NobodyHere"),
+            None
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

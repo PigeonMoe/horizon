@@ -15,6 +15,7 @@ pub mod local_zone;
 pub mod mob_spawning;
 pub mod mod_http;
 pub mod old_users;
+pub mod pigeon_auth;
 pub mod private_file;
 pub mod profiles;
 pub mod properties;

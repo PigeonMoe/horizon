@@ -1,0 +1,55 @@
+#!/bin/sh
+# Portable process-manager entry point for one unpacked server bundle.
+set -eu
+umask 077
+root=$(CDPATH='' cd -P "$(dirname "$0")" && pwd)
+instance=${HORIZON_SERVER_DIR:-"$root/instance"}
+instance=$(CDPATH='' cd -P "$instance" && pwd)
+cd "$instance"
+
+read_secret() {
+    file=$1
+    if [ ! -f "$file" ] || [ -L "$file" ]; then
+        echo "Expected a regular file for $file" >&2
+        return 1
+    fi
+    case $(uname -s) in
+        Darwin) identity=$(stat -f '%u:%Lp' "$file") ;;
+        *) identity=$(stat -c '%u:%a' "$file") ;;
+    esac
+    case "$identity" in
+        "$(id -u):600"|"$(id -u):400") ;;
+        *) echo "$file must belong to this user and have mode 400 or 600" >&2; return 1 ;;
+    esac
+    cat "$file"
+}
+
+if [ -z "${HORIZON_PIGEONAUTH_KEY:-}" ] && { [ -e .pigeonauth-key ] || [ -L .pigeonauth-key ]; }; then
+    HORIZON_PIGEONAUTH_KEY=$(read_secret .pigeonauth-key)
+    export HORIZON_PIGEONAUTH_KEY
+fi
+case "${1:-}" in
+    auth)
+        : "${HORIZON_PIGEONAUTH_KEY:?supply the shared authentication key}"
+        unset HORIZON_PANEL_ACCESS_KEY
+        export PIGEONAUTH_BIND="${PIGEONAUTH_BIND:-127.0.0.1:38721}"
+        export PIGEONAUTH_DATABASE="${PIGEONAUTH_DATABASE:-$instance/pigeonauth.sqlite3}"
+        exec "$root/auth/pigeon-auth"
+        ;;
+    server|preflight)
+        if [ -n "${HORIZON_PIGEONAUTH_KEY:-}" ]; then
+            export HORIZON_PIGEONAUTH_URL="${HORIZON_PIGEONAUTH_URL:-http://${PIGEONAUTH_BIND:-127.0.0.1:38721}}"
+        fi
+        if [ -z "${HORIZON_PANEL_ACCESS_KEY:-}" ] && { [ -e .panel-access-key ] || [ -L .panel-access-key ]; }; then
+            HORIZON_PANEL_ACCESS_KEY=$(read_secret .panel-access-key)
+            export HORIZON_PANEL_ACCESS_KEY
+        fi
+        unset PIGEONAUTH_DATABASE PIGEONAUTH_PROFILE_PROXY PIGEONAUTH_BIND
+        export HORIZON_NO_UPDATE_CHECK=1
+        if [ "$1" = preflight ]; then
+            exec "$root/runtime/horizon-server" --dir "$instance" preflight
+        fi
+        exec "$root/runtime/horizon-server" --dir "$instance" run
+        ;;
+    *) echo "Usage: $0 preflight|auth|server" >&2; exit 2 ;;
+esac

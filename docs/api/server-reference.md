@@ -46,13 +46,14 @@ Usage: horizon-server [--dir DIR] <command>
   service install|uninstall|print [--system]
               Start the server at boot or login: a systemd unit on Linux (--system: for every user,
               with sudo), a launchd agent on macOS, a task at logon on Windows
-  panel       A one-time login link for the web panel ([panel] in server.toml; 127.0.0.1:8130 by
+  panel       The public address or a one-time login link ([panel] in server.toml; 127.0.0.1:8130 by
               default)
   update [--check [--json]] [--version TAG] [--timeout SECONDS]
               Install the newest release in Horizon's signed list, back up the world and restart on
               it; goes back by itself if the game isn't up within the timeout (300 s).
               --archive FILE --version NAME installs an archive you have, unverified
   rollback    Back to the release used before the update
+  preflight   Read-only configuration, authentication, engine and resource checks (JSON)
   config [--json]
               The settings in server.toml
   config set KEY=VALUE... [--json]
@@ -147,6 +148,7 @@ Any other server.properties key, spelled as vanilla spells it, for example: spaw
 | --- | --- | --- | --- |
 | `bind` | `"127.0.0.1:8130"` |  | the web panel: this computer only, or a tailnet address (100.x); "" turns it off |
 | `allow_public` | `false` |  | legacy, ignored: the panel is plain HTTP, so bind stays loopback/tailnet |
+| `public_url` | `""` |  | HTTPS reverse proxy origin, loopback bind + HORIZON_PANEL_ACCESS_KEY |
 
 ### `[api]`
 
@@ -172,7 +174,7 @@ A proxy handing players over between servers (docs/server.md). Not vanilla's acc
 
 ### `[discord]`
 
-Post the chat, joins, leaves and deaths to a Discord channel, drawn like the in-game chat (docs/hosting.md)
+backend_id = "west"        # stable backend identity for strict transfers; omit to use ordinary transfers allowed_sources = ["east"] # backend IDs allowed to originate strict transfers to this backend Post the chat, joins, leaves and deaths to a Discord channel, drawn like the in-game chat (docs/hosting.md)
 
 | Key | Default | In `server.properties` | What it does |
 | --- | --- | --- | --- |
@@ -217,4 +219,4 @@ HTTP and JSON on 127.0.0.1. A running server writes its address and a random tok
 | `POST` | `/api/v1/whitelist/remove` | `{"name"}` | `{"changed": bool, "output": [...]}`: whether the list (or who is online) changed, and the console's lines | Take a player off the whitelist (kicked if enforce-whitelist) |
 | `GET` | `/api/v1/config` | nothing | `{"config": {...}}`: server.toml's settings by section (`api.token` hidden) | The settings |
 | `PATCH` | `/api/v1/config` | `{"changes": {"world.difficulty": "hard", ...}}` | `saved`, `applied` (taken by the running game at once), `restart` (from the next start), `running` | Change settings as `config set` does; not `engine.*`, `panel.*`, `api.*`, nor RCON, query or management keys |
-| `POST` | `/api/v1/panel/login` | nothing | `{"url": "..."}` | A one-time login link for the web panel (with the token only, not from the panel) |
+| `POST` | `/api/v1/panel/login` | nothing | `{"url": "..."}` | The public panel address or a one-time login link (control token required) |

@@ -253,6 +253,7 @@ keep = 1                     # other releases kept by updates, besides the one i
 [panel]
 bind = "127.0.0.1:8130"      # this computer only, or a tailnet address (100.x); "" turns it off
 allow_public = false         # legacy, ignored (plain HTTP: bind stays loopback/tailnet)
+public_url = ""              # HTTPS reverse proxy origin, only on a loopback bind
 
 [api]
 bind = ""                    # the control API: a free port on 127.0.0.1, or a fixed one like 127.0.0.1:8131
@@ -663,21 +664,37 @@ so, with an Update button that runs `horizon-server update` (section 5), and sho
 horizon-server panel
 ```
 
-prints a login link that works once, for 10 minutes. A sign-in lasts for its browser tab, until it goes 12
+prints a login link that works once for 10 minutes when `public_url` is empty. A sign-in lasts for its browser tab, until it goes 12
 hours unused or for 7 days at most; then make a new link. The panel listens on `127.0.0.1:8130`, this computer
 only. To reach it from your other devices:
 
 - put your tailnet address in `[panel] bind` (for example `bind = "100.101.102.103:8130"`), or
 - forward the port over SSH: `ssh -L 8130:127.0.0.1:8130 your-server`, then open the link on your computer.
 
-Any other address, such as `0.0.0.0`, a LAN address or a public IP, is refused, and no setting opens it:
-`allow_public` is kept only so older files still parse. The panel is plain HTTP, so a public bind would
-carry sign-in over a public interface in cleartext. To reach it from elsewhere, use your tailnet or SSH
-forwarding (above), or put a TLS reverse proxy in front of a loopback or tailnet bind. Such a proxy must
-send the backend its `Host` as the listener's address and port (`127.0.0.1:8130` here): the panel refuses
-any other `Host` (`403 wrong Host`), so keep hostname validation at the proxy and rewrite the forwarded
-`Host` to the upstream's. It has no passwords to leak: whoever can read the server folder can make a
-login link, and no one else can. Never put it on the open internet.
+The listener refuses a public bind, including `0.0.0.0`, even with legacy `allow_public = true`.
+Keep the control API private. An HTTPS endpoint for the browser uses a local TLS reverse proxy.
+
+### HTTPS with a panel access key
+
+Configure a dedicated HTTPS origin, without a path, credentials, query or fragment. For example,
+
+```toml
+[panel]
+bind = "127.0.0.1:8130"
+public_url = "https://panel.example.org"
+```
+
+Pass a random 32–128 character printable ASCII key without spaces via `HORIZON_PANEL_ACCESS_KEY`
+to the supervisor. Keep it separate from the control token and the PigeonAuth key. Terminate TLS
+at a trusted reverse proxy on the same machine, route only the configured host to this panel port,
+preserve its external `Host` (including a non-default port) and the browser's `Origin`. Never log
+the request body or credentials. Use a dedicated hostname for each instance. The supervisor
+refuses an invalid key before starting. Changing the origin or key requires restarting the supervisor.
+
+In this mode `horizon-server panel` prints the origin without a login code. Enter the key in the HTTPS
+page. A successful login sets a host-only Secure, HttpOnly, SameSite=Strict cookie for up to 12 hours.
+The backend refuses login links and requests bearing a different origin. Sign out to invalidate a session.
+For PigeonAuth and offline preflight details see [the deployment guide](pigeonauth.md).
 
 ### A bot or a tool of your own
 

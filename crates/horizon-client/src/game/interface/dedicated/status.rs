@@ -174,7 +174,11 @@ impl Game<'_> {
             // in a region as a task there.
             let reply = match request.line.trim().split_once(' ') {
                 _ if request.line.trim() == "server-status" => self.server_status(state),
-                _ if request.line.trim() == "server-mods" => server_mods(),
+                _ if request.line.trim() == "server-mods" => server_mods(
+                    self.lan
+                        .as_ref()
+                        .and_then(|host| host.hub.lan.shared.config.pigeon_auth.as_deref()),
+                ),
                 _ if request.line.trim() == "server-tick-times" => json!({
                     "end": self.clock.tick_samples_taken(),
                     "nanos": self.clock.tick_times(),
@@ -363,11 +367,19 @@ fn view_center_set_reply(
 }
 
 /// Reads the same package inventory as registration and the runtime Host.
-fn server_mods() -> Value {
-    let mods: Vec<_> = mod_api::__private::loaded_mods()
+fn server_mods(pigeon_auth: Option<&horizon_client::lan::pigeon_auth::Config>) -> Value {
+    use horizon_client::lan::pigeon_auth::MOD_ID;
+    let mut mods: Vec<_> = mod_api::__private::loaded_mods()
         .iter()
         .map(|package| json!({ "id": package.id(), "version": package.version() }))
         .collect();
+    if let Some(config) = pigeon_auth
+        && !mods.iter().any(|row| row["id"] == MOD_ID)
+    {
+        // Keep a string on the control wire for supervisors with the older schema.
+        let version = config.sidecar_version().unwrap_or_default();
+        mods.push(json!({ "id": MOD_ID, "version": version }));
+    }
     json!({ "mods": mods })
 }
 
@@ -525,7 +537,7 @@ mod tests {
     fn server_mods_uses_canonical_inventory_order() {
         mod_platform::__private::with_test_packages(&["second", "first"], || {
             assert_eq!(
-                server_mods(),
+                server_mods(None),
                 json!({"mods": [
                     {"id": "second", "version": "1"},
                     {"id": "first", "version": "1"},
@@ -533,7 +545,7 @@ mod tests {
             );
         });
         mod_platform::__private::with_test_packages(&[], || {
-            assert_eq!(server_mods(), json!({"mods": []}));
+            assert_eq!(server_mods(None), json!({"mods": []}));
         });
     }
 

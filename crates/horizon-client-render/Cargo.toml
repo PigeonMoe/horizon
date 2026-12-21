@@ -38,7 +38,7 @@ horizon-protocol = { path = "../horizon-protocol" }
 horizon-pvp-hud = { path = "../horizon-pvp-hud" }
 horizon-shader-api = { path = "../horizon-shader-api" }
 horizon-shaders = { path = "../horizon-shaders" }
-horizon-system = { path = "../horizon-system" }
+horizon-system = { path = "../horizon-system", features = ["minecraft-services-http"] }
 horizon-threads = { path = "../horizon-threads" }
 horizon-world = { path = "../horizon-world" }
 ab_glyph = "0.2.32"

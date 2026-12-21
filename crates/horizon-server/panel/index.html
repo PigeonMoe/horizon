@@ -192,8 +192,15 @@
   <div class="plate gate-card">
     <img src="/mark.png" alt="" width="48" height="48">
     <h1>Sign in to your server</h1>
-    <p>Run <code>horizon-server panel</code> in the server's folder and open the link it prints.
+    <p id="link-help">Run <code>horizon-server panel</code> in the server's folder and open the link it prints.
       A link works once, for 10 minutes.</p>
+    <form id="key-login" hidden method="post">
+      <label for="access-key">Panel access key</label>
+      <input id="access-key" type="password" required maxlength="128" autocomplete="current-password"
+             autocapitalize="off" spellcheck="false" aria-describedby="login-error">
+      <button id="submit-key" class="primary" type="submit">Sign in</button>
+      <p id="login-error" role="alert"></p>
+    </form>
   </div>
 </main>
 

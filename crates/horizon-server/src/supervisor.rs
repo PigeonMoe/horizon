@@ -232,9 +232,57 @@ struct Watch {
     keep: u32,
 }
 
+fn check_pigeon_auth(dir: &Path, config: &Config) -> Result<bool, String> {
+    let settings = horizon_platform::server_files::pigeon_auth::Settings::from_env(
+        dir,
+        config.server.online_mode,
+        config.proxy.enabled || config.transfer.enabled,
+    )?;
+    Ok(settings.is_some())
+}
+
+/// No sockets, game process, lock file, migrations or writes to the instance. Never print
+/// config values, paths or parser excerpts that could contain secrets on an old server.
+pub fn preflight(dir: &Path) -> Result<(), String> {
+    let config = Config::load(dir).map_err(|_| "missing or invalid server.toml")?;
+    let auth = check_pigeon_auth(dir, &config)?;
+    let public = crate::panel::access(config.panel.public_origin()?)?.is_some();
+    let program = launch::program(&config, dir).map_err(|_| "engine program not found")?;
+    let resources = launch::resources(&config, dir, Some(&program)).ok();
+    let ready = resources
+        .as_ref()
+        .is_some_and(|root| engine::prepared_problems(root).is_empty());
+    let found = resources.and_then(|path| {
+        let bytes = std::fs::read(path.join("horizon-resources.json")).ok()?;
+        let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+        let version = value.get("minecraft")?.as_str()?;
+        (version.len() <= 40
+            && version
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c)))
+        .then(|| version.to_owned())
+    });
+    println!(
+        "{}",
+        json!({
+            "server_config": true, "engine_file": true, "required_minecraft": launch::GAME_VERSION,
+            "prepared_minecraft": found, "resources_ready": ready, "pigeonauth_configured": auth,
+            "panel_https_proxy": public, "panel_enabled": config.panel.address()?.is_some(),
+            "transfer_enabled":config.transfer.enabled,
+        })
+    );
+    if !ready {
+        return Err("missing, incompatible or incomplete game resources".into());
+    }
+    Ok(())
+}
+
 pub fn run(dir: &Path) -> Result<(), String> {
     signals::install();
     let config = Config::load(dir)?;
+    check_pigeon_auth(dir, &config)?;
+    let public_origin = config.panel.public_origin()?;
+    let panel_access = crate::panel::access(public_origin.clone())?;
     let program = launch::program(&config, dir)?;
     let resources = launch::resources(&config, dir, Some(&program))?;
     // Half-copied game files would only crash the engine again at every restart: name what is missing.
@@ -265,13 +313,18 @@ pub fn run(dir: &Path) -> Result<(), String> {
     crate::rcon::start(shared.clone())?;
     crate::query::start(shared.clone())?;
     match config.panel.address() {
-        Ok(Some(address)) => match crate::panel::start(shared.clone(), address) {
+        Ok(Some(address)) => match crate::panel::start(shared.clone(), address, panel_access) {
             Ok(()) => note(
                 &shared,
                 "INFO",
-                &format!(
-                    "Web panel on http://{address} (`horizon-server panel` prints a login link)"
-                ),
+                &match public_origin {
+                    Some(origin) => format!(
+                        "Web panel on {origin} through the HTTPS proxy (access key required)"
+                    ),
+                    None => format!(
+                        "Web panel on http://{address} (`horizon-server panel` prints a login link)"
+                    ),
+                },
             ),
             Err(e) => note(
                 &shared,
@@ -306,6 +359,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
         if let Some(port) = game_port {
             config.proxy.game_port = port;
         }
+        check_pigeon_auth(dir, &config)?;
         // Queued while the game ran, stopped or was already stopping: applied before this start,
         // whatever ended the last game, not left for some later restart.
         if let Some(w) = apply_queued(&shared, dir, &config) {
@@ -314,6 +368,9 @@ pub fn run(dir: &Path) -> Result<(), String> {
         if let Ok(found) = launch::program_in(&config, dir, shared.install.as_ref())
             && let Ok(found_resources) = launch::resources(&config, dir, Some(&found))
         {
+            if found_resources != resources {
+                engine::check_prepared(&found_resources)?;
+            }
             (program, resources) = (found, found_resources);
         }
         let written = config

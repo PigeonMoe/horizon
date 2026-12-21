@@ -778,7 +778,8 @@ horizon-server backup [NAME]             backups [--json]    restore <backup> [-
 horizon-server import <server.properties>
 horizon-server config [--json]           config set KEY=VALUE... [--json]
 horizon-server service install|uninstall|print [--system]
-horizon-server panel                     the panel's address and a one-time login link
+horizon-server preflight                 read-only configuration and resource checks
+horizon-server panel                     the HTTPS address or a one-time login link
 horizon-server update [--check [--json]] [--version vX.Y.Z] [--timeout S]     rollback [--timeout S]
 horizon-server update --archive FILE --version NAME     an archive you have (your own build)
 horizon-server mcp                       MCP server on stdio (section 8)
@@ -836,16 +837,16 @@ colours, light and dark) and draws charts on a canvas. It polls the control API'
 (`status`, `metrics?since=`, `logs?since=`), served by the same small HTTP code on `std::net`, with no async
 runtime or new dependency. Server-sent events can replace the polling later if a tab ever costs too much.
 
-**Auth: local or tailnet only, never an open admin port.**
+**Panel authentication and private listeners**
 
 - **Bind.** The panel listens on `127.0.0.1:8130` by default. `panel.bind` can name a tailnet address
   (100.64.0.0/10 or Tailscale's fd7a:115c:a1e0::/48) or another loopback address. Any other address, such as
   0.0.0.0, a LAN address or a public IP, is refused with no override: the panel is plain HTTP, so a public
   bind would expose sign-in in cleartext. `panel.allow_public` is kept only so older files still parse.
-- **Who may act.** The API token in `.horizon/api.json` (file mode 0600) is what the CLI and MCP use. Browsers
+- **Who may act.** The API token in `.horizon/api.json` (file mode 0600) is what the CLI and MCP use. With the default private panel, browsers
   get a one-time login link from `horizon-server panel`: a code good for 10 minutes, swapped for a session
   that the page keeps for its tab and sends in the `X-Horizon-Session` header (no cookie: a new tab needs a
-  new link). Anyone who can read the server folder can manage the server, and no one else can. A session
+  new link). Keep read access to the folder private. A session
   ends on sign-out, after 12 hours unused (an open page polls every second, so this ends closed tabs and
   machines left asleep), 7 days after sign-in however much it is used, or when the supervisor stops.
 - **Protection.** The `Host` header must name the panel itself: its address, `localhost` on loopback, or a
@@ -853,8 +854,10 @@ runtime or new dependency. Server-sent events can replace the polling later if a
   the `X-Horizon: 1` header, which stops CSRF. After 10 failed logins in a minute, logins are refused for a
   while. The page is served with a strict Content-Security-Policy (nothing from elsewhere) and can't be
   framed.
-- **Remote access** goes over Tailscale/SSH (`ssh -L 8130:127.0.0.1:8130 host`), with no TLS or passwords to
-  manage. HTTPS comes for free with `tailscale serve`, and the doc shows how to set it up.
+- **HTTPS.** A loopback listener can serve an explicit `panel.public_url` through a local TLS reverse
+  proxy. In that mode only the advertised host is allowed. The browser signs in with the panel key and
+  holds its session in a Secure HttpOnly cookie for up to 12 hours. The control API stays private.
+  See [the proxy configuration](hosting.md#https-with-a-panel-access-key).
 
 ## 7. Backups, updates and crash restart
 

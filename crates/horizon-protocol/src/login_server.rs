@@ -20,6 +20,29 @@ pub fn key_exchange(
     server_der: &[u8],
     name: &str,
 ) -> Result<SessionKeys> {
+    exchange_for_login(c, exchange, server_der, name, true)
+}
+
+/// The same authenticated transport for a server-local identity service. The
+/// client and server agree on the session option before a password form is sent.
+/// Admission still needs the identity service's explicit approval.
+pub fn encrypt_for_local_login(
+    c: &mut Connection,
+    exchange: &KeyExchange,
+    server_der: &[u8],
+    name: &str,
+) -> Result<()> {
+    let keys = exchange_for_login(c, exchange, server_der, name, false)?;
+    apply_encryption(c, &keys)
+}
+
+fn exchange_for_login(
+    c: &mut Connection,
+    exchange: &KeyExchange,
+    server_der: &[u8],
+    name: &str,
+    request_session: bool,
+) -> Result<SessionKeys> {
     let mut salt_bytes = [0u8; 8];
     crate::crypto::random_bytes(&mut salt_bytes)?;
     let salt = i64::from_be_bytes(salt_bytes);
@@ -28,7 +51,7 @@ pub fn key_exchange(
             salt,
             server_id: "server".into(),
             public_key: server_der.to_vec(),
-            should_authenticate: true,
+            should_authenticate: request_session,
         })
         .encode(),
     )?;
@@ -44,7 +67,7 @@ pub fn key_exchange(
         SessionInfo {
             protocol: crate::PROTOCOL_VERSION,
             salt,
-            authentication_requested: true,
+            authentication_requested: request_session,
         },
         Peer {
             name: "server",

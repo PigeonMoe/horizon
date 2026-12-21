@@ -291,7 +291,15 @@ pub(crate) fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(15))
         .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION))
+        .try_proxy_from_env(false)
         .build()
+}
+
+fn services_agent(address: &str) -> ureq::Agent {
+    horizon_system::minecraft_services::agent(
+        address,
+        &format!("Horizon/{}", horizon_core::release::VERSION),
+    )
 }
 
 /// Whether `HORIZON_API_DISCOVERY` names another services environment.
@@ -305,8 +313,9 @@ pub(crate) fn discovery() -> Result<Arc<serde_json::Value>, JoinError> {
     if let Some(d) = CACHE.lock().unwrap().clone() {
         return Ok(d);
     }
-    let doc: serde_json::Value = agent()
-        .get(&discovery_url())
+    let url = discovery_url();
+    let doc: serde_json::Value = services_agent(&url)
+        .get(&url)
         .call()
         .inspect_err(|e| log::warn!("The services discovery document: {e}"))
         .ok()
@@ -337,7 +346,7 @@ pub fn fetch_account_status(session: &AuthSession) -> crate::ban_notice::Account
     };
     let properties = endpoint(&doc, "player", "getAttributes")
         .and_then(|url| {
-            agent()
+            services_agent(&url)
                 .get(&url)
                 .set("Authorization", &format!("Bearer {}", session.access_token))
                 .call()
@@ -350,8 +359,9 @@ pub fn fetch_account_status(session: &AuthSession) -> crate::ban_notice::Account
     let actions = endpoint(&doc, "session", "getProfileById")
         .and_then(|url| {
             let url = url.replace("{profileId}", &format!("{:032x}", session.uuid));
-            agent()
-                .get(&format!("{url}?unsigned=true"))
+            let url = format!("{url}?unsigned=true");
+            services_agent(&url)
+                .get(&url)
                 .call()
                 .ok()?
                 .into_string()
@@ -404,7 +414,7 @@ pub fn join_server(session: &AuthSession, server_hash: &str) -> Result<(), JoinE
 fn join_server_once(session: &AuthSession, server_hash: &str) -> Result<(), JoinError> {
     let doc = discovery()?;
     let url = endpoint(&doc, "session", "join").ok_or(JoinError::Unavailable)?;
-    match agent()
+    match services_agent(&url)
         .post(&url)
         .set("Content-Type", "application/json; charset=utf-8")
         .send_string(&join_request(session, server_hash))
@@ -528,7 +538,7 @@ pub fn parse_certificates(body: &str) -> Option<ChatKeyPair> {
 pub fn fetch_chat_keys(session: &AuthSession) -> Result<ChatKeyPair, JoinError> {
     let doc = discovery()?;
     let url = endpoint(&doc, "player", "getCertificates").ok_or(JoinError::Unavailable)?;
-    let body = match agent()
+    let body = match services_agent(&url)
         .post(&url)
         .set("Authorization", &format!("Bearer {}", session.access_token))
         .set("Content-Type", "application/json; charset=utf-8")
@@ -643,7 +653,7 @@ const MINECRAFT_PROFILE: &str = "https://api.minecraftservices.com/minecraft/pro
 /// Single-player and integrated servers often send no `textures` property, or
 /// one without the equipped cape; the client asks the profile endpoint once.
 pub fn own_textures(session: &AuthSession) -> Option<crate::skins::Textures> {
-    let response = agent()
+    let response = services_agent(MINECRAFT_PROFILE)
         .get(MINECRAFT_PROFILE)
         .set("Authorization", &format!("Bearer {}", session.access_token))
         .call()
@@ -699,7 +709,8 @@ pub fn has_joined(
         query.push_str(&format!("&ip={}", url_encode(&ip.to_string())));
     }
     let separator = if url.contains('?') { '&' } else { '?' };
-    let body = match agent().get(&format!("{url}{separator}{query}")).call() {
+    let url = format!("{url}{separator}{query}");
+    let body = match services_agent(&url).get(&url).call() {
         Ok(response) => response.into_string().unwrap_or_default(),
         Err(ureq::Error::Status(status, response)) => {
             let error =

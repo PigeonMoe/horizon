@@ -269,7 +269,7 @@ pub const ROUTES: [Route; 32] = [
         path: "/api/v1/panel/login",
         takes: "",
         answers: "`{\"url\": \"...\"}`",
-        what: "A one-time login link for the web panel (with the token only, not from the panel)",
+        what: "The public panel address or a one-time login link (control token required)",
     },
 ];
 
@@ -1704,15 +1704,19 @@ mod tests {
             let asked = Arc::new(Mutex::new(Vec::<String>::new()));
             let heard = asked.clone();
             let failed_command = failed_command.to_owned();
-            let server = std::thread::spawn(move || {
-                let deadline = std::time::Instant::now() + Duration::from_secs(2);
-                let mut handlers = Vec::new();
-                while handlers.len() < 2 && std::time::Instant::now() < deadline {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            let heard = heard.clone();
-                            let failed_command = failed_command.clone();
-                            handlers.push(std::thread::spawn(move || {
+            let server =
+                std::thread::spawn(move || {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    let mut handlers = Vec::new();
+                    while handlers.len() < 2 && std::time::Instant::now() < deadline {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                let heard = heard.clone();
+                                let failed_command = failed_command.clone();
+                                handlers.push(std::thread::spawn(move || {
+                                // macOS inherits the nonblocking listener flag on accepted sockets.
+                                stream.set_nonblocking(false).unwrap();
+                                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                                 let mut reader =
                                     std::io::BufReader::new(stream.try_clone().unwrap());
                                 let mut writer = stream;
@@ -1739,18 +1743,18 @@ mod tests {
                                     }
                                 }
                             }));
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(error) => panic!("accept control request: {error}"),
                         }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(error) => panic!("accept control request: {error}"),
                     }
-                }
-                assert_eq!(handlers.len(), 2, "save-on uses a separate connection");
-                for handler in handlers {
-                    handler.join().unwrap();
-                }
-            });
+                    assert_eq!(handlers.len(), 2, "save-on uses a separate connection");
+                    for handler in handlers {
+                        handler.join().unwrap();
+                    }
+                });
 
             let shared = Shared::new(&dir);
             shared.set_phase(Phase::Running);
