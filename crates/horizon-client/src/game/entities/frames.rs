@@ -327,6 +327,15 @@ impl Game<'_> {
         } else {
             None
         };
+        self.hanging_break_cancelled_by(kind, pos, player)
+    }
+
+    pub(super) fn hanging_break_cancelled_by(
+        &mut self,
+        kind: &str,
+        pos: [i32; 3],
+        player: Option<u128>,
+    ) -> bool {
         let mut cancel = false;
         let dimension = self.dim.id();
         self.native_hanging_break(dimension, player, kind, pos, &mut cancel);
@@ -610,6 +619,12 @@ impl Game<'_> {
         if self.saved_refuses_damage(id, damage_type, creative) {
             return false;
         }
+        let player = source.and_then(|by| self.damage_player_from_target(by));
+        let frame = &self.item_frames[i];
+        let at = frame.pos.map(|coordinate| f64::from(coordinate) + 0.5);
+        if !self.entity_target_damage_allowed(frame.kind(), at, false, player.as_ref()) {
+            return false;
+        }
         let fixed = self.item_frames[i].fixed;
         if fixed && !creative {
             return false;
@@ -659,7 +674,13 @@ impl Game<'_> {
         if with_frame {
             let had_item = self.item_frames[i].item.is_some();
             let (kind, pos) = (self.item_frames[i].kind(), self.item_frames[i].pos);
-            if self.hanging_break_cancelled(kind, pos, by_player) {
+            let actor = source.and_then(|by| self.hanging_damage_player(by));
+            let denied = if actor.is_some() {
+                self.hanging_break_cancelled_by(kind, pos, actor)
+            } else {
+                self.hanging_break_cancelled(kind, pos, by_player)
+            };
+            if denied {
                 return false;
             }
             // The hook had `&mut self`: find the frame again by id.
@@ -829,6 +850,8 @@ impl Game<'_> {
         blast: [f64; 3],
         diameter: f64,
         interaction: super::explosion::BlockInteraction,
+        admission: Option<Option<&mod_api::DamagePlayer>>,
+        attribution: super::nonliving_hurt::DamageAttribution,
     ) {
         if self.blast_spares_decorations(interaction) {
             return;
@@ -848,7 +871,13 @@ impl Game<'_> {
                 ((c[0] - blast[0]).powi(2) + (c[1] - blast[1]).powi(2) + (c[2] - blast[2]).powi(2))
                     .sqrt()
                     / diameter;
-            if dist > 1.0 || !self.combat.visits(self.item_frames[i].id) {
+            if dist > 1.0
+                || !self.combat.visits(self.item_frames[i].id)
+                || admission.is_some_and(|actor| {
+                    let kind = self.item_frames[i].kind();
+                    !self.entity_target_damage_allowed(kind, c, false, actor)
+                })
+            {
                 i += 1;
                 continue;
             }
@@ -867,7 +896,7 @@ impl Game<'_> {
                 self.hit_frame(i, true, true, true);
                 self.item_frames.len() < before
             } else {
-                self.break_frame_by(i, self.explosion_kill_credit())
+                self.break_frame_with_attacker(i, attribution)
             };
             if !gone {
                 i += 1;
@@ -883,9 +912,20 @@ impl Game<'_> {
         index: usize,
         source: Option<super::commands::Target>,
     ) -> bool {
+        self.break_frame_with_attacker(index, source.into())
+    }
+
+    fn break_frame_with_attacker(
+        &mut self,
+        index: usize,
+        attribution: super::nonliving_hurt::DamageAttribution,
+    ) -> bool {
         let frame_id = self.item_frames[index].id;
         let (kind, pos) = (self.item_frames[index].kind(), self.item_frames[index].pos);
-        if self.hanging_break_cancelled(kind, pos, false) {
+        let player = attribution
+            .attacker
+            .and_then(|source| self.hanging_damage_player(source));
+        if self.hanging_break_cancelled_by(kind, pos, player) {
             return false;
         }
         // The hook had `&mut self`: find the frame again by id.
@@ -893,7 +933,7 @@ impl Game<'_> {
             return false;
         };
         let mut f = self.item_frames.remove(index);
-        self.entity_killed_event_by(center(&f), source);
+        self.entity_killed_event_by(center(&f), attribution.credit);
         self.audio
             .play(&sound(&f, "break"), Some(center(&f)), 1.0, 1.0);
         self.drop_frame_items(&mut f, true, false, false);
@@ -905,6 +945,14 @@ impl Game<'_> {
             self.frame_output_changed(f.pos);
         }
         true
+    }
+
+    pub(super) fn hanging_damage_player(&self, source: super::commands::Target) -> Option<u128> {
+        if !mod_api::__private::listened(mod_api::HookId::HangingBreak) {
+            return None;
+        }
+        self.damage_player_from_target(source)
+            .map(|player| player.uuid)
     }
     /// BlockAttachedEntity.tick for frames.
     pub(super) fn tick_item_frames(&mut self) {
@@ -1800,6 +1848,8 @@ mod game_event_tests {
                 [0.5, 64.5, 1.0],
                 2.0,
                 super::super::explosion::BlockInteraction::Keep,
+                None,
+                game.explosion_kill_credit().into(),
             );
             let case = format!("creative={creative} owned={owned}");
             assert_eq!(game.item_frames.is_empty(), breaks, "{case}");
@@ -1836,6 +1886,8 @@ mod game_event_tests {
             [0.5, 64.5, 1.0],
             2.0,
             super::super::explosion::BlockInteraction::Keep,
+            None,
+            game.explosion_kill_credit().into(),
         );
         assert!(
             game.item_frames.is_empty(),
@@ -1875,6 +1927,8 @@ mod game_event_tests {
             [0.5, 64.5, 1.0],
             2.0,
             super::super::explosion::BlockInteraction::Keep,
+            None,
+            game.explosion_kill_credit().into(),
         );
         assert_eq!(
             game.item_frames.len(),
@@ -1888,6 +1942,8 @@ mod game_event_tests {
             [0.5, 64.5, 1.0],
             2.0,
             super::super::explosion::BlockInteraction::Keep,
+            None,
+            game.explosion_kill_credit().into(),
         );
         assert!(
             game.item_frames.is_empty(),

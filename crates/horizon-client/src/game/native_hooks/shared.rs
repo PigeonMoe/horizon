@@ -1982,6 +1982,43 @@ pub(super) fn invulnerability_check(
     invulnerable
 }
 
+fn target_damage_canceled(
+    mut level: DamageLevel<'_>,
+    hurting: Hurting<'_>,
+    position: [f64; 3],
+) -> bool {
+    if level.client_side() || !mod_api::__private::listened(mod_api::HookId::EntityDamageTargetPre)
+    {
+        return false;
+    }
+    let Some(dimension) = level.damage_dimension() else {
+        return false;
+    };
+    let attack = level.attack();
+    let (_, kind, source) = hurt_server_args(hurting, attack);
+    let responsible = if let Some(responsible) = level.explosion_target_player() {
+        responsible
+    } else {
+        if source.direct == 0 && source.causing == 0 {
+            return false;
+        }
+        (attack.attacker != 0
+            && (source.causing == attack.attacker || source.direct == attack.attacker))
+            .then_some(attack.policy_player.as_ref())
+            .flatten()
+    };
+    let mut veto = false;
+    HitLevel::new(level.reborrow()).native_entity_damage_target_pre(
+        dimension,
+        kind,
+        position,
+        true,
+        responsible,
+        &mut veto,
+    );
+    veto
+}
+
 /// `native_living_incoming_damage` for the damage code: whether it
 /// canceled the hit.
 pub(super) fn incoming_damage(
@@ -1990,7 +2027,13 @@ pub(super) fn incoming_damage(
     victim: Victim,
     container: &mut DamageContainer,
 ) -> bool {
-    if !mod_api::__private::listened(mod_api::HookId::LivingIncomingDamage) {
+    if !matches!(hurting, Hurting::Mob(..) | Hurting::Dragon(..))
+        && level.target_damage_canceled(hurting, victim.position)
+    {
+        return true;
+    }
+    let regular = mod_api::__private::listened(mod_api::HookId::LivingIncomingDamage);
+    if !regular {
         return false;
     }
     let mob = match hurting {
@@ -2131,6 +2174,7 @@ impl Game<'_> {
             attacker,
             held,
             player_uuid,
+            policy_player: self.damage_player_by_entity(attacker),
             ..Default::default()
         }
     }
@@ -2197,6 +2241,7 @@ pub(super) fn knockback(level: DamageLevel<'_>, pushed: Hurting<'_>, knock: &mut
 pub(super) const DAMAGE_HOOKS: DamageHooks = DamageHooks {
     invulnerable: Some(invulnerability_check),
     incoming: Some(incoming_damage),
+    target_pre: Some(target_damage_canceled),
     pre: Some(damage_pre),
     post: Some(damage_post),
     knockback: Some(knockback),

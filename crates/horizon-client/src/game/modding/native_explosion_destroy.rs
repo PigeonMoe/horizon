@@ -9,6 +9,15 @@ use std::collections::HashSet;
 /// Below this radius the reference tells no detonate listener (`ServerExplosion.explode`).
 const DETONATE_RADIUS: f32 = 1.0e-5;
 
+fn listed_positions(positions: &[[i32; 3]]) -> Vec<[i32; 3]> {
+    let mut seen = HashSet::with_capacity(positions.len());
+    positions
+        .iter()
+        .copied()
+        .filter(|p| seen.insert(*p))
+        .collect()
+}
+
 impl Game<'_> {
     /// Destroys the blocks at `positions` as the blast `level.explode(source, center, radius, fire,
     /// interaction)` would: `explosion_start` (which may cancel it), `explosion_detonate` with the
@@ -45,14 +54,85 @@ impl Game<'_> {
         };
         let id = source.map(|(id, _)| id);
         let interaction = self.native_blast_interaction(interaction, id);
+        let direct = if self.listens_to_explosion_blocks() {
+            id.and_then(|id| self.explosion_block_entity(id))
+        } else {
+            None
+        };
         // The blast's source and cause, as `native_explode` sets them, and the enclosing
         // blast's put back after.
         let outer = self.take_blast_state();
         let tnt_owner = source.and_then(|(id, target)| self.attribute_native_blast(id, target));
-        let destroyed =
-            self.destroy_listed_blocks(positions, center, radius, fire, interaction, tnt_owner);
+        let destroyed = self.destroy_listed_blocks(
+            positions,
+            center,
+            radius,
+            fire,
+            interaction,
+            tnt_owner,
+            direct.as_ref().map(|(kind, pos)| (kind.as_str(), *pos)),
+        );
         self.restore_blast_state(outer);
         Ok(destroyed)
+    }
+
+    pub(super) fn level_filter_block_explosion(
+        &mut self,
+        level: LevelRef,
+        origin: [i32; 3],
+        positions: &[[i32; 3]],
+    ) -> Result<Vec<[i32; 3]>, ExplosionDestroyError> {
+        if positions.len() as u64 > ExplosionDestroyError::MAX_POSITIONS {
+            return Err(ExplosionDestroyError::TooMany(positions.len() as u64));
+        }
+        if !self.level_in_place(level)
+            || (self.serving.is_none() && self.options.dedicated.is_none())
+            || !self.world.loaded(origin[0], origin[2])
+            || !self.world.shape.contains_y(origin[1])
+        {
+            return Err(ExplosionDestroyError::Unavailable);
+        }
+        let center = origin.map(f64::from);
+        // This is a synthetic block event, with no live source to inherit.
+        let outer = self.take_blast_state();
+        let start = self.explosion_start(
+            center,
+            0.0,
+            super::explosion::BlockInteraction::Destroy,
+            false,
+            super::creatures::damage_type(DamageKind::Explosion, false),
+        );
+        let allowed = if self.explosion_start_cancelled(&start) {
+            Vec::new()
+        } else {
+            let mut targets = listed_positions(positions);
+            self.filter_explosion_targets(center, None, &mut targets);
+            if self.dispatch_explosion_block_list(center, None, &mut targets) {
+                targets.clear();
+            }
+            targets
+        };
+        self.restore_blast_state(outer);
+        Ok(allowed)
+    }
+
+    pub(in crate::game) fn filter_explosion_targets(
+        &mut self,
+        center: [f64; 3],
+        tnt_owner: Option<u128>,
+        targets: &mut Vec<[i32; 3]>,
+    ) {
+        // The block-only event has no entity victims. Only original positions may remain.
+        let mut told = targets.clone();
+        self.native_explosion_detonate(
+            self.dim.id(),
+            center,
+            tnt_owner,
+            &mut told,
+            &mut Vec::new(),
+        );
+        let kept: HashSet<[i32; 3]> = told.into_iter().collect();
+        targets.retain(|p| kept.contains(p));
     }
 
     /// The hooks and the block step of `level_explosion_destroy_blocks`, with the blast's state
@@ -65,6 +145,7 @@ impl Game<'_> {
         fire: bool,
         interaction: super::explosion::BlockInteraction,
         tnt_owner: Option<u128>,
+        direct: Option<(&str, [f64; 3])>,
     ) -> u32 {
         let damage_type =
             super::creatures::damage_type(DamageKind::Explosion, self.blast_attacker().is_some());
@@ -72,26 +153,9 @@ impl Game<'_> {
         if self.explosion_start_cancelled(&start) {
             return 0;
         }
-        // The positions in the order given, a repeated one once.
-        let mut seen = HashSet::with_capacity(positions.len());
-        let mut targets: Vec<[i32; 3]> = positions
-            .iter()
-            .copied()
-            .filter(|p| seen.insert(*p))
-            .collect();
+        let mut targets = listed_positions(positions);
         if radius >= DETONATE_RADIUS {
-            // A listener only spares: what it takes out stays, what it adds is ignored.
-            let mut told = targets.clone();
-            // This block-only phase has no entity victims.
-            self.native_explosion_detonate(
-                self.dim.id(),
-                center,
-                tnt_owner,
-                &mut told,
-                &mut Vec::new(),
-            );
-            let kept: HashSet<[i32; 3]> = told.into_iter().collect();
-            targets.retain(|p| kept.contains(p));
+            self.filter_explosion_targets(center, tnt_owner, &mut targets);
         }
         // Unlike the reference's rays, a mod's list never loads terrain.
         let (min_y, max_y) = (self.world.bottom_y(), self.world.top_y());
@@ -99,8 +163,8 @@ impl Game<'_> {
             (min_y..max_y).contains(&p[1])
                 && self.world.chunks.contains_key(&(p[0] >> 4, p[2] >> 4))
         });
-        match self.explosion_block_step(&mut targets, radius, interaction, fire, &start) {
-            Ok(hit) => hit as u32,
+        match self.explosion_block_step(&mut targets, interaction, &start, direct) {
+            Ok((hit, _)) => hit as u32,
             Err(error) => {
                 log::warn!("explosion_destroy_blocks: {error}");
                 0

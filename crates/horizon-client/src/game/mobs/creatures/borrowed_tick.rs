@@ -254,6 +254,7 @@ impl Game<'_> {
                     Some(&self.pack.block_registries),
                     &self.damage_hooks,
                 )
+                .in_dimension(level_id)
                 .with_attributes(&self.motion.attributes)
                 .with_epoch(self.native_lifecycle.epoch())
                 .with_entity_attachments(&self.entity_attachments);

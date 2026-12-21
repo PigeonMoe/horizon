@@ -268,6 +268,7 @@ impl Game<'_> {
             t.position.z,
         ];
         let bounds = t.bounds();
+        let position = t.position.components();
         let (id, owner, guest, power) = (t.id, t.owner, t.guest, t.power);
         let used_portal = t.used_portal;
         let silent = self.entity_silent(id);
@@ -299,6 +300,7 @@ impl Game<'_> {
                     .with_silence(silent)
                     .with_portal_proof(used_portal)
                     .with_entity(id, "minecraft:tnt")
+                    .with_block_event_position(position)
                     .with_tnt_owner(tnt_owner),
             )
         });

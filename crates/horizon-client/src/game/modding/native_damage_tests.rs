@@ -235,6 +235,316 @@ capabilities = ['registries']
 
 #[test]
 #[ignore = "daily"]
+fn damage_admission_checks_the_player_responsible_for_the_actual_hit() {
+    struct Listener(Arc<Mutex<Vec<Option<u128>>>>);
+
+    #[mod_api::__subscriptions]
+    impl Hooks for Listener {
+        fn entity_damage_target_pre(
+            &self,
+            _: &mut dyn LevelRandomHost,
+            event: &mut mod_api::EntityDamageTargetPreEvent<'_>,
+        ) -> mod_api::Flow {
+            assert_eq!(event.dimension, "minecraft:overworld");
+            assert_eq!(event.target_kind, "minecraft:pig");
+            assert!(event.alive_kind);
+            self.0.lock().unwrap().push(event.player.map(|p| p.uuid));
+            if event.player.is_some() {
+                mod_api::Flow::Cancel
+            } else {
+                mod_api::Flow::Continue
+            }
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mods = vec![mod_api::ModEntry::new(
+        "damage-admission",
+        Box::new(Listener(log.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            let id = 225012;
+            survival_player(game, id);
+            let attack = game.attack_of(id as i32);
+            let mut pig = mob(game, 225013, "minecraft:pig");
+            assert!(!pig.damage(
+                damage_level_of!(game, &attack),
+                3.0,
+                Damage::mob(id, [2.0, 0.0, 2.0]),
+            ));
+            assert_eq!(pig.health, 10.0);
+            assert!(pig.damage(
+                damage_level_of!(game, &attack),
+                3.0,
+                Damage::mob(id + 2, [2.0, 0.0, 2.0]),
+            ));
+            assert_eq!(pig.health, 7.0);
+        })
+    });
+    assert_eq!(*log.lock().unwrap(), [Some(225012), None]);
+}
+
+#[test]
+#[ignore = "daily"]
+fn mob_protection_observes_only_hits_that_pass_the_damage_cooldown() {
+    struct ProtectClaim(Arc<Mutex<Vec<(u128, bool)>>>);
+
+    #[mod_api::__subscriptions]
+    impl Hooks for ProtectClaim {
+        fn entity_damage_target_pre(
+            &self,
+            _: &mut dyn LevelRandomHost,
+            event: &mut mod_api::EntityDamageTargetPreEvent<'_>,
+        ) -> mod_api::Flow {
+            let player = event
+                .player
+                .expect("the environmental hit has no source entity");
+            let inside = event.position[0] < 2.0;
+            self.0.lock().unwrap().push((player.uuid, inside));
+            if inside {
+                mod_api::Flow::Cancel
+            } else {
+                mod_api::Flow::Continue
+            }
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mods = vec![mod_api::ModEntry::new(
+        "protect-claim",
+        Box::new(ProtectClaim(log.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            let id = 225026;
+            survival_player(game, id);
+            let mut attack = game.attack_of(id as i32);
+            let mut pig = mob(game, 225027, "minecraft:pig");
+            let melee = Damage::player([3.0, 0.0, 0.0]);
+            assert!(!pig.damage(damage_level_of!(game, &attack), 1.0, melee));
+            assert_eq!(
+                (pig.health, pig.last_hurt, pig.invulnerable),
+                (10.0, 0.0, 0)
+            );
+            assert!(pig.damage(
+                damage_level_of!(game, &attack),
+                4.0,
+                Damage::of(DamageKind::Generic)
+            ));
+            assert_eq!(
+                (pig.health, pig.last_hurt, pig.invulnerable),
+                (6.0, 4.0, 20)
+            );
+            // Weaker and equal hits during immunity neither consult policy nor produce a denial.
+            for amount in [1.0, 4.0] {
+                assert!(!pig.damage(damage_level_of!(game, &attack), amount, melee));
+            }
+            assert_eq!(*log.lock().unwrap(), [(id as u128, true)]);
+            // The shooter is responsible for an added-damage arrow. A refused arrow leaves
+            // the hurt interval intact. Across the boundary only its excess damage lands.
+            attack.projectile = Some(225028);
+            let arrow = Damage {
+                kind: DamageKind::Arrow,
+                ..melee
+            };
+            assert!(!pig.damage(damage_level_of!(game, &attack), 6.0, arrow));
+            assert_eq!(
+                (pig.health, pig.last_hurt, pig.invulnerable),
+                (6.0, 4.0, 20)
+            );
+            pig.position.x = 3.0;
+            assert!(pig.damage(damage_level_of!(game, &attack), 6.0, arrow));
+            assert_eq!(
+                (pig.health, pig.last_hurt, pig.invulnerable),
+                (4.0, 6.0, 20)
+            );
+        });
+    });
+    assert_eq!(
+        *log.lock().unwrap(),
+        [(225026, true), (225026, true), (225026, false)]
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_player_damage_permission_query_does_not_damage_its_target() {
+    struct ProtectPig;
+
+    #[mod_api::__subscriptions]
+    impl Hooks for ProtectPig {
+        fn entity_damage_target_pre(
+            &self,
+            _: &mut dyn LevelRandomHost,
+            event: &mut mod_api::EntityDamageTargetPreEvent<'_>,
+        ) -> mod_api::Flow {
+            assert_eq!(event.dimension, "minecraft:overworld");
+            assert_eq!(event.target_kind, "minecraft:pig");
+            assert!(event.alive_kind);
+            assert_eq!(event.player.map(|p| p.uuid), Some(225023));
+            if event.position[0] < 3.0 {
+                mod_api::Flow::Cancel
+            } else {
+                mod_api::Flow::Continue
+            }
+        }
+    }
+
+    crate::game::native_entity_refs::tests::run_on_guest_stack(|| {
+        let mods = vec![mod_api::ModEntry::new("protect-pig", Box::new(ProtectPig))].into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                game.build_registries();
+                survival_player(game, 225023);
+                let player = game.player(225023).unwrap();
+                for (id, x, permitted) in [(225024, 2.0, false), (225025, 4.0, true)] {
+                    let mut pig = mob(game, id, "minecraft:pig");
+                    pig.position.x = x;
+                    game.mobs.push(pig);
+                    let target = game.entity(id).unwrap();
+                    assert_eq!(target.allows_player_damage(game, player), Some(permitted));
+                    assert_eq!(game.mobs.last().unwrap().health, 10.0);
+                }
+            });
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn armor_stand_sweeps_and_sourced_damage_check_the_living_target() {
+    use super::commands::Target;
+    use super::mace::Spared;
+    use horizon_client::entities::ArmorStand;
+
+    struct ProtectStand;
+
+    #[mod_api::__subscriptions]
+    impl Hooks for ProtectStand {
+        fn entity_damage_target_pre(
+            &self,
+            _: &mut dyn LevelRandomHost,
+            event: &mut mod_api::EntityDamageTargetPreEvent<'_>,
+        ) -> mod_api::Flow {
+            assert_eq!(event.dimension, "minecraft:overworld");
+            assert_eq!(event.target_kind, "minecraft:armor_stand");
+            assert!(event.alive_kind);
+            assert_eq!(event.player.map(|player| player.uuid), Some(225020));
+            if event.position[0] < 2.0 {
+                mod_api::Flow::Cancel
+            } else {
+                mod_api::Flow::Continue
+            }
+        }
+    }
+
+    crate::game::native_entity_refs::tests::run_on_guest_stack(|| {
+        let mods = vec![mod_api::ModEntry::new(
+            "protect-stand",
+            Box::new(ProtectStand),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                survival_player(game, 225020);
+                game.world.game_time = 100;
+                for (id, x) in [(225021, 1.5), (225022, 2.5)] {
+                    game.armor_stands
+                        .push(ArmorStand::new(id, Vec3::new(x, 0.0, 0.0), 0.0));
+                }
+                let target = game.armor_stands[0].bounds();
+                let protected_last_hit = game.armor_stands[0].last_hit;
+                game.sweep_damage(target, Spared::Nothing, 1.0);
+                assert_eq!(game.armor_stands[0].last_hit, protected_last_hit);
+                assert_eq!(game.armor_stands[1].last_hit, 100);
+
+                for (id, allowed) in [(225021, false), (225022, true)] {
+                    assert_eq!(
+                        game.hurt_target(
+                            Target::Stand(id),
+                            2.0,
+                            "minecraft:arrow",
+                            Some(Target::Player),
+                            None,
+                            None,
+                        ),
+                        allowed
+                    );
+                }
+                assert_eq!(game.armor_stands.len(), 1);
+                assert_eq!(game.armor_stands[0].id, 225021);
+                assert!(!game.hurt_target(
+                    Target::Stand(225021),
+                    2.0,
+                    "minecraft:generic_kill",
+                    Some(Target::Player),
+                    None,
+                    None,
+                ));
+                assert_eq!(game.armor_stands.len(), 1);
+                // A source-free hit does not raise the by-entity protection event.
+                assert!(game.hurt_target(
+                    Target::Stand(225021),
+                    2.0,
+                    "minecraft:arrow",
+                    None,
+                    None,
+                    None,
+                ));
+                assert!(game.armor_stands.is_empty());
+            });
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn mob_drops_record_the_players_credit_on_an_environmental_death() {
+    struct Listener(Arc<Mutex<Vec<Option<u128>>>>);
+
+    #[mod_api::__subscriptions]
+    impl Hooks for Listener {
+        fn living_drops(
+            &self,
+            _: &mut dyn mod_api::ServerHost,
+            event: &mut mod_api::LivingDropsEvent<'_>,
+        ) -> mod_api::Flow {
+            assert_eq!(event.source.causing, 0);
+            assert_eq!(event.source.damage_type, "minecraft:fall");
+            self.0.lock().unwrap().push(event.credited_player);
+            mod_api::Flow::Continue
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mods = vec![mod_api::ModEntry::new(
+        "mob-drop-credit",
+        Box::new(Listener(log.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            let id = 225014;
+            survival_player(game, id);
+            game.load_server_loot();
+            let mut pig = mob(game, 225015, "minecraft:pig");
+            pig.last_damage = Some((Damage::of(DamageKind::Fall), game.world.game_time));
+            pig.health = 0.0;
+            pig.ai.last_hurt_by_player = 20;
+            game.last_hurt_by_player
+                .insert(pig.id, super::combat::PlayerCredit(u128::from(id)));
+            game.mobs.push(pig.clone());
+            game.mob_died(&pig);
+        });
+    });
+    assert_eq!(*log.lock().unwrap(), [Some(225014)]);
+}
+
+#[test]
+#[ignore = "daily"]
 fn the_original_damage_is_the_hit_before_the_incoming_hook() {
     let heard = heard(|game| {
         let mut pig = mob(game, 225001, "minecraft:pig");
@@ -519,6 +829,7 @@ fn the_container_names_what_armor_took() {
 fn a_game_built_level_has_every_damage_hook() {
     with_game(|game| {
         let hooks = &game.damage_hooks;
+        assert!(hooks.target_pre.is_some());
         assert!(hooks.incoming.is_some() && hooks.pre.is_some() && hooks.post.is_some());
         assert!(hooks.knockback.is_some() && hooks.totem.is_some() && hooks.shield.is_some());
     });

@@ -3406,7 +3406,14 @@ impl Game<'_> {
                             Species::Creeper => "minecraft:creeper",
                             _ => "minecraft:wither",
                         };
-                        source = source.with_entity(id, kind);
+                        let position = self
+                            .mobs
+                            .iter()
+                            .find(|mob| mob.id == id)
+                            .map_or(at, |mob| mob.position.components());
+                        source = source
+                            .with_entity(id, kind)
+                            .with_block_event_position(position);
                     }
                     let result = match species {
                         Species::Creeper | Species::Wither => self.with_hive_emptying_blast(|g| {
@@ -5129,6 +5136,13 @@ impl Game<'_> {
         };
         attack.projectile = self.combat.attack().projectile;
         attack.direct = self.combat.attack().direct;
+        // A spit has a direct projectile even though its damage type is
+        // outside #is_projectile. Keep its scoped policy when rebuilding the hit.
+        if damage_type == "minecraft:spit" && attack.projectile.is_some() {
+            attack
+                .policy_player
+                .clone_from(&self.combat.attack().policy_player);
+        }
         attack.position = from;
         attack.projectile_weapon = self.combat.attack().projectile_weapon.clone();
         if let Some(a) = attacker.or(owner) {
@@ -7583,6 +7597,11 @@ impl Game<'_> {
                 // answer for whoever owns the fireball decides: the ghast that
                 // shot it, or the player who sent it back.
                 let fire = self.large_fireball_fire(p.owner, p.guest);
+                let projectile_player = if p.owner == Some(Who::Player) {
+                    self.player_entity_id_by_connection(p.guest)
+                } else {
+                    None
+                };
                 self.combat.explosion_direct = Some(p.id);
                 // The ghast that shot it, or the player who sent it back,
                 // hears from the blast's vibration (`VibrationInfo`).
@@ -7594,6 +7613,8 @@ impl Game<'_> {
                     super::explosion::ExplosionSource::default()
                         .with_silence(self.entity_silent(p.id))
                         .with_entity(p.id, "minecraft:fireball")
+                        .with_block_event_position(p.position.components())
+                        .with_projectile_player(projectile_player)
                         .with_event(event),
                 );
                 self.combat.explosion_direct = None;

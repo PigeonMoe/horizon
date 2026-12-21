@@ -1216,6 +1216,15 @@ impl Dragon {
         } else {
             damage
         };
+        // The hit part scales the damage. Paper asks about the parent after
+        // the part, phase and damage-window checks accept the hit.
+        // ServerExplosion consults policy once for the parent before the parts.
+        if source.damage_type != "minecraft:explosion"
+            && source.damage_type != "minecraft:player_explosion"
+            && level.target_damage_canceled(hurting, self.position.components())
+        {
+            return Hurt::Landed { full: false };
+        }
         if window {
             container.set_post_attack_invulnerability_ticks(self.invulnerable);
         }
@@ -4583,6 +4592,8 @@ impl Game<'_> {
         radius: f32,
         blocks: &[[i32; 3]],
         damage_type: &str,
+        entity_sourced: bool,
+        responsible: Option<&mod_api::DamagePlayer>,
     ) {
         let diameter = f64::from(radius * 2.0);
         let in_reach = |p: Vec3| {
@@ -4600,6 +4611,16 @@ impl Game<'_> {
         // The blast's source carries the player who set it off, if any.
         let by = self.fight.blast_by;
         for at in crystals {
+            if entity_sourced
+                && !self.entity_target_damage_allowed(
+                    "minecraft:end_crystal",
+                    [at.x, at.y, at.z],
+                    false,
+                    responsible,
+                )
+            {
+                continue;
+            }
             // Look up the current index after each removal.
             if let Some(i) = self.crystals.iter().position(|c| c.position == at) {
                 let id = self.crystals[i].id;
@@ -4634,6 +4655,18 @@ impl Game<'_> {
         let whole = d.whole_box();
         let (lo, hi) = (whole.min_position(), whole.max_position());
         let exposure = self.seen_percent(center, [lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
+        let p = d.position;
+        if !hits.is_empty()
+            && entity_sourced
+            && !self.entity_target_damage_allowed(
+                "minecraft:ender_dragon",
+                [p.x, p.y, p.z],
+                true,
+                responsible,
+            )
+        {
+            return;
+        }
         for (part, amount) in hits {
             self.hurt_dragon(part, amount, true, by, DamageKind::Explosion);
         }

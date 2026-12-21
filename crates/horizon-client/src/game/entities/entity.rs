@@ -1474,6 +1474,7 @@ macro_rules! damage_level_of {
             Some(&$game.pack.block_registries),
             &$game.damage_hooks,
         )
+        .in_dimension($game.dim.id())
         .with_attributes(&$game.motion.attributes)
         .with_epoch($game.native_lifecycle.epoch())
         .with_entity_attachments(&$game.entity_attachments)
@@ -1487,6 +1488,7 @@ macro_rules! damage_level_of {
             Some(&$game.pack.block_registries),
             &$game.damage_hooks,
         )
+        .in_dimension($game.dim.id())
         .with_attributes(&$game.motion.attributes)
         .with_epoch($game.native_lifecycle.epoch())
         .with_entity_attachments(&$game.entity_attachments)
@@ -1500,6 +1502,7 @@ macro_rules! damage_level_of {
             Some(&$game.pack.block_registries),
             &$game.damage_hooks,
         )
+        .in_dimension($game.dim.id())
         .with_attributes(&$game.motion.attributes)
         .with_epoch($game.native_lifecycle.epoch())
         .with_entity_attachments(&$game.entity_attachments)

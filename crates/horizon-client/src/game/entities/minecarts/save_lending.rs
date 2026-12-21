@@ -137,6 +137,14 @@ impl Game<'_> {
             return false;
         }
         let kind = self.carts[i].kind.id();
+        if !self.vehicle_damage_allowed(
+            id,
+            || kind.into(),
+            self.carts[i].position.components(),
+            hit.source.attacker,
+        ) {
+            return false;
+        }
         let mut cancel = false;
         self.native_vehicle_damage(kind, &mut damage, &mut cancel);
         if cancel {
@@ -162,7 +170,7 @@ impl Game<'_> {
         });
         // VehicleEntity.hurtServer: `gameEvent(ENTITY_DAMAGE, source.getEntity())`.
         let hurt_at = self.carts[i].position.components();
-        self.entity_event_by("minecraft:entity_damage", hurt_at, hit.by);
+        self.entity_event_by("minecraft:entity_damage", hurt_at, hit.source.credit);
         if destroyed {
             let speed = self.carts[i].velocity.x * self.carts[i].velocity.x
                 + self.carts[i].velocity.z * self.carts[i].velocity.z;

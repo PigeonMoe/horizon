@@ -15,7 +15,7 @@ use horizon_core::{
     position::BlockPos,
     random::{LegacyRandom, RandomSource},
 };
-use mod_api::ExplosionStart;
+use mod_api::{ExplosionStart, __private::ExplosionBlocksCall};
 #[cfg(test)]
 use mod_api::ItemDrop;
 use std::{cmp::Ordering, collections::HashSet, io};
@@ -208,6 +208,10 @@ pub(super) struct ExplosionSource {
     entity: Option<(u32, &'static str)>,
     /// What the blast's `minecraft:explode` names as its source.
     event: crate::game::sculk::BlastEventSource,
+    /// Position of a direct entity that no longer has a live handle.
+    block_event_position: Option<[f64; 3]>,
+    /// The player owning the direct projectile, for protection of the blast's targets.
+    projectile_player: Option<i32>,
 }
 impl ExplosionSource {
     /// Keep attribution on this blast so nested explosions cannot inherit it.
@@ -239,6 +243,14 @@ impl ExplosionSource {
     /// when `with_entity` does not tell them.
     pub(super) fn with_event(mut self, event: crate::game::sculk::BlastEventSource) -> Self {
         self.event = event;
+        self
+    }
+    pub(super) fn with_block_event_position(mut self, position: [f64; 3]) -> Self {
+        self.block_event_position = Some(position);
+        self
+    }
+    pub(super) fn with_projectile_player(mut self, player: Option<i32>) -> Self {
+        self.projectile_player = player;
         self
     }
 }
@@ -316,8 +328,11 @@ struct ExplosionHookContext<'a> {
     blocks: &'a [[i32; 3]],
     explicit_cause: Option<Option<ExplosionCause>>,
     direct_name: Option<Text>,
+    cart_attack: Option<horizon_client::health::Attack>,
     held_item: Option<Text>,
     credit: bool,
+    entity_sourced: bool,
+    responsible: Option<mod_api::DamagePlayer>,
     /// The calculator's `shouldDamageEntity`, and its knockback multiplier for
     /// a player that isn't flying and for one that is.
     hurts: bool,
@@ -1111,15 +1126,23 @@ impl Game<'_> {
         if self.combat.explosion_source_named && exploding == acting {
             return None;
         }
+        let dimensions = p.dimensions;
+        if context.hurts
+            && context.entity_sourced
+            && !self.entity_target_damage_allowed(
+                "minecraft:player",
+                feet,
+                true,
+                context.responsible.as_ref(),
+            )
+        {
+            return None;
+        }
         // ServerPlayer.onExplosionHit: the blast that hit the player is theirs.
         self.adv.marks.blast = Some((feet, cause.cloned()));
-        let w = f64::from(p.dimensions.width) / 2.0;
-        let h = f64::from(p.dimensions.height);
-        let eye = [
-            feet[0],
-            feet[1] + f64::from(p.dimensions.eye_height),
-            feet[2],
-        ];
+        let w = f64::from(dimensions.width) / 2.0;
+        let h = f64::from(dimensions.height);
+        let eye = [feet[0], feet[1] + f64::from(dimensions.eye_height), feet[2]];
         // Neither hurt nor pushed: not checked for exposure.
         let exposure = if context.hurts || knockback != 0.0 {
             self.seen_percent(
@@ -1190,6 +1213,12 @@ impl Game<'_> {
             self.note_direct_entity(damage_type, direct);
         }
         let rules = self.world.health_rules;
+        // A guest turn swaps in the victim's combat state. Keep the blast's
+        // original attack as it moves between the host and guest victims.
+        let attack = context
+            .cart_attack
+            .as_ref()
+            .unwrap_or_else(|| self.combat.attack());
         if let Some(p) = self.player.as_mut()
             && let Some(id) = self.health_resources.damage.id(damage_type)
         {
@@ -1197,7 +1226,9 @@ impl Game<'_> {
             if !spectator
                 && hurtable
                 && let Ok(o) = p.hurt_caused_by(
-                    crate::game::entity::damage_level_of!(self, scoped),
+                    &mut crate::game::entity::damage_level_of!(self, attack)
+                        .reborrow()
+                        .after_target_admission(),
                     &self.motion.health,
                     rules,
                     id,
@@ -1249,13 +1280,21 @@ impl Game<'_> {
         }
         self.combat.forget_noted(outcome.canceled);
         if raised {
-            let source = mod_api::entity::health::HurtSource {
-                damage_type,
-                causing: attacker.map_or(0, |(id, _)| *id as i32),
-                direct: 0,
-                position: None,
+            let causing = attacker.map_or(0, |(id, _)| *id as i32);
+            let attack = context
+                .cart_attack
+                .clone()
+                .unwrap_or_else(|| self.current_attack());
+            let source = if context.cart_attack.is_some() {
+                attack.player_source(damage_type, causing)
+            } else {
+                mod_api::entity::health::HurtSource {
+                    damage_type,
+                    causing,
+                    direct: 0,
+                    position: None,
+                }
             };
-            let attack = self.current_attack();
             self.after_block(outcome, (None, false), source, &attack);
         }
         pushed
@@ -1315,7 +1354,7 @@ impl Game<'_> {
         damage_type: &str,
         interaction: BlockInteraction,
         blocks: &[[i32; 3]],
-        entity: Option<(u32, &'static str)>,
+        source: ExplosionSource,
     ) -> Vec<(u32, [f64; 3])> {
         if radius < 1.0e-5 {
             return Vec::new();
@@ -1326,9 +1365,6 @@ impl Game<'_> {
         let (knockback, flying_knockback) =
             (self.blast_knockback(false), self.blast_knockback(true));
         let kind = self.blast_damage_kind();
-        if hurts {
-            self.explosion_hits_special(center, radius, blocks, damage_type);
-        }
         let diameter = f64::from(radius * 2.0);
         let damage = |dist: f64, exposure: f32| {
             let pow = (1.0 - dist) * f64::from(exposure);
@@ -1347,12 +1383,39 @@ impl Game<'_> {
         // end crystal) the player is that guest. The blast's source is the
         // same for all of them (`onExplosionHit(this.source)`).
         let attacker = self.blast_attacker();
+        let entity_sourced =
+            attacker.is_some() || exploding.is_some() || self.combat.explosion_direct.is_some();
+        let direct_cart = match source.entity {
+            Some((id, "minecraft:tnt_minecart")) => Some(id),
+            _ => None,
+        };
+        // Bukkit's policy events identify the direct TNT cart. The damage
+        // source still credits the living entity that ignited it.
+        let responsible = if direct_cart.is_some() {
+            None
+        } else {
+            source
+                .projectile_player
+                .or_else(|| attacker.as_ref().map(|(id, _)| *id as i32))
+                .and_then(|id| self.damage_player_by_entity(id))
+        };
+        if hurts {
+            self.explosion_hits_special(
+                center,
+                radius,
+                blocks,
+                damage_type,
+                entity_sourced,
+                responsible.as_ref(),
+            );
+        }
         let blast_source = self.combat.explosion_cause.clone();
         let context = ExplosionHookContext {
             center,
             blocks,
             explicit_cause: self.combat.explicit_explosion_cause.clone(),
             direct_name: self.combat.explicit_explosion_direct.clone(),
+            cart_attack: direct_cart.map(|_| self.current_attack()),
             credit: self
                 .combat
                 .explicit_explosion_cause
@@ -1362,6 +1425,8 @@ impl Game<'_> {
                         .as_ref()
                         .is_some_and(|cause| self.explosion_cause_resolves(cause))
                 }),
+            entity_sourced,
+            responsible,
             held_item: self
                 .combat
                 .explicit_explosion_cause
@@ -1464,7 +1529,8 @@ impl Game<'_> {
         let damage_owner = self.blast_damage_owner(blast_by);
         // DamageSources.explosion(direct, causing): a fresh source for the
         // whole walk, never the outer attack that happened to start it.
-        let direct = entity
+        let direct = source
+            .entity
             .map(|(id, _)| id)
             .or(self.combat.explosion_direct)
             .or(exploding);
@@ -1486,6 +1552,16 @@ impl Game<'_> {
                     self.combat.attack().projectile_is_large_fireball;
             }
         }
+        // VehicleDamageEvent sees the crystal itself. Entity damage credit
+        // remains with the breaker through DamageSource.getEntity.
+        let vehicle_credit = blast_by;
+        let vehicle_source = super::nonliving_hurt::DamageAttribution {
+            credit: vehicle_credit,
+            attacker: match source.entity {
+                Some((_, "minecraft:end_crystal" | "minecraft:tnt_minecart")) => None,
+                _ => vehicle_credit,
+            },
+        };
         let mut destroyed_contents = Vec::new();
         let provenance = self.lan.as_ref().is_some_and(|lan| lan.hub.provenance_on());
         let mut gone = Vec::new();
@@ -1554,6 +1630,35 @@ impl Game<'_> {
                 push,
             }) = hit
             {
+                let handle = if hurts
+                    && entity_sourced
+                    && mod_api::__private::listened(mod_api::HookId::EntityDamageTargetPre)
+                {
+                    let kind: Option<std::borrow::Cow<'_, str>> = match handle {
+                        EntityHandle::Item(_) => Some("minecraft:item".into()),
+                        EntityHandle::Orb(_) => Some("minecraft:experience_orb".into()),
+                        EntityHandle::Cart(i) => Some(self.carts[i].kind.id().into()),
+                        EntityHandle::Boat(i) => Some(self.boats[i].entity_type().into()),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        let p = with_entity!(self, handle, e => e.position());
+                        if !self.entity_target_damage_allowed(
+                            &kind,
+                            [p.x, p.y, p.z],
+                            false,
+                            context.responsible.as_ref(),
+                        ) {
+                            continue;
+                        }
+                    }
+                    let Some(handle) = self.refresh_entity_handle(entity, handle) else {
+                        continue;
+                    };
+                    handle
+                } else {
+                    handle
+                };
                 let amount = damage(dist, exposure);
                 match handle {
                     _ if !hurts => {}
@@ -1579,14 +1684,20 @@ impl Game<'_> {
                         // (`blast_hit`), not `KNOCKBACK_RESISTANCE`: its base is
                         // 0 for every mob type, so iron golems and ravagers are pushed.
                         let victim = m.id;
-                        let hurt = hurt_mob(
-                            crate::game::entity::damage_level_of!(self, &attack),
-                            m,
-                            hurtable,
-                            cause,
-                            (amount, source),
-                        );
+                        let canceled = std::cell::Cell::new(false);
+                        let level = crate::game::entity::damage_level_of!(self, &attack);
+                        let mut level = if entity_sourced {
+                            level
+                                .reborrow()
+                                .with_explosion_target(context.responsible.as_ref(), &canceled)
+                        } else {
+                            level.reborrow().after_target_admission()
+                        };
+                        let hurt = hurt_mob(&mut level, m, hurtable, cause, (amount, source));
                         self.settle_creaking_hurt(victim);
+                        if canceled.get() {
+                            continue;
+                        }
                         if hurt {
                             if source.attacker == Some(Who::Player) {
                                 let guest = damage_owner.2;
@@ -1693,7 +1804,7 @@ impl Game<'_> {
                                 amount,
                                 false,
                                 true,
-                                super::minecarts::CartHit::attributed(blast_by),
+                                super::minecarts::CartHit::indirect(vehicle_source),
                             );
                         }
                     }
@@ -1707,7 +1818,7 @@ impl Game<'_> {
                             else {
                                 continue;
                             };
-                            self.hurt_boat_by(i, amount, false, self.explosion_kill_credit());
+                            self.hurt_boat_from(i, amount, false, vehicle_source);
                         }
                     }
                     // `hurtServer` does nothing to the rest.
@@ -1768,8 +1879,21 @@ impl Game<'_> {
         // BlockAttachedEntity.kill / ArmorStand.kill credit DamageSource.getEntity.
         // VehicleEntity.destroy above uses Entity.kill and keeps the vehicle as source.
         if hurts {
-            self.explosion_breaks_frames(center, diameter, interaction);
-            self.explosion_breaks_decorations(center, diameter, interaction);
+            let admission = entity_sourced.then_some(context.responsible.as_ref());
+            let hanging_source = if direct_cart.is_some() {
+                vehicle_source
+            } else {
+                vehicle_credit.into()
+            };
+            self.explosion_breaks_frames(center, diameter, interaction, admission, hanging_source);
+            self.explosion_breaks_decorations(
+                center,
+                diameter,
+                interaction,
+                admission,
+                hanging_source,
+                direct_cart,
+            );
         }
         pushed
     }
@@ -1780,17 +1904,17 @@ impl Game<'_> {
         use super::commands::Target;
         // An explicit crystal or cart source names its own cause.
         if let Some(cause) = &self.combat.explicit_explosion_cause {
-            return cause.as_ref().map(|cause| {
+            return cause.as_ref().and_then(|cause| {
                 if cause.player {
-                    cause.guest.map_or(Target::Player, Target::Guest)
+                    Some(cause.guest.map_or(Target::Player, Target::Guest))
                 } else if cause.species.is_some() {
-                    Target::Mob(cause.entity.0)
+                    Some(Target::Mob(cause.entity.0))
                 } else {
                     // A species-less cause is a projectile (an ownerless
                     // arrow is its own causing entity): keep it one, not a
                     // mob id no mob has, so a cart this blast primes
                     // records the arrow as its ignition.
-                    Target::Projectile(cause.entity.0)
+                    Some(Target::Projectile(cause.entity.0))
                 }
             });
         }
@@ -1867,6 +1991,9 @@ impl Game<'_> {
         center: [f64; 3],
         diameter: f64,
         interaction: BlockInteraction,
+        admission: Option<Option<&mod_api::DamagePlayer>>,
+        attribution: super::nonliving_hurt::DamageAttribution,
+        direct_cart: Option<u32>,
     ) {
         // An armour stand is no `BlockAttachedEntity`: a source in water does not spare it.
         let spares_stands = blast_spares_decorations(
@@ -1876,7 +2003,7 @@ impl Game<'_> {
             false,
         );
         if !self.blast_spares_decorations(interaction) {
-            self.explosion_breaks_hanging(center, diameter);
+            self.explosion_breaks_hanging(center, diameter, admission, attribution);
         }
         if spares_stands {
             return;
@@ -1894,10 +2021,21 @@ impl Game<'_> {
                 && blast_reaches(center, diameter, [p.x, p.y, p.z])
             {
                 let id = a.id;
+                if let Some(actor) = admission
+                    && !self.entity_target_damage_allowed(
+                        "minecraft:armor_stand",
+                        [p.x, p.y, p.z],
+                        true,
+                        actor,
+                    )
+                {
+                    i += 1;
+                    continue;
+                }
                 let source = horizon_client::health::HurtSource {
                     damage_type,
                     causing: causing as i32,
-                    direct: causing as i32,
+                    direct: direct_cart.unwrap_or(causing) as i32,
                     position: Some(center),
                 };
                 let creative = self.creative_damage_source_id(source.causing);
@@ -1928,12 +2066,14 @@ impl Game<'_> {
         self.native_explosion_start(start, &mut cancel);
         cancel
     }
-    /// Paintings and cushions in reach. No `isInvulnerableToBase` refusal:
-    /// vanilla's blast kills blocklike entities without going through
-    /// `hurtServer`, so a saved-`Invulnerable` painting breaks to an
-    /// ownerless blast too (the frame-projectile parity harness's blast
-    /// lanes); cushions take the same loop.
-    fn explosion_breaks_hanging(&mut self, center: [f64; 3], diameter: f64) {
+    /// Paintings and cushions in reach (`BlockAttachedEntity.hurtServer`).
+    fn explosion_breaks_hanging(
+        &mut self,
+        center: [f64; 3],
+        diameter: f64,
+        admission: Option<Option<&mod_api::DamagePlayer>>,
+        attribution: super::nonliving_hurt::DamageAttribution,
+    ) {
         let mut i = 0;
         while i < self.paintings.len() {
             // HangingEntity.recalculateBoundingBox: a painting stands at the
@@ -1943,7 +2083,10 @@ impl Game<'_> {
             // A painting a mod keeps stays at `i`.
             if !(self.combat.visits(self.paintings[i].id)
                 && blast_reaches(center, diameter, at)
-                && self.break_painting_by(i, false, self.explosion_kill_credit()))
+                && admission.is_none_or(|actor| {
+                    self.entity_target_damage_allowed("minecraft:painting", at, false, actor)
+                })
+                && self.break_painting_with_attacker(i, false, attribution))
             {
                 i += 1;
             }
@@ -1951,10 +2094,14 @@ impl Game<'_> {
         let mut i = 0;
         while i < self.cushions.len() {
             let p = self.cushions[i].position;
+            let at = [p.x, p.y, p.z];
             if self.combat.visits(self.cushions[i].id)
-                && blast_reaches(center, diameter, [p.x, p.y, p.z])
+                && blast_reaches(center, diameter, at)
+                && admission.is_none_or(|actor| {
+                    self.entity_target_damage_allowed("minecraft:cushion", at, false, actor)
+                })
             {
-                self.break_cushion_by(i, self.explosion_kill_credit());
+                self.break_cushion_by(i, attribution.credit);
             } else {
                 i += 1;
             }
@@ -2070,7 +2217,18 @@ impl Game<'_> {
                     io::Error::other("an explicit explosion cause needs its direct entity")
                 })?;
                 let direct = (id, self.explosion_entity_name(id, kind));
-                self.with_explosion_cause(cause, direct, blast)
+                let causing = cause.as_ref().map_or(0, |cause| cause.entity.0 as i32);
+                self.with_explosion_cause(cause, direct, |g| {
+                    if kind == "minecraft:tnt_minecart" {
+                        let mut attack = g.attack_of(causing);
+                        attack.direct = Some(id as i32);
+                        attack.position = Some(center);
+                        attack.policy_player = None;
+                        g.with_attack(attack, blast)
+                    } else {
+                        blast(g)
+                    }
+                })
             }
         }
     }
@@ -2169,11 +2327,38 @@ impl Game<'_> {
             damage_type,
             interaction,
             &targets,
-            source.entity,
+            source,
         );
         self.combat.blast_hit_list = outer;
         self.combat.blast_hit_ids = outer_ids;
-        self.explosion_block_step(&mut targets, radius, interaction, fire, &start)?;
+        let direct = if interaction != BlockInteraction::Keep && self.listens_to_explosion_blocks()
+        {
+            let id = source
+                .entity
+                .map(|(id, _)| id)
+                .or(self.combat.explosion_direct)
+                .or(self
+                    .combat
+                    .explosion_source
+                    .filter(|_| self.combat.explosion_source_named));
+            match (source.entity, source.block_event_position) {
+                (Some((_, kind)), Some(position)) => Some((kind.to_owned(), position)),
+                _ => id
+                    .and_then(|id| self.explosion_block_entity(id))
+                    .or_else(|| source.entity.map(|(_, kind)| (kind.to_owned(), center))),
+            }
+        } else {
+            None
+        };
+        let (_, cancelled) = self.explosion_block_step(
+            &mut targets,
+            interaction,
+            &start,
+            direct.as_ref().map(|(kind, pos)| (kind.as_str(), *pos)),
+        )?;
+        if cancelled {
+            return Ok(());
+        }
         let effects = self.blast_effects();
         if !source.silent {
             let pitch = (1.0 + (client_float() - client_float()) * 0.2) * 0.7;
@@ -2219,6 +2404,74 @@ impl Game<'_> {
             self.mob_poof(id);
         }
     }
+    pub(in crate::game) fn listens_to_explosion_blocks(&self) -> bool {
+        self.native_authoritative()
+            && mod_api::__private::listened(mod_api::HookId::ExplosionBlocks)
+    }
+
+    pub(in crate::game) fn explosion_block_entity(&self, id: u32) -> Option<(String, [f64; 3])> {
+        let target = self.native_entity_target(self.entity(id)?)?;
+        let kind = self.target_type(target);
+        (!kind.is_empty()).then_some((kind, self.target_position(target)?))
+    }
+
+    pub(in crate::game) fn shuffle_explosion_blocks(&mut self, targets: &mut [[i32; 3]]) {
+        // Util.shuffle(list, level.random).
+        for i in (2..=targets.len()).rev() {
+            let swap = self.world.random.next_int_bound(i as i32).unwrap_or(0) as usize;
+            targets.swap(i - 1, swap);
+        }
+    }
+
+    /// `ServerExplosion.interactWithBlocks` makes its event list from the
+    /// shuffled positions in reverse order, skipping blocks now made of air.
+    pub(in crate::game) fn explosion_block_phase(
+        &mut self,
+        center: [f64; 3],
+        direct: Option<(&str, [f64; 3])>,
+        blocks: &mut Vec<[i32; 3]>,
+    ) -> bool {
+        if !self.listens_to_explosion_blocks() {
+            return false;
+        }
+        blocks.retain(|[x, y, z]| !self.res.facts().is_air(self.world.block(*x, *y, *z)));
+        blocks.reverse();
+        self.dispatch_explosion_block_list(center, direct, blocks)
+    }
+
+    /// Synthetic block explosions and the dragon's wall batches supply
+    /// their own ordering; ordinary blasts build theirs in the block phase.
+    pub(in crate::game) fn dispatch_explosion_block_list(
+        &mut self,
+        center: [f64; 3],
+        direct: Option<(&str, [f64; 3])>,
+        blocks: &mut Vec<[i32; 3]>,
+    ) -> bool {
+        if !self.listens_to_explosion_blocks() {
+            return false;
+        }
+        use chrono::Timelike;
+        let block;
+        let (source_id, origin) = if let Some((kind, position)) = direct {
+            (kind, position.map(|v| v.floor() as i32))
+        } else {
+            let [x, y, z] = center.map(|v| v.floor() as i32);
+            block = self.res.facts().get(self.world.block(x, y, z)).name.clone();
+            (&*block, [x, y, z])
+        };
+        let mut cancel = false;
+        self.native_explosion_blocks(ExplosionBlocksCall {
+            dimension: self.dim.id(),
+            source_id,
+            entity_source: direct.is_some(),
+            origin,
+            local_second: chrono::Local::now().num_seconds_from_midnight(),
+            blocks,
+            cancel: &mut cancel,
+        });
+        cancel
+    }
+
     /// `BlockBehaviour.onExplosionHit` (TNT: `wasExploded` primes a short fuse).
     /// The blast's block step on `targets` (`ServerExplosion.explode` from
     /// `interactWithBlocks` to `createFire`): a trigger blast works the
@@ -2226,27 +2479,28 @@ impl Game<'_> {
     /// random and hits each, its drops merged across all of them and popped
     /// after the last; then, with `fire`, a third of the cells left air above
     /// a solid block catch fire, whatever the interaction. The number of
-    /// blocks hit: the ones that were not air when their turn came.
+    /// blocks hit: the ones that were not air when their turn came. Reports
+    /// whether a listener cancelled the block phase after damage.
     pub(super) fn explosion_block_step(
         &mut self,
-        targets: &mut [[i32; 3]],
-        radius: f32,
+        targets: &mut Vec<[i32; 3]>,
         interaction: BlockInteraction,
-        fire: bool,
         start: &ExplosionStart<'_>,
-    ) -> Result<usize> {
+        direct: Option<(&str, [f64; 3])>,
+    ) -> Result<(usize, bool)> {
         let mut hit = 0;
-        if interaction == BlockInteraction::Trigger {
+        let cancelled = if interaction != BlockInteraction::Keep {
+            self.shuffle_explosion_blocks(targets);
+            self.explosion_block_phase(start.center, direct, targets)
+        } else {
+            false
+        };
+        if !cancelled && interaction == BlockInteraction::Trigger {
             self.explosion_trigger_blocks(targets)?;
-        } else if interaction != BlockInteraction::Keep {
-            // Util.shuffle(list, level.random)
-            for i in (2..=targets.len()).rev() {
-                let swap = self.world.random.next_int_bound(i as i32).unwrap_or(0) as usize;
-                targets.swap(i - 1, swap);
-            }
+        } else if !cancelled && interaction != BlockInteraction::Keep {
             let mut drops = ExplosionDrops::default();
             for &pos in targets.iter() {
-                if self.explosion_hit_block(pos, radius, interaction, start, &mut drops)? {
+                if self.explosion_hit_block(pos, start.radius, interaction, start, &mut drops)? {
                     hit += 1;
                 }
             }
@@ -2257,7 +2511,18 @@ impl Game<'_> {
                 self.record_provenance_block_departure(&existing_dropped, &before);
             }
         }
-        if fire {
+        if start.fire {
+            // BlockIgniteEvent uses the direct entity, so a projectile or primed TNT
+            // must not inherit its owner's player permissions.
+            let player = start
+                .source
+                .and_then(|id| self.entity(id))
+                .and_then(|entity| match self.native_entity_target(entity) {
+                    Some(super::commands::Target::Player) => self.player_uuid_of(self.lan_acting),
+                    Some(super::commands::Target::Guest(conn)) => self.player_uuid_of(Some(conn)),
+                    _ => None,
+                })
+                .map(horizon_client::lan::playerdata::ints_uuid);
             for &pos in targets.iter() {
                 if self.world.random.next_int_bound(3).unwrap_or(1) == 0
                     && self
@@ -2270,16 +2535,12 @@ impl Game<'_> {
                         .get(self.world.block(pos[0], pos[1] - 1, pos[2]))
                         .solid_render
                 {
-                    // BaseFireBlock.getState: soul fire on its base blocks,
-                    // fire shaped by its neighbours elsewhere.
                     let at = BlockPos::new(pos[0], pos[1], pos[2]);
-                    let fire =
-                        self.with_level(|b, level, ticks| b.fire_state_for(level, ticks, at));
-                    self.level_set(pos, fire)?;
+                    self.ignite_block_from(at, "explosion", player)?;
                 }
             }
         }
-        Ok(hit)
+        Ok((hit, cancelled))
     }
     fn explosion_hit_block(
         &mut self,
@@ -2609,7 +2870,7 @@ impl Game<'_> {
                     "minecraft:explosion",
                     BlockInteraction::Destroy,
                     &[],
-                    None,
+                    ExplosionSource::default(),
                 );
                 let mut remaining: Vec<_> = self
                     .dropped

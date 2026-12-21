@@ -1156,7 +1156,7 @@ impl Game<'_> {
         c.fuse = 80;
         if c.ignition.is_none()
             && let Some(hit) = source
-            && let Some(by) = hit.by
+            && let Some(by) = hit.source.credit
             && let Some(ignition) = self.cart_ignition(by)
         {
             c.ignition = Some(ignition);

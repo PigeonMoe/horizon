@@ -22,7 +22,7 @@ use horizon_world::{
     synced_floats::{FloatValue, Observer, SyncedFloats},
 };
 pub use mod_api::entity::health::{HurtSource, ShieldBlock, Victim};
-use std::{fs, io, path::Path};
+use std::{cell::Cell, fs, io, path::Path};
 pub(crate) type Attributes = LiveAttributes<Box<dyn horizon_world::attributes::live::Identities>>;
 pub(crate) type State = HurtState<DamageTypeId>;
 
@@ -37,6 +37,7 @@ pub use living_body::{LivingBody, PlayerBody, PlayerHitExtra, SimpleBody};
 /// What `LivingEntity.hurtServer` is about to hurt, for [`DamageHooks::incoming`], or
 /// `LivingEntity.knockback` to push, for [`DamageHooks::knockback`]: the entity and the
 /// hit's source.
+#[derive(Clone, Copy)]
 pub enum Hurting<'a> {
     /// A player, by its entity id.
     Player(i32, HurtSource<'a>),
@@ -60,6 +61,9 @@ pub struct DamageHooks {
     /// may change the container's new damage and post-attack invulnerability ticks; true
     /// cancels the hit.
     pub incoming: Option<fn(DamageLevel<'_>, Hurting<'_>, Victim, &mut DamageContainer) -> bool>,
+    /// Ask whether this entity-sourced hit may land. For ordinary mobs this runs after
+    /// their damage immunity and cooldown, before health, equipment or hurt state change.
+    pub target_pre: Option<fn(DamageLevel<'_>, Hurting<'_>, [f64; 3]) -> bool>,
     /// `native_living_damage_pre`: `LivingEntity.actuallyHurt` once armor and magic took their
     /// share of a hit, before the absorption hearts (`LivingDamageEvent.Pre`). It may change
     /// the new damage.
@@ -93,6 +97,7 @@ impl DamageHooks {
     pub const NONE: Self = Self {
         invulnerable: None,
         incoming: None,
+        target_pre: None,
         pre: None,
         post: None,
         knockback: None,
@@ -115,6 +120,7 @@ impl DamageHooks {
 /// Built from the level's world, or, in the mob tick, which reads the world while mobs
 /// draw, from a [`LentLevel`] taken out of it for the tick.
 pub struct DamageLevel<'a> {
+    dimension: Option<&'a str>,
     shape: crate::chunk::LevelShape,
     chunks: &'a crate::chunk_map::ChunkMap,
     air: horizon_world::registry::BlockStateId,
@@ -129,6 +135,7 @@ pub struct DamageLevel<'a> {
     hooks: &'a DamageHooks,
     /// Who attacks in this hit and what they hold: the facts of the site that built the level.
     attack: &'a Attack,
+    explosion_target: Option<ExplosionTarget<'a>>,
     /// Whether this is a client's level, for a hook asked on both sides ([`Self::on_client`]).
     client_side: bool,
     /// Which entry of `LivingEntity.knockback` a push in progress came through, for
@@ -148,6 +155,13 @@ pub struct DamageLevel<'a> {
     /// Extra player fields (effects, hands, UUID, attachments) lent during a player hit.
     player_extra: Option<PlayerHitExtra<'a>>,
 }
+
+#[derive(Clone, Copy)]
+struct ExplosionTarget<'a> {
+    responsible: Option<&'a mod_api::DamagePlayer>,
+    canceled: &'a Cell<bool>,
+}
+
 impl<'a> DamageLevel<'a> {
     /// The level of `world`, whose blocks `registry` names.
     pub fn of(
@@ -167,6 +181,7 @@ impl<'a> DamageLevel<'a> {
             ..
         } = world;
         Self {
+            dimension: None,
             shape: *shape,
             chunks,
             air: *air,
@@ -178,6 +193,7 @@ impl<'a> DamageLevel<'a> {
             attachment_syncs,
             hooks,
             attack: &NO_ATTACK,
+            explosion_target: None,
             client_side: false,
             knock_entry: mod_api::KnockbackEntry::Full,
             attributes: None,
@@ -198,6 +214,7 @@ impl<'a> DamageLevel<'a> {
         hooks: &'a DamageHooks,
     ) -> Self {
         Self {
+            dimension: None,
             shape: world.shape,
             chunks: &world.chunks,
             air: world.air,
@@ -209,6 +226,7 @@ impl<'a> DamageLevel<'a> {
             attachment_syncs: &mut lent.attachment_syncs,
             hooks,
             attack: &NO_ATTACK,
+            explosion_target: None,
             client_side: false,
             knock_entry: mod_api::KnockbackEntry::Full,
             attributes: None,
@@ -232,6 +250,8 @@ impl<'a> DamageLevel<'a> {
         >,
     ) -> Self {
         Self {
+            dimension: None,
+            explosion_target: None,
             shape: world.shape,
             chunks: &world.chunks,
             air: world.air,
@@ -256,6 +276,7 @@ impl<'a> DamageLevel<'a> {
     /// The same level, for a shorter borrow.
     pub fn reborrow(&mut self) -> DamageLevel<'_> {
         DamageLevel {
+            dimension: self.dimension,
             shape: self.shape,
             chunks: self.chunks,
             air: self.air,
@@ -267,6 +288,7 @@ impl<'a> DamageLevel<'a> {
             attachment_syncs: self.attachment_syncs,
             hooks: self.hooks,
             attack: self.attack,
+            explosion_target: self.explosion_target,
             client_side: self.client_side,
             knock_entry: self.knock_entry,
             attributes: self.attributes,
@@ -283,6 +305,7 @@ impl<'a> DamageLevel<'a> {
         random: &'b mut horizon_core::random::LevelRandom,
     ) -> DamageLevel<'b> {
         DamageLevel {
+            dimension: self.dimension,
             shape: self.shape,
             chunks: self.chunks,
             air: self.air,
@@ -294,6 +317,7 @@ impl<'a> DamageLevel<'a> {
             attachment_syncs: self.attachment_syncs,
             hooks: self.hooks,
             attack: self.attack,
+            explosion_target: self.explosion_target,
             client_side: self.client_side,
             knock_entry: self.knock_entry,
             attributes: self.attributes,
@@ -318,6 +342,43 @@ impl<'a> DamageLevel<'a> {
     pub fn knockback_entry(&self) -> mod_api::KnockbackEntry {
         self.knock_entry
     }
+    pub fn in_dimension(mut self, dimension: &'a str) -> Self {
+        self.dimension = Some(dimension);
+        self
+    }
+
+    pub fn damage_dimension(&self) -> Option<&'a str> {
+        self.dimension
+    }
+
+    /// Damage admission was decided by the caller together with other effects.
+    pub fn after_target_admission(self) -> Self {
+        Self {
+            dimension: None,
+            ..self
+        }
+    }
+
+    /// For an entity-sourced blast, use its responsible player only for target
+    /// protection. Tell the caller if that hook vetoes the admitted hit so it
+    /// can suppress blast knockback without treating a cooldown miss as a veto.
+    pub fn with_explosion_target(
+        mut self,
+        responsible: Option<&'a mod_api::DamagePlayer>,
+        canceled: &'a Cell<bool>,
+    ) -> Self {
+        self.explosion_target = Some(ExplosionTarget {
+            responsible,
+            canceled,
+        });
+        self
+    }
+
+    /// `Some(None)` is an entity-sourced blast without a responsible player.
+    pub fn explosion_target_player(&self) -> Option<Option<&'a mod_api::DamagePlayer>> {
+        self.explosion_target.map(|target| target.responsible)
+    }
+
     /// The same level, on a client when `client_side`: a hook asked on both sides tells its
     /// listener so.
     pub fn on_client(self, client_side: bool) -> Self {
@@ -472,6 +533,17 @@ impl<'a> DamageLevel<'a> {
         if let Some(hook) = self.hooks.pre {
             hook(self.reborrow(), hurting, container);
         }
+    }
+    /// Whether a protection listener canceled the admitted hit on this target.
+    pub fn target_damage_canceled(&mut self, hurting: Hurting<'_>, position: [f64; 3]) -> bool {
+        let canceled = self
+            .hooks
+            .target_pre
+            .is_some_and(|hook| hook(self.reborrow(), hurting, position));
+        if canceled && let Some(target) = self.explosion_target {
+            target.canceled.set(true);
+        }
+        canceled
     }
     /// `LivingDamageEvent.Post` of the hit on `hurting` ([`DamageHooks::post`]; nothing without it).
     pub fn damage_post(&mut self, hurting: Hurting<'_>, container: &DamageContainer) {
@@ -697,6 +769,8 @@ pub struct Attack {
     pub projectile_weapon: Option<crate::items::ItemStack>,
     /// The verified causing player's UUID, when the attacker is a player.
     pub player_uuid: Option<[i32; 4]>,
+    /// Verified player responsible for this hit, only when its policy is subscribed.
+    pub policy_player: Option<mod_api::DamagePlayer>,
     /// What it holds, or none when it is not known (no native mod listens: the game only
     /// records it then).
     pub held: Held,
@@ -713,6 +787,7 @@ pub static NO_ATTACK: Attack = Attack {
     position: None,
     projectile_weapon: None,
     player_uuid: None,
+    policy_player: None,
     held: [None, None],
 };
 /// Whether vanilla's factory for `damage_type` passes the projectile as
