@@ -10,7 +10,7 @@ use horizon_client::{
         guest::Guest,
         menu::{SlotBacking, Slots, VEHICLE_KEY_Y},
     },
-    menu::{Input, Kind, Menu},
+    menu::{Input, Kind, Menu, SlotContext, apply_menu_slot_pickup},
 };
 use mod_api::__private::game::*;
 use mod_api::{
@@ -643,13 +643,44 @@ impl Game<'_> {
             self.container_screen_visible().then_some(())?;
             return self.inventory_menu_slot_gives(name, slot);
         }
-        if let MenuSlotBacking::Place(place) = self.menu_slot_backing(menu, slot)?
+        let backing = self.menu_slot_backing(menu, slot)?;
+        if let MenuSlotBacking::Place(place) = &backing
             && place.is_decoration()
         {
             return Some(false);
         }
         let rules = self.native_menu_rules(menu, slot)?;
-        Some(rules.slot_gives(&self.menu_env(), slot))
+        let mut env = self.menu_env();
+        let guest = self.native_menu_guest(menu)?;
+        if let Some(open) = &guest.menu
+            && open.slots == Slots::Native
+        {
+            // The rule model holds only the player inventory. Ask parts once, after
+            // vanilla, with the actual owner's menu mirror even outside their turn.
+            let parts = env.slot_rules.take();
+            if !rules.slot_gives(&env, slot) {
+                return Some(false);
+            }
+            let (container, index, stack) = match backing {
+                MenuSlotBacking::Player(i) => (mod_api::MenuContainer::Player, i, rules.slot(slot)),
+                _ => (
+                    mod_api::MenuContainer::Main,
+                    slot,
+                    guest.native_menu.get(slot)?.as_ref(),
+                ),
+            };
+            let context = SlotContext {
+                player: Some(guest.uuid),
+                pos: open.pos.map(|(x, y, z)| [x, y, z]),
+                container,
+                slots: &guest.native_menu,
+                ..Default::default()
+            };
+            return Some(stack.is_none_or(|item| {
+                apply_menu_slot_pickup(parts, &open.registry_id, index, item, context)
+            }));
+        }
+        Some(rules.slot_gives(&env, slot))
     }
 
     /// The menu engine's model of `menu`, holding slot `slot`, for its slots' rules: the

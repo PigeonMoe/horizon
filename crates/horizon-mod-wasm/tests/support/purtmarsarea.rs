@@ -17,7 +17,7 @@ areas:
     owner-name: Owner
     volumes:
     - {x: -16, y: 64, z: 0, rx: 8, ry: 8, rz: 8, core: '0'}
-    flags: {build: false, explosion: false, move: false}
+    flags: {build: false, explosion: false, move: false, item-drop: false}
 ";
 
 #[derive(Default)]
@@ -192,6 +192,10 @@ impl PlayersBackend for AreaHost {
     }
 }
 impl PlayersBackendMut for AreaHost {
+    fn player_tell(&mut self, player: PlayerRef, _: Text) -> Result<bool, TextFormError> {
+        assert_eq!(player.uuid(), PLAYER);
+        Ok(true)
+    }
     fn player_title_times(&mut self, _: PlayerRef, _: i32, _: i32, _: i32) -> bool {
         true
     }
@@ -224,6 +228,18 @@ impl PlayersServerHost for AreaHost {
 }
 
 impl AreaHost {
+    fn drop_denied(&mut self, x: f64) -> bool {
+        let mut cancel = false;
+        mod_api::dispatch_player_drop_pre(
+            self,
+            PLAYER,
+            "minecraft:overworld",
+            [x, 65.25, 0.5],
+            &mut cancel,
+        );
+        cancel
+    }
+
     fn ride_into_claim(&self) -> (bool, bool) {
         let mut cancel = false;
         let mut rollback = false;
@@ -366,10 +382,18 @@ pub(super) fn check() {
     // A live admin grant does not bypass movement protection. Both the guest
     // cancellation and the Paper rollback flag must cross the WASM boundary.
     assert_eq!(host.ride_into_claim(), (true, true));
+    // Both the drop key and a backed menu throw use the spawn position.
+    // The negative fractional coordinate belongs to the inclusive boundary.
+    assert!(host.drop_denied(-7.5));
+    assert!(!host.drop_denied(-7.0));
     host.bypass = true;
+    assert!(!host.drop_denied(-7.5));
     assert_eq!(host.ride_into_claim(), (false, false));
     host.bypass = false;
+    assert!(host.drop_denied(-7.5));
     assert_eq!(host.ride_into_claim(), (true, true));
+
+    println!("PurtmarsArea PASSED manual drop boundary and bypass checks");
 
     // Inclusive Paper radius. A single hit vetoes the whole batch, including
     // the separate fire pass, but protection must stop at the exact boundary.
@@ -392,6 +416,7 @@ pub(super) fn check() {
     mod_api::dispatch_server_stopping(&mut host, true);
     mod_api::dispatch_server_started(&mut host, true);
     host.command("pa", "status", "领地 1 | 正常");
+    assert!(host.drop_denied(-7.5));
     host.blast(&[edge], true);
     host.blast(&[outside], false);
 

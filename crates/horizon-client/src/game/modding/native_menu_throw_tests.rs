@@ -5,7 +5,8 @@ use crate::game::{
 };
 use mod_api::{
     __private::game::Fields, Flow, Hand, Hooks, HostTransaction, ItemPlace, ItemTossEvent,
-    MenuClickedEvent, MenuSlotPlace, ModEntry, PlayerDropPreEvent, ServerHost,
+    MenuClickedEvent, MenuContainer, MenuPart, MenuSlotPickupEvent, MenuSlotPlace, ModEntry,
+    PlayerDropPreEvent, ServerHost,
 };
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +17,30 @@ struct Trial {
 }
 
 struct Thrower(Arc<Mutex<Trial>>);
+
+struct Lock(Arc<Mutex<Trial>>);
+
+#[mod_api::horizon_part]
+impl MenuPart for Lock {
+    fn menu_slot_pickup(&self, _: &dyn mod_api::Host, event: &mut MenuSlotPickupEvent<'_>) {
+        let mut trial = self.0.lock().unwrap();
+        match trial.deny {
+            "pickup" => {
+                assert_eq!((event.container, event.slot), (MenuContainer::Main, 0));
+                assert_eq!(
+                    event.context.slot(MenuContainer::Main, 0),
+                    Some(event.stack)
+                );
+            }
+            "player" => assert_eq!((event.container, event.slot), (MenuContainer::Player, 9)),
+            _ => return,
+        }
+        assert_eq!(event.context.player, Some(123));
+        assert_eq!(event.stack.count(), 64);
+        trial.events.push("pickup");
+        event.may_pickup = false;
+    }
+}
 
 impl Thrower {
     fn notify(&self, event: &'static str) -> Flow {
@@ -34,6 +59,7 @@ impl Hooks for Thrower {
     fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
         let item = r.item_key("minecraft:shulker_box");
         r.item_container(&item, |_: &dyn mod_api::Host| Some(27));
+        r.menu_part("minecraft:generic_9x3", Lock(self.0.clone()));
     }
 
     fn menu_clicked(&self, host: &mut dyn ServerHost, event: &mut MenuClickedEvent) {
@@ -42,6 +68,9 @@ impl Hooks for Thrower {
             return;
         }
         let menu = host.menu(event.uuid, event.window).unwrap();
+        if menu.slot_gives(host, 0) != Some(true) {
+            return;
+        }
         let player = host.player(event.uuid).unwrap();
         let source = ItemPlace::MenuSlot { menu, slot: 0 };
         let amount = if event.button == 0 {
@@ -113,6 +142,9 @@ fn a_mod_menu_throw_obeys_protection_and_refunds_exactly_once() {
                     ],
                 )
                 .unwrap();
+                trial.lock().unwrap().deny = "player";
+                assert_eq!(menu.slot_gives(game, 27), Some(false));
+                trial.lock().unwrap().deny = "";
                 assert!(game.place_menu_click(123, window, 27, 0, 1));
                 let source = ItemPlace::MenuSlot { menu, slot: 0 };
                 assert_eq!(source.amount(game), 64);
@@ -120,6 +152,8 @@ fn a_mod_menu_throw_obeys_protection_and_refunds_exactly_once() {
                 let before = player.inventory_slots(game).unwrap();
                 for (deny, slot, button, left, drops, events) in [
                     ("", 1, 0, 64, 0, &["click"][..]),
+                    ("pickup", 0, 0, 64, 0, &["click", "pickup"]),
+                    ("pickup", 0, 1, 64, 0, &["click", "pickup"]),
                     ("pre", 0, 0, 64, 0, &["click", "pre"]),
                     ("toss", 0, 1, 64, 0, &["click", "pre", "toss"]),
                     ("join", 0, 0, 64, 0, &["click", "pre", "toss", "join"]),

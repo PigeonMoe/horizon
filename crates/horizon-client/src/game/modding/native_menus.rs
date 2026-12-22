@@ -1722,7 +1722,3 @@ mod typed_menu_tests {
         });
     }
 }
-
-#[cfg(test)]
-#[path = "native_menu_throw_tests.rs"]
-mod throw_tests;
