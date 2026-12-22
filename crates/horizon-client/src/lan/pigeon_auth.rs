@@ -14,6 +14,7 @@ use std::{
 
 pub const MOD_ID: &str = "pigeonauth";
 pub(super) const LOGIN_LIMIT: Duration = Duration::from_secs(60);
+const LOGIN_KEEP_ALIVE: Duration = Duration::from_secs(15);
 const STATUS_INTERVAL: Duration = Duration::from_secs(15);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(1);
 /// Custom dialog actions for offline admission and premium password setup.
@@ -75,6 +76,7 @@ pub struct Config {
     key: String,
     agent: ureq::Agent,
     version: Mutex<Option<String>>,
+    login_keep_alive: Duration,
 }
 
 impl Config {
@@ -96,6 +98,7 @@ impl Config {
                 .redirects(0)
                 .build(),
             version: Mutex::new(None),
+            login_keep_alive: LOGIN_KEEP_ALIVE,
         });
         Self::watch_sidecar_version(&config);
         Ok(Some(config))
@@ -381,6 +384,8 @@ pub(super) fn send_set_result(sender: &super::PlayerSender, result: Result<Decis
     let message = match result {
         Ok(Decision::Ready) => SET_OK,
         Ok(Decision::BadFormat) => return show_setup(sender, Some(FORMAT)),
+        Ok(Decision::Busy) => return show_setup(sender, Some(BUSY)),
+        Err(_) => return show_setup(sender, Some(UNAVAILABLE)),
         Ok(Decision::Denied) => RETRY,
         _ => UNAVAILABLE,
     };
@@ -447,6 +452,12 @@ impl Pending<'_> {
     ) -> Result<BufferedPackets, Message> {
         let mut packets = VecDeque::new();
         let mut error = None;
+        // The ordinary configuration keep-alive loop starts only after admission.
+        // Wait for human input without letting a silent server time out the client.
+        let interval = self.config.login_keep_alive;
+        let mut next_ping = Instant::now() + interval;
+        let mut sequence = 0;
+        let mut pending_ping = None;
         for _ in 0..5 {
             c.send(
                 &cfg::Clientbound::ShowDialog(cfg::ShowDialog {
@@ -456,21 +467,38 @@ impl Pending<'_> {
             )
             .map_err(|_| TIMEOUT)?;
             let password = loop {
-                let remaining = deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_secs(25));
-                if remaining.is_zero() {
+                let now = Instant::now();
+                if now >= deadline {
                     return Err(TIMEOUT);
                 }
+                if now >= next_ping {
+                    if pending_ping.is_some() {
+                        return Err(TIMEOUT);
+                    }
+                    sequence += 1;
+                    c.send(&cfg::Clientbound::KeepAlive(cfg::KeepAlive { id: sequence }).encode())
+                        .map_err(|_| TIMEOUT)?;
+                    pending_ping = Some(sequence);
+                    next_ping = now + interval;
+                }
+                // A partial packet survives the wake-up for a ping. Neither
+                // metadata nor a matching reply can renew the login deadline.
                 c.reader
-                    .set_read_timeout(Some(remaining))
+                    .set_deadline(Some(next_ping.min(deadline)), interval)
                     .map_err(|_| TIMEOUT)?;
-                let (id, bytes) = c.recv().map_err(|_| TIMEOUT)?;
+                let (id, bytes) = match c.recv() {
+                    Ok(packet) if Instant::now() < deadline => packet,
+                    Err(e) if e.is_timed_out() => continue,
+                    _ => return Err(TIMEOUT),
+                };
                 if bytes.len() > 8192 {
                     return Err(RETRY);
                 }
                 let packet = cfg::Serverbound::decode(id, &bytes).map_err(|_| RETRY)?;
                 match packet {
+                    cfg::Serverbound::KeepAlive(reply) if pending_ping == Some(reply.id) => {
+                        pending_ping = None;
+                    }
                     cfg::Serverbound::CustomClickAction(click) if click.id == SUBMIT => {
                         break password(&click);
                     }
@@ -506,6 +534,8 @@ impl Pending<'_> {
             };
             match decision {
                 Decision::Ready if matches!(self.form, Form::Login) => {
+                    // configure() restores the standard read timeout after admission.
+                    c.reader.set_deadline(None, interval).map_err(|_| TIMEOUT)?;
                     c.send(&cfg::Clientbound::ClearDialog(Empty).encode())
                         .map_err(|_| TIMEOUT)?;
                     return Ok(packets);
@@ -640,6 +670,7 @@ mod tests {
                 .redirects(0)
                 .build(),
             version: Mutex::new(None),
+            login_keep_alive: LOGIN_KEEP_ALIVE,
         };
         let (request_seen, first_request) = mpsc::channel();
         let (send_version, allow_reply) = mpsc::channel();
@@ -741,10 +772,16 @@ mod tests {
         }
         let corrected = "字".repeat(10);
         assert!(submit(&corrected, now).as_deref() == Some(corrected.as_str()));
+        // Set closes the dialog on submit. A temporary sidecar failure should
+        // allow another attempt in play, without echoing the previous password.
+        send_set_result(&sender, Err(UNAVAILABLE));
+        check_dialog(&corrected, "pigeonauth.unavailable");
         let next = "y".repeat(64);
         assert!(submit(&next, now + Duration::from_secs(7)).is_none());
         check_dialog(&next, "pigeonauth.set_cooldown");
         assert!(submit(&next, now + Duration::from_secs(8)).as_deref() == Some(next.as_str()));
+        send_set_result(&sender, Ok(Decision::Busy));
+        check_dialog(&next, "pigeonauth.busy");
         assert!(rx.try_recv().is_err());
     }
 
@@ -761,6 +798,7 @@ mod tests {
                 key: "test-key".into(),
                 agent: ureq::AgentBuilder::new().build(),
                 version: Mutex::new(None),
+                login_keep_alive: LOGIN_KEEP_ALIVE,
             });
             let (retry_seen, retry_received) = mpsc::channel();
             let (reply, released) = mpsc::channel();
@@ -847,6 +885,7 @@ mod tests {
                 .redirects(0)
                 .build(),
             version: Mutex::new(None),
+            login_keep_alive: LOGIN_KEEP_ALIVE,
         }
     }
 
@@ -1032,6 +1071,86 @@ mod tests {
     }
 
     #[test]
+    fn configuration_keep_alives_require_matching_replies_and_never_renew_login() {
+        enum Reply {
+            Echo,
+            Silent,
+            WrongId,
+            PrematureFinish,
+        }
+        for reply in [
+            Reply::Echo,
+            Reply::Silent,
+            Reply::WrongId,
+            Reply::PrematureFinish,
+        ] {
+            let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut auth = fixture_auth(&backend);
+            auth.login_keep_alive = Duration::from_millis(200);
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    backend.set_nonblocking(true).unwrap();
+                    let (mut stream, request) =
+                        service_request(&backend, Instant::now() + Duration::from_secs(8));
+                    assert_eq!(request["action"], "begin");
+                    service_reply(
+                        &mut stream,
+                        serde_json::json!({"status":"login", "uuid":request["uuid"]}),
+                    );
+                });
+                let (lan, mut client) = connect(auth, None, Duration::from_millis(950));
+                let (id, raw) = client.recv().unwrap();
+                assert!(matches!(
+                    cfg::Clientbound::decode(id, &raw).unwrap(),
+                    cfg::Clientbound::ShowDialog(_)
+                ));
+                let mut pings = 0;
+                loop {
+                    let (id, raw) = match client.recv() {
+                        Ok(packet) => packet,
+                        // The configuration watchdog may close the socket
+                        // before the server can send its timeout message.
+                        Err(e) if matches!(reply, Reply::Echo) && !e.is_timed_out() => break,
+                        Err(e) => panic!("waiting for keep-alive or disconnect: {e}"),
+                    };
+                    match cfg::Clientbound::decode(id, &raw).unwrap() {
+                        cfg::Clientbound::KeepAlive(ping) => {
+                            pings += 1;
+                            assert!(pings <= 4, "login deadline was renewed");
+                            let packet = match reply {
+                                Reply::Echo => cfg::Serverbound::KeepAlive(ping),
+                                Reply::Silent => continue,
+                                Reply::WrongId => {
+                                    cfg::Serverbound::KeepAlive(cfg::KeepAlive { id: ping.id + 1 })
+                                }
+                                Reply::PrematureFinish => {
+                                    cfg::Serverbound::FinishConfiguration(Empty)
+                                }
+                            };
+                            client.send(&packet.encode()).unwrap();
+                        }
+                        cfg::Clientbound::Disconnect(d) => {
+                            let expected = match reply {
+                                Reply::Echo | Reply::Silent => TIMEOUT,
+                                Reply::WrongId | Reply::PrematureFinish => RETRY,
+                            };
+                            assert_eq!(d.reason, expected.tag());
+                            break;
+                        }
+                        _ => panic!("unexpected configuration data before login"),
+                    }
+                }
+                match reply {
+                    Reply::Echo => assert!(pings >= 2),
+                    _ => assert_eq!(pings, 1),
+                }
+                assert_eq!(lan.shared.online(), 0);
+                assert!(lan.poll().is_empty());
+            });
+        }
+    }
+
+    #[test]
     fn malformed_or_substituted_registration_id_is_not_accepted() {
         let backend = TcpListener::bind("127.0.0.1:0").unwrap();
         let auth = fixture_auth(&backend);
@@ -1061,7 +1180,8 @@ mod tests {
     #[test]
     fn offline_player_stays_out_of_the_world_until_register_then_login() {
         let backend = TcpListener::bind("127.0.0.1:0").unwrap();
-        let auth = fixture_auth(&backend);
+        let mut auth = fixture_auth(&backend);
+        auth.login_keep_alive = Duration::from_millis(300);
         std::thread::scope(|scope| {
             scope.spawn(move || {
                 backend.set_nonblocking(true).unwrap();
@@ -1101,9 +1221,14 @@ mod tests {
                 }
             });
             let (lan, mut client) = connect(auth, None, LOGIN_LIMIT);
-            let read = |client: &mut Connection| {
+            let read = |client: &mut Connection| loop {
                 let (id, raw) = client.recv().unwrap();
-                cfg::Clientbound::decode(id, &raw).unwrap()
+                match cfg::Clientbound::decode(id, &raw).unwrap() {
+                    cfg::Clientbound::KeepAlive(ping) => client
+                        .send(&cfg::Serverbound::KeepAlive(ping).encode())
+                        .unwrap(),
+                    packet => break packet,
+                }
             };
             for (password, expected_title, expected_message) in [
                 (
@@ -1157,6 +1282,22 @@ mod tests {
                 );
                 assert_eq!(lan.shared.online(), 0);
                 assert!(lan.poll().is_empty());
+                if matches!(
+                    expected_message,
+                    "pigeonauth.password_format" | "pigeonauth.registered"
+                ) {
+                    // The player pauses to enter a password. The ping is
+                    // neither a login attempt nor a deferred mod packet.
+                    let (id, raw) = client.recv().unwrap();
+                    let cfg::Clientbound::KeepAlive(ping) =
+                        cfg::Clientbound::decode(id, &raw).unwrap()
+                    else {
+                        panic!("expected a keep-alive while waiting for input")
+                    };
+                    client
+                        .send(&cfg::Serverbound::KeepAlive(ping).encode())
+                        .unwrap();
+                }
                 client
                     .send(
                         &cfg::Serverbound::CustomClickAction(cfg::CustomClickAction {

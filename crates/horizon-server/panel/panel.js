@@ -206,7 +206,7 @@ const PAGES = {
   overview: ["Overview", "How the server is doing right now."],
   players: ["Players", "Who is online, who may join and who is banned."],
   console: ["Console", "The server's log as it happens. Commands run as if typed in the server's console."],
-  plugins: ["Plugins", "Packages loaded by the running game and actions set up on this server."],
+  plugins: ["Plugins", "Loaded packages, connected services and actions set up on this server."],
   backups: ["Backups", "Zips of the world and the settings in backups/. Restoring keeps the current world as a backup."],
   reports: ["Crash reports", "The game writes one each time it stops unexpectedly."],
 };
@@ -583,7 +583,9 @@ async function refreshPlugins() {
           h("b", {}, card ? card.title : id),
           card && h("small", {}, card.description ? `${id} · ${card.description}` : id),
         ),
-        version && h("span", { class: "row-side" }, version),
+        id === "pigeonauth"
+          ? h("span", { class: "row-side" }, version ? `Service · ${version}` : "Service status unavailable")
+          : version && h("span", { class: "row-side" }, version),
         card && card.actions.length > 0 && h("span", { class: "row-actions" },
           card.actions.map((action) => button(action.label, () => pluginAction(id, card.title, action), { kind: "ghost" })),
         ),

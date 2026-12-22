@@ -810,7 +810,10 @@ service manager's job). Whitelist and bans go through the console for now.
 **Updates:** when a newer release is out, the panel says so with an Update button, which runs the same
 path as `horizon-server update` (section 7) and then shows how it went.
 
-**Plugins.** This page lists the running engine's loaded packages. To add buttons for a package, place
+**Plugins.** This page lists the running engine's loaded packages.
+On a mixed-login server it also shows the PigeonAuth service version from the engine's most recent
+local status check. Until a check succeeds, or if the service stops responding, the page reports
+that the service status is unavailable. The PigeonAuth card is read-only. To add buttons for a package, place
 an operator-reviewed `panel-plugins/<id>.toml` in the server folder. For example, `panel-plugins/slimefun.toml`
 can contain the following card.
 

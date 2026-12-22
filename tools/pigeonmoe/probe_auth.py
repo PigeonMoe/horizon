@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix="hz-auth-check-") as scratch:
             if not select.select([child.stderr], [], [], 15)[0]:
                 raise RuntimeError("sidecar startup timed out")
             match = re.fullmatch(
-                r"PigeonAuth 0\.1\.4 listening on 127\.0\.0\.1:(\d+)", child.stderr.readline().strip()
+                r"PigeonAuth 0\.1\.5 listening on 127\.0\.0\.1:(\d+)", child.stderr.readline().strip()
             )
             assert match, "sidecar startup or version mismatch"
             port = int(match[1])
@@ -97,7 +97,7 @@ with tempfile.TemporaryDirectory(prefix="hz-auth-check-") as scratch:
 
     with running() as send:
         send(secret="invalid")
-        assert send() == "0.1.4"
+        assert send() == "0.1.5"
         assert send("observe") == "prompt"
         assert send("set", passwd=password) == "ready"
         assert send("set", passwd=password) == "ready"
@@ -114,4 +114,4 @@ with tempfile.TemporaryDirectory(prefix="hz-auth-check-") as scratch:
             assert [r[1] for r in c.execute("PRAGMA table_info(" + table + ")")] == cols
         assert db.stat().st_mode & 0o077 == 0
     assert password.encode() not in db.read_bytes()
-    print("PigeonAuth 0.1.4 OK: private status, observe, set, retry, reject overwrite, restart, SQLite check")
+    print("PigeonAuth 0.1.5 OK: private status, observe, set, retry, reject overwrite, restart, SQLite check")

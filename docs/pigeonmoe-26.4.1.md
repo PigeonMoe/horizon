@@ -10,7 +10,7 @@ PigeonMoe 的 `Horizon` 分支 基于 [Horizon 26.4.1](https://github.com/horizo
 | Slimefun | `76ae29ad8` | `0.1.0-dev.33` | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
 | PurtmarsArea | `7bd2be0` | `2.1.1-horizon.32` | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
 
-[PigeonAuth 与面板 HTTPS](pigeonauth.md) 已接入服务端。认证进程采用 `PigeonMoe/PigeonAuth` 的 `2481798`（0.1.4），独立保存账号。HTTPS 由同机反向代理终止，面板只监听回环地址。未配置时沿用普通正版入口和私有面板。下文的两个游戏插件均不负责登录鉴权。
+[PigeonAuth 与面板 HTTPS](pigeonauth.md) 已接入服务端。认证进程采用 `PigeonMoe/PigeonAuth` 的 `5147389`（0.1.5），独立保存账号。HTTPS 由同机反向代理终止，面板只监听回环地址。未配置时沿用普通正版入口和私有面板。下文的两个游戏插件均不负责登录鉴权。
 
 两者均仅在服务端安装。客户端协议兼容性要单独确认。Horizon 的加载器支持原生模组与 WebAssembly 包，不能直接运行 Bukkit、Spigot 或 Paper 插件 JAR。
 
@@ -63,7 +63,7 @@ python3 tools/pigeonmoe_bundle.py --sdk "$WORK/server-sdk" \
 
 ## 打包独立认证服务
 
-在同一主机取得与目标架构一致的 PigeonAuth 0.1.4 源码。将 `PIGEONAUTH` 设置为本地 PigeonAuth 仓库的绝对路径。下面的命令生成新的候选目录，面板只监听本机，游戏端口 25567、面板端口 18133。不会读取现网密钥、下载游戏或改动其他实例。
+在同一主机取得与目标架构一致的 PigeonAuth 0.1.5 源码。将 `PIGEONAUTH` 设置为本地 PigeonAuth 仓库的绝对路径。下面的命令生成新的候选目录，面板只监听本机，游戏端口 25567、面板端口 18133。不会读取现网密钥、下载游戏或改动其他实例。
 
 ```sh
 cd "$HORIZON"

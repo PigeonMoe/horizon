@@ -43,6 +43,7 @@ fn check_commands(host: &mut mod_api::testing::FakeHost) {
         for (subcommand, level) in [
             ("guide", 0),
             ("status", 0),
+            ("versions", 0),
             ("recipe <item:text>", 0),
             ("storage", 2),
         ] {
@@ -247,6 +248,7 @@ fn main() {
                 assert!(mod_api::__private::listened(hook), "missing {name}");
             }
             let mut host = mod_api::testing::FakeHost::new();
+            let package = inventory.iter().find(|p| p.id() == "slimefun").unwrap();
             check_commands(&mut host);
             let owner = 0x8c0e7dd0005e48a59d4928afb237bc91_u128;
             let id = mod_api::Identifier::parse("slimefun:profile").unwrap();
@@ -279,7 +281,7 @@ fn main() {
             payload.extend_from_slice(&Sha256::digest(&payload));
             // The committed empty baseline must yield to the player's live research.
             // Reuse the same player, inventory and saved research produced by the guest commands.
-            let mut host = slimefun_player::check(owner);
+            let mut host = slimefun_player::check(owner, package.version());
             host.transfer_profiles
                 .insert((owner, id.clone()), (41, payload.clone()));
             let player = host.players.get_mut(owner).unwrap();

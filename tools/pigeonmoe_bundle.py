@@ -242,8 +242,8 @@ def services(args: argparse.Namespace, output: Path, build: str) -> dict:
     card = "panel-plugins/pigeonauth.toml"
     auth = dict(sdk.tracked_blobs(args.pigeonauth, revision, ("Cargo.toml", card)))
     package = tomllib.loads(auth["Cargo.toml"].decode())["package"]
-    if (package["name"], package["version"]) != ("pigeon-auth", "0.1.4"):
-        raise ValueError("Expected the PigeonAuth 0.1.4 checkout used to build --pigeonauth-bin")
+    if (package["name"], package["version"]) != ("pigeon-auth", "0.1.5"):
+        raise ValueError("Expected the PigeonAuth 0.1.5 checkout used to build --pigeonauth-bin")
     panel = tomllib.loads(auth[card].decode())
     if panel.get("title") != "PigeonAuth" or panel.get("actions"):
         raise ValueError("Expected a read-only PigeonAuth panel card")

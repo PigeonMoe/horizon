@@ -798,8 +798,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("panel-browser-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
+        // The browser test supplies an isolated control endpoint and reviewed TOML cards.
+        let port: u16 = std::env::var("HORIZON_TEST_PANEL_CONTROL")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let endpoint = horizon_server_launch::control_path(&dir);
+        std::fs::create_dir_all(endpoint.parent().unwrap()).unwrap();
+        std::fs::write(
+            endpoint,
+            serde_json::json!({"port":port,"token":"panel-test"}).to_string(),
+        )
+        .unwrap();
+        let cards = dir.join("panel-plugins");
+        std::fs::create_dir(&cards).unwrap();
+        for name in ["slimefun.toml", "purtmarsarea.toml", "pigeonauth.toml"] {
+            std::fs::copy(name, cards.join(name)).unwrap();
+        }
         let private = Shared::with_install(&dir, None);
         let public = Shared::with_install(&dir, None);
+        public.set_phase(api::Phase::Running);
         let address = "127.0.0.1:0".parse().unwrap();
         let key = api::random_token();
         start(private.clone(), address, None).unwrap();

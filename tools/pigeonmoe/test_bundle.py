@@ -144,7 +144,7 @@ class ServerBundle(unittest.TestCase):
 
         def inputs(root, commit, paths):
             if root == repo:
-                return {"Cargo.toml": b'[package]\nname="pigeon-auth"\nversion="0.1.4"\n',
+                return {"Cargo.toml": b'[package]\nname="pigeon-auth"\nversion="0.1.5"\n',
                         card: b'title = "PigeonAuth"'}.items()
             self.assertEqual(commit, self.build)
             return [(s, b"test") for s in (*paths, "crates/horizon-prepare/src/exporters.rs",
@@ -155,6 +155,7 @@ class ServerBundle(unittest.TestCase):
             calls, proof = self.stage()
         self.assertEqual(calls, ["--slimefun-only"])
         self.assertEqual(proof["enabled_by_default"], ["slimefun"])
+        self.assertEqual(proof["pigeonauth"]["version"], "0.1.5")
         self.assertFalse(proof["pigeonauth"]["configured_by_default"])
         self.assertEqual(proof["panel"]["mode"], "private")
         self.assertTrue((self.output / "instance" / card).is_file())

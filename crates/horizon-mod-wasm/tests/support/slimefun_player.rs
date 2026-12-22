@@ -38,6 +38,12 @@ impl PlayersClientBackend for PlayerHost {}
 impl PlayersClientBackendMut for PlayerHost {}
 
 impl ConfigHost for PlayerHost {
+    fn horizon_version(&self) -> &'static str {
+        "test-engine"
+    }
+    fn game_version(&self) -> &'static str {
+        "26.4.1"
+    }
     fn dimension(&self) -> &'static str {
         "minecraft:overworld"
     }
@@ -163,7 +169,36 @@ impl ModStateServerHost for PlayerHost {
     }
 }
 
-pub(super) fn check(owner: u128) -> FakeHost {
+fn check_versions(host: &mut PlayerHost, version: &str) {
+    // The panel uses an owner console. Check that the guest reports the version
+    // of the installed package and that a low-level source gets no inventory.
+    let versions = CommandInvocation::new(
+        vec!["slimefun".into(), "versions".into()],
+        Vec::new(),
+        DimensionKey::OVERWORLD,
+        [0.0; 3],
+    );
+    for permission in [PermissionLevel::All, PermissionLevel::Owners] {
+        let console = CommandSource::Console { permission };
+        let mut ran = false;
+        mod_api::dispatch_run_mod_command(host, &console, &versions, &mut ran);
+        assert!(ran);
+        assert_eq!(host.game.commands.feedback.len(), 1);
+        let line = host.game.commands.feedback.pop().unwrap().plain();
+        if permission == PermissionLevel::Owners {
+            assert!(line.contains(&format!("远古工艺 {version}\n")), "{line}");
+            assert!(
+                line.contains("Horizon test-engine · Minecraft 26.4.1"),
+                "{line}"
+            );
+        } else {
+            assert_eq!(line, "你没有权限使用此命令。");
+        }
+    }
+    println!("Slimefun panel version {version} matches the installed package");
+}
+
+pub(super) fn check(owner: u128, version: &str) -> FakeHost {
     let mut host = PlayerHost {
         game: FakeHost::new(),
         level: 2,
@@ -171,6 +206,7 @@ pub(super) fn check(owner: u128) -> FakeHost {
         guide_allowed: true,
         paid_unlocks: vec![],
     };
+    check_versions(&mut host, version);
     let item = Identifier::parse("minecraft:enchanted_book").unwrap();
     host.game.registries.resolve_items([item.clone()]).unwrap();
     host.game.join(owner, 21);
