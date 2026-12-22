@@ -59,7 +59,21 @@ impl Game<'_> {
         } else if !self.current_player_teleport_allowed(to, "ender_pearl") {
             return;
         }
-        if let (Some(conn), Some(owner)) = (self.lan_acting, away) {
+        self.finish_player_pearl(to, damage, away.unwrap_or(self.dim), self.dim);
+    }
+
+    /// The source already approved this landing. A region hand-off must not ask a
+    /// second time, or report the pearl as a command teleport.
+    pub(in crate::game) fn finish_player_pearl(
+        &mut self,
+        to: Vec3,
+        damage: f32,
+        source: Dim,
+        destination: Dim,
+    ) {
+        if let Some(conn) = self.lan_acting
+            && source != destination
+        {
             // Into the pearl's level: a new body there, out of its vehicle and
             // with no fall distance or motion (`run_level_teleports`); the
             // rotation is the player's own (`Relative.ROTATION`). The owner
@@ -67,8 +81,8 @@ impl Game<'_> {
             // teleport returns, once they are in the pearl's level.
             self.level_teleports.push(LevelTeleport {
                 conn,
-                dim: self.dim,
-                from: Some(owner),
+                dim: destination,
+                from: Some(source),
                 at: [to.x, to.y, to.z],
                 rotation: None,
                 vehicle: None,

@@ -5043,6 +5043,7 @@ pub(super) mod tests {
                     position: [4800.5, 70.0, 5.5],
                     rotation: Some([90.0, 10.0]),
                     keep_motion: false,
+                    pearl_damage: None,
                 };
                 // Load a custom icon before the handoff; the new owner must keep its
                 // style when the player edits just the colour in their own turn.
@@ -5828,6 +5829,7 @@ pub(super) mod tests {
                         position: [4805.0, 64.0, 5.0],
                         rotation: None,
                         keep_motion: false,
+                        pearl_damage: None,
                     },
                 );
 
@@ -7136,6 +7138,7 @@ pub(super) mod tests {
                         position: [4805.5, 64.0, 5.5],
                         rotation: None,
                         keep_motion: false,
+                        pearl_damage: None,
                     },
                 );
 

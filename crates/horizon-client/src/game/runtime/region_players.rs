@@ -122,6 +122,7 @@ impl Game<'_> {
             position,
             rotation: Some(rotation),
             keep_motion: false,
+            pearl_damage: None,
         };
         self.regions.tasks.transfer_player(owner.id, kit, arrival);
         self.regions.prof.joined_into_region();
@@ -183,6 +184,7 @@ impl Game<'_> {
                 position: place.position,
                 rotation: Some(place.rotation),
                 keep_motion: false,
+                pearl_damage: None,
             },
         );
         true

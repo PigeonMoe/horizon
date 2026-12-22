@@ -47,6 +47,7 @@ impl Game<'_> {
                         position,
                         rotation: None,
                         keep_motion: false,
+                        pearl_damage: None,
                     },
                     trip: None,
                     respawn: true,

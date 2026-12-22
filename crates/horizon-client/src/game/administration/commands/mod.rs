@@ -2057,6 +2057,7 @@ impl Game<'_> {
                                 position: pos,
                                 rotation,
                                 keep_motion: false,
+                                pearl_damage: None,
                             },
                         );
                     },
@@ -2297,6 +2298,7 @@ impl Game<'_> {
                         position,
                         rotation,
                         keep_motion: false,
+                        pearl_damage: None,
                     },
                 );
             },

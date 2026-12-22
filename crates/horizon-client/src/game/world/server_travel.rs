@@ -1787,6 +1787,7 @@ impl Game<'_> {
                         position: at,
                         rotation: None,
                         keep_motion: true,
+                        pearl_damage: None,
                     },
                 );
                 return;
@@ -2424,6 +2425,7 @@ impl Game<'_> {
                             position: t.at,
                             rotation: t.rotation,
                             keep_motion: false,
+                            pearl_damage: t.from.map(|_| t.hurt.map_or(0.0, |(_, amount)| amount)),
                         },
                     );
                     self.regions.tasks.entity(
@@ -2485,6 +2487,7 @@ impl Game<'_> {
                         position: t.at,
                         rotation: t.rotation,
                         keep_motion: false,
+                        pearl_damage: t.from.map(|_| t.hurt.map_or(0.0, |(_, amount)| amount)),
                     },
                 );
                 continue;

@@ -23,6 +23,9 @@ use horizon_core::{
 use mod_api::{HurtSource, PlayerRef};
 use std::ops::Range;
 
+/// The hit resolved in the pearl's region, before its owner's turn in another region.
+pub(super) type PearlHit = (Option<u32>, [i32; 3], [i32; 3], [f64; 3]);
+
 #[cfg(test)]
 #[path = "native_projectiles/impact_probe.rs"]
 pub(in crate::game) mod impact_probe;
@@ -567,15 +570,26 @@ impl Game<'_> {
         pearl: u32,
         from: Vec3,
         to: Vec3,
-        mut damage: f32,
+        damage: f32,
         hit: Hit,
+    ) -> ([f64; 3], f32, bool) {
+        if !mod_api::__private::listened(mod_api::HookId::EnderPearlTeleport) {
+            return ([to.x, to.y, to.z], damage, false);
+        }
+        self.resolved_pearl_teleport(owner, pearl, from, to, damage, self.pearl_hit(hit))
+    }
+
+    pub(in crate::game) fn resolved_pearl_teleport(
+        &mut self,
+        owner: mod_api::EntityRef,
+        pearl: u32,
+        from: Vec3,
+        to: Vec3,
+        mut damage: f32,
+        (hit_entity, hit_block, hit_face, hit_at): PearlHit,
     ) -> ([f64; 3], f32, bool) {
         let mut target = [to.x, to.y, to.z];
         let mut cancel = false;
-        if !mod_api::__private::listened(mod_api::HookId::EnderPearlTeleport) {
-            return (target, damage, cancel);
-        }
-        let (hit_entity, hit_block, hit_face, hit_at) = self.pearl_hit(hit);
         self.native_ender_pearl_teleport(mod_api::__private::EnderPearlTeleportCall {
             owner,
             pearl,
@@ -594,7 +608,7 @@ impl Game<'_> {
     /// What a pearl hit (`getHitResult`), as `ender_pearl_teleport` tells it:
     /// `(hit_entity, hit_block, hit_face, hit_at)`. An entity's block is the
     /// cell of the hit point and its face `[0, 0, 0]`; a dragon part is the dragon.
-    fn pearl_hit(&self, hit: Hit) -> (Option<u32>, [i32; 3], [i32; 3], [f64; 3]) {
+    pub(in crate::game) fn pearl_hit(&self, hit: Hit) -> PearlHit {
         match hit {
             Hit::Block { pos, at, face } => (None, pos, face, [at.x, at.y, at.z]),
             Hit::Entity { who, at } => {

@@ -282,7 +282,8 @@ fn a_pearl_that_lands_in_another_region_takes_its_thrower_there() {
             let mut b = born.game;
             // Player 12, in A, threw a pearl that landed in B's ground.
             let to = Vec3::new(FAR + 3.5, 66.0, 4.5);
-            b.send_far_pearl(12, to);
+            let hit = b.pearl_hit(horizon_client::projectiles::Hit::None);
+            b.send_far_pearl(12, to, 91, hit);
             a.run_region_tasks();
             // A handed the player to B, which owns the place (the fixture's players take no damage).
             assert_eq!(guest_conns(a), Vec::<u32>::new());
@@ -290,6 +291,251 @@ fn a_pearl_that_lands_in_another_region_takes_its_thrower_there() {
             assert_eq!(guest_conns(&b), [12, 13]);
             let g = b.lan.as_ref().unwrap().hub.guest(12).unwrap();
             assert_eq!(g.position, [to.x, to.y, to.z]);
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_far_pearl_checks_the_throwers_current_boots_at_the_destination() {
+    use crate::game::native_sound_refs::tests::guest;
+    use horizon_client::items::ItemStack;
+    use horizon_core::nbt::Tag;
+    use mod_api::{Flow, Hooks, ModEntry, PlayerFootwearReactionEvent};
+    use std::sync::{Arc, Mutex};
+
+    struct Boots(Arc<Mutex<Vec<u128>>>);
+
+    #[mod_api::__subscriptions]
+    impl Hooks for Boots {
+        fn player_footwear_reaction(
+            &self,
+            _: &dyn mod_api::LoopContext,
+            event: &mut PlayerFootwearReactionEvent<'_>,
+        ) -> Flow {
+            assert_eq!(event.action, "ender_pearl_damage");
+            assert_eq!(event.actor.1, mod_api::GameMode::Survival);
+            assert_eq!(
+                event.boots.item(),
+                mod_api::__private::item_key("minecraft:leather_boots").unwrap()
+            );
+            self.0.lock().unwrap().push(event.actor.0);
+            if event
+                .persisted
+                .and_then(|data| data.get(&"probe:unlocked".into()))
+                == Some(&mod_api::Tag::Byte(1))
+            {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            }
+        }
+    }
+
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mods: mod_api::Mods = vec![ModEntry::new(
+            "far-pearl-boots",
+            Box::new(Boots(Arc::clone(&calls))),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            crate::entry::install_client_hooks();
+            region_of_two_far_players(|a, spare, _shared, spares| {
+                spares.give(spare);
+                let mut b = a.region_topology().born.into_iter().next().unwrap().game;
+                let hub = &mut a.lan.as_mut().unwrap().hub;
+                // All three can take damage. Only 114 has both the gear and the unlock.
+                let to = Vec3::new(FAR + 3.5, 66.0, 4.5);
+                for (conn, uuid, boots, unlocked) in [
+                    (12, 12, false, true),
+                    (14, 114, true, true),
+                    (15, 115, true, false),
+                ] {
+                    if conn != 12 {
+                        hub.guests.push(guest(conn, uuid, [3.0, 64.0, 5.0]).0);
+                    }
+                    hub.update_guest(conn, |g| {
+                        g.loaded = true;
+                        g.load_timeout = 0;
+                        if boots {
+                            g.armor[3] = Some(ItemStack::new("minecraft:leather_boots", 1));
+                        }
+                        if unlocked {
+                            g.saved = Some(Tag::compound([(
+                                "NeoForgeData",
+                                Tag::compound([(
+                                    "PlayerPersisted",
+                                    Tag::compound([("probe:unlocked", Tag::Byte(1))]),
+                                )]),
+                            )]));
+                        }
+                    })
+                    .unwrap();
+                    let hit = b.pearl_hit(horizon_client::projectiles::Hit::None);
+                    b.send_far_pearl(uuid, to, conn + 100, hit);
+                }
+                a.run_region_tasks();
+                assert!(guest_conns(a).is_empty());
+                assert!(calls.lock().unwrap().is_empty());
+                b.run_region_tasks();
+                assert_eq!(guest_conns(&b), [12, 13, 14, 15]);
+                for (conn, expected) in [(12, 15.0), (14, 20.0), (15, 15.0)] {
+                    let g = b.lan.as_ref().unwrap().hub.guest(conn).unwrap();
+                    assert_eq!(g.position, [to.x, to.y, to.z]);
+                    assert_eq!(g.health, expected, "thrower {conn}");
+                }
+                let mut calls = calls.lock().unwrap();
+                calls.sort_unstable();
+                assert_eq!(&*calls, &[114, 115]);
+            });
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_far_pearl_routes_only_the_authorized_target_and_hurts_after_arrival() {
+    use horizon_client::projectiles::{Hit, Projectile, ProjectileKind};
+    use mod_api::{
+        EnderPearlTeleportEvent, Flow, Hooks, ModEntry, PlayerPositionCommittedEvent,
+        PlayerTeleportCauseEvent, PlayerTeleportPreEvent, ServerHost,
+    };
+    use std::sync::{Arc, Mutex};
+
+    const FROM: [f64; 3] = [3.0, 64.0, 5.0];
+    const MOVED: [f64; 3] = [5.0, 68.0, 4.0];
+    const LANDING: [f64; 3] = [FAR + 7.5, 70.0, 6.5];
+    const BLOCKED: [f64; 3] = [FAR + 8.5, 70.0, 6.5];
+
+    struct Pearl(Arc<Mutex<Vec<&'static str>>>);
+    #[mod_api::__subscriptions]
+    impl Hooks for Pearl {
+        fn ender_pearl_teleport(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut EnderPearlTeleportEvent<'_>,
+        ) -> Flow {
+            let player = host.players().acting_player().unwrap();
+            assert_eq!(player.uuid(), 12);
+            assert_eq!(event.owner, player.entity());
+            assert_eq!(event.owner.position(host), Some(event.from));
+            assert_eq!(*event.target, [FAR + 3.5, 66.0, 4.5]);
+            assert_eq!(event.damage, 5.0);
+            assert_eq!(event.hit_entity, None);
+            assert_eq!(event.hit_block, [4803, 64, 4]);
+            assert_eq!(event.hit_face, [0, 1, 0]);
+            assert_eq!(event.hit_at, [FAR + 3.5, 65.0, 4.5]);
+            self.0.lock().unwrap().push("pearl");
+            match event.pearl {
+                91 => return Flow::Cancel,
+                92 => *event.target = BLOCKED,
+                93 => assert!(event.owner.teleport_to(host, MOVED, None)),
+                94 => {
+                    assert_eq!(event.from, MOVED);
+                    *event.target = LANDING;
+                    event.damage = 2.0;
+                }
+                _ => unreachable!(),
+            }
+            Flow::Continue
+        }
+
+        fn player_teleport_pre(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut PlayerTeleportPreEvent<'_>,
+        ) -> Flow {
+            assert_eq!((event.cause, event.player), ("ender_pearl", 12));
+            self.0.lock().unwrap().push("pre");
+            if event.to == BLOCKED {
+                assert_eq!(event.from, FROM);
+                Flow::Cancel
+            } else {
+                assert_eq!((event.from, event.to), (MOVED, LANDING));
+                Flow::Continue
+            }
+        }
+
+        fn player_position_committed(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut PlayerPositionCommittedEvent<'_>,
+        ) {
+            if event.to != MOVED {
+                assert_eq!((event.from, event.to), (MOVED, LANDING));
+                assert_eq!(
+                    host.player(event.player).unwrap().entity().position(host),
+                    Some(LANDING)
+                );
+                self.0.lock().unwrap().push("committed");
+            }
+        }
+
+        fn player_teleport_cause(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut PlayerTeleportCauseEvent<'_>,
+        ) {
+            if event.to != MOVED {
+                assert_eq!((event.cause, event.player), ("ender_pearl", 12));
+                assert_eq!((event.from, event.to), (MOVED, LANDING));
+                let owner = host.player(event.player).unwrap().entity();
+                assert_eq!(owner.position(host), Some(LANDING));
+                assert_eq!(host.living(owner).unwrap().health(host), Some(20.0));
+                self.0.lock().unwrap().push("cause");
+            }
+        }
+    }
+
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mods: mod_api::Mods =
+            vec![ModEntry::new("pearl-trip", Box::new(Pearl(calls.clone())))].into();
+        mod_platform::testing::with_mods(mods, || {
+            region_of_two_far_players(|a, spare, _shared, spares| {
+                spares.give(spare);
+                let mut b = a.region_topology().born.into_iter().next().unwrap().game;
+                let hub = &mut a.lan.as_mut().unwrap().hub;
+                hub.update_guest(12, |g| {
+                    g.loaded = true;
+                    g.load_timeout = 0;
+                })
+                .unwrap();
+                hub.publish_roster();
+                let at = Vec3::new(FAR + 3.5, 65.0, 4.5);
+                for (id, expected) in [
+                    (91, &["pearl"][..]),
+                    (92, &["pearl", "pre"]),
+                    (93, &["pearl"]),
+                    (94, &["pearl", "pre"]),
+                ] {
+                    let mut p = Projectile::new(ProjectileKind::EnderPearl, at, Some(Who::Player));
+                    p.id = id;
+                    p.guest = Some(12);
+                    p.previous = Vec3::new(FAR + 3.5, 66.0, 4.5);
+                    let hit = Hit::Block {
+                        pos: [4803, 64, 4],
+                        at,
+                        face: [0, 1, 0],
+                    };
+                    b.guest_projectile_hit(12, &mut p, hit).unwrap();
+                    a.run_region_tasks();
+                    assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected);
+                    if id != 94 {
+                        let g = a.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                        assert_eq!(g.position, if id == 93 { MOVED } else { FROM });
+                        assert_eq!(g.health, 20.0);
+                    }
+                }
+                assert!(guest_conns(a).is_empty());
+                b.run_region_tasks();
+                b.flush_teleport_notes();
+                assert_eq!(&*calls.lock().unwrap(), &["committed", "cause"]);
+                let g = b.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                assert_eq!(g.position, LANDING);
+                assert_eq!(g.health, 18.0);
+            });
         });
     });
 }

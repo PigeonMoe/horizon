@@ -7,7 +7,7 @@ PigeonMoe 的 `Horizon` 分支 基于 [Horizon 26.4.1](https://github.com/horizo
 | 项目 | 旧版对照 | 26.4.1 候选版 | 部署方式 |
 | --- | --- | --- | --- |
 | Horizon | `50888ff47` | 以插件锁定的本分支提交为准 | 使用同一次构建的服务端程序和动态库 |
-| Slimefun | `76ae29ad8` | `0.1.0-dev.56` | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
+| Slimefun | `76ae29ad8` | `0.1.0-dev.57` | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
 | PurtmarsArea | `7bd2be0` | `2.1.1-horizon.33` | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
 
 [PigeonAuth 与面板 HTTPS](pigeonauth.md) 已接入服务端。认证进程采用 `PigeonMoe/PigeonAuth` 的 `5147389`（0.1.5），独立保存账号。HTTPS 由同机反向代理终止，面板只监听回环地址。未配置时沿用普通正版入口和私有面板。下文的两个游戏插件均不负责登录鉴权。
@@ -24,9 +24,15 @@ PigeonMoe 的 `Horizon` 分支 基于 [Horizon 26.4.1](https://github.com/horizo
 - 档案同步。按来源处理 26.2、26.3 和 26.4.1 快照，接入玩家档案采集、预告校验、暂存、交接确认和断线恢复。只保留 Horizon 原生跨服交接和离线数据转换，移除旧服外部 SQL 同步通道。
 - 管理。面板按加载状态与 `panel-plugins/*.toml` 显示允许的固定操作，见[服务端文档](server.md)。控制台和 RCON 的所有者执行已解析的管理员模组命令时，默认 WASM 预算为 500 毫秒。普通命令和事件默认 100 毫秒，嵌套调用沿用外层剩余预算。
 
-### 菜单丢弃与升级
+### 跨区珍珠传送与升级
 
-Slimefun dev.56 需要本次更新的 Horizon 服务端。请一起替换引擎程序、动态库、标准库和插件包，保留实例配置、玩家与世界数据。旧版引擎仍能识别插件的 API 版本，但缺少手动丢弃的领地检查与实体生成否决保护。
+Slimefun dev.57 请配套升级 Horizon 26.4.1 的引擎程序、动态库、标准库和插件包，保留实例配置、玩家与世界数据。旧版服务端可能在跨区传送前就扣血，并漏掉领地和末影靴的检查。
+
+珍珠落到其他区域时，持有投掷者的区域先派发 `ender_pearl_teleport`，允许调整落点、伤害或取消传送。引擎按最终位置检查 `player_teleport_pre`。取消后不移交玩家，也不扣血。获准后在落地时发出 `ender_pearl` 传送原因，随后按 `ender_pearl_damage` 检查脚部装备。免伤保留传送结果。
+
+### 菜单丢弃
+
+从 dev.56 开始，手动丢弃会检查领地权限和实体生成许可。
 
 实物槽由插件判断是否允许 Q 或 Ctrl+Q。插件在最外层事务内从实际库存精确取出物品，再调用 `player.drop_stack(host, stack, true)`。收到拒绝时应中止整个事务。即使有监听器请求返还，也不要额外补发物品。引擎在菜单写入校验后询问掉落物能否加入世界，否决时回滚原槽。需要更新显示或持久化缓存的插件应在事务关闭后重读库存。
 

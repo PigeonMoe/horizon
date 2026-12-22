@@ -1550,17 +1550,31 @@ impl Game<'_> {
     }
 
     /// `ThrownEnderpearl.onHit` for a thrower another game holds: their game takes them to `to` in this level.
-    pub(super) fn send_far_pearl(&mut self, uuid: u128, to: horizon_core::geometry::Vec3) {
+    pub(super) fn send_far_pearl(
+        &mut self,
+        uuid: u128,
+        to: Vec3,
+        pearl: u32,
+        hit: super::native_projectiles::PearlHit,
+    ) {
         let dim = self.dim;
-        self.regions
-            .tasks
-            .entity(uuid, move |w| w.take_far_pearl(uuid, dim, to), None);
+        self.regions.tasks.entity(
+            uuid,
+            move |w| w.take_far_pearl(uuid, dim, to, pearl, hit),
+            None,
+        );
     }
 
-    /// The pearl of the player `uuid` this game holds landed at `to` in level `dim`, in another game: as
-    /// `ThrownEnderpearl.onHit` does for an owner it can take, 5% an endermite where they stood (when monsters
-    /// spawn), 5 damage, and the teleport, handed on when `to` is another game's ground.
-    fn take_far_pearl(&mut self, uuid: u128, dim: Dim, to: horizon_core::geometry::Vec3) {
+    /// Only the owner's region can run the mutable pearl and permission hooks.
+    /// Route their final target and leave damage to the actual landing.
+    fn take_far_pearl(
+        &mut self,
+        uuid: u128,
+        dim: Dim,
+        to: Vec3,
+        pearl: u32,
+        hit: super::native_projectiles::PearlHit,
+    ) {
         use horizon_core::random::RandomSource;
         let Some(conn) = self
             .lan
@@ -1570,17 +1584,55 @@ impl Game<'_> {
         else {
             return;
         };
-        let taken = self
-            .as_guest(conn, |g| {
-                let Some(from) = g.player.as_ref().and_then(|pl| {
-                    horizon_client::projectiles::owner_can_take_pearl(
-                        !pl.health.dead_or_dying(),
-                        g.sleeping.is_some(),
-                    )
-                    .then_some(pl.position)
-                }) else {
-                    return false;
+        let arrival = self
+            .as_guest_in_own_level(conn, |g| {
+                let source = g.dim;
+                let player = g.player.as_ref()?;
+                let (from, id) = (player.position, player.entity_id);
+                let owner = g.native_acting_player();
+                let still_here = |g: &Game<'_>| {
+                    g.dim == source
+                        && g.lan_acting_uuid == Some(uuid)
+                        && g.native_acting_player() == owner
+                        && g.player.as_ref().is_some_and(|body| {
+                            body.entity_id == id
+                                && body.position == from
+                                && horizon_client::projectiles::owner_can_take_pearl(
+                                    !body.health.dead_or_dying(),
+                                    g.sleeping.is_some(),
+                                )
+                        })
                 };
+                let mut position = [to.x, to.y, to.z];
+                let mut damage = 5.0;
+                if mod_api::__private::listened(mod_api::HookId::EnderPearlTeleport) {
+                    let (target, amount, cancel) =
+                        g.resolved_pearl_teleport(owner?.entity(), pearl, from, to, damage, hit);
+                    if cancel {
+                        return None;
+                    }
+                    if target.iter().all(|v| v.is_finite()) {
+                        position = target;
+                    }
+                    damage = amount;
+                }
+                if !still_here(g)
+                    || !g.player_teleport_allowed(
+                        uuid,
+                        (source, [from.x, from.y, from.z]),
+                        (dim, position),
+                        "ender_pearl",
+                    )
+                    || !still_here(g)
+                    || (source != dim
+                        && (!g.server_player_travel_allowed(
+                            conn,
+                            dim,
+                            super::server_travel::TravelCause::Teleport,
+                        ) || !still_here(g)))
+                {
+                    return None;
+                }
                 if g.world.random.next_float() < 0.05
                     && g.ui
                         .rules
@@ -1589,28 +1641,18 @@ impl Game<'_> {
                 {
                     g.spawn_mob_raw("minecraft:endermite", [from.x, from.y, from.z], false);
                 }
-                g.hurt_player_by("minecraft:ender_pearl", 5.0);
-                true
+                Some(super::region_tasks::Arrival {
+                    dim,
+                    position,
+                    rotation: None,
+                    keep_motion: false,
+                    pearl_damage: Some(damage),
+                })
             })
-            .unwrap_or(false);
-        if !taken {
-            return;
+            .flatten();
+        if let Some(arrival) = arrival {
+            self.teleport_player_task(uuid, arrival);
         }
-        self.audio.play(
-            "minecraft:entity.player.teleport",
-            Some([to.x, to.y, to.z]),
-            1.0,
-            1.0,
-        );
-        self.teleport_player_task(
-            uuid,
-            super::region_tasks::Arrival {
-                dim,
-                position: [to.x, to.y, to.z],
-                rotation: None,
-                keep_motion: false,
-            },
-        );
     }
 
     /// Whether the lead of mob `id` waits for its holder's region to answer: its pending lead is not dropped yet.
@@ -1681,6 +1723,7 @@ impl Game<'_> {
                     position,
                     rotation: None,
                     keep_motion: false,
+                    pearl_damage: None,
                 },
                 trip: Some(trip),
                 respawn: false,

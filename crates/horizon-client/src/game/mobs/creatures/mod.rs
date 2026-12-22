@@ -6160,11 +6160,12 @@ impl Game<'_> {
     /// A pearl that lands here whose thrower, the player `uuid`, another region holds: it lands here, and takes
     /// them there (region_entities.rs).
     fn land_far_pearl(&mut self, p: &Projectile, hit: Hit, uuid: u128) -> Result<()> {
+        let impact = self.pearl_hit(hit);
         let mut here = p.clone();
         here.owner = None;
         here.guest = None;
         self.projectile_hit(&here, hit)?;
-        self.send_far_pearl(uuid, p.previous);
+        self.send_far_pearl(uuid, p.previous, p.id, impact);
         Ok(())
     }
     /// `projectile_hit` for a projectile the guest `conn` shot, run as them;

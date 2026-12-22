@@ -172,6 +172,8 @@ pub(super) struct Arrival {
     /// The player keeps their motion and look, as an End gateway's jump keeps them (`Relative.DELTA` and
     /// `Relative.ROTATION`); every other arrival leaves them still.
     pub keep_motion: bool,
+    /// An approved pearl carries its own damage (including zero) to the destination.
+    pub pearl_damage: Option<f32>,
 }
 
 /// Every queue of a server, shared by all its games.
@@ -879,6 +881,16 @@ impl Game<'_> {
     /// Puts the player `target` (held by this game) at `arrival`: within the level in place, or into another
     /// level.
     pub(super) fn arrive_player(&mut self, target: super::commands::Target, arrival: Arrival) {
+        if let Some(damage) = arrival.pearl_damage
+            && let super::commands::Target::Guest(conn) = target
+        {
+            let [x, y, z] = arrival.position;
+            let to = horizon_core::geometry::Vec3::new(x, y, z);
+            self.as_guest_in_own_level(conn, |game| {
+                game.finish_player_pearl(to, damage, game.dim, arrival.dim);
+            });
+            return;
+        }
         // The same teleport as an End gateway's jump within a game (`start_gateway_trip`): the hub moves the
         // player and tells their client to keep its motion and look, and the game's own body is left as it is.
         if arrival.keep_motion

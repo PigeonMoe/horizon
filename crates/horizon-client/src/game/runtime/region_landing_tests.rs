@@ -113,6 +113,7 @@ fn a_level_teleport_of_a_regions_player_hands_them_off_with_no_landing() {
                     position: [40.5, 70.0, -8.5],
                     rotation: Some([45.0, 5.0]),
                     keep_motion: false,
+                    pearl_damage: None,
                 }
             );
         });
