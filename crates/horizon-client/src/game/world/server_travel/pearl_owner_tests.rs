@@ -126,6 +126,7 @@ fn a_pearl_in_the_overworld_takes_its_owner_out_of_the_nether() {
         pearl.guest = Some(CONN);
         pearl.previous = landed;
         game.lan = Some(host);
+        game.audio.capture = Some(Vec::new());
         game.guest_projectile_hit(
             CONN,
             &mut pearl,
@@ -143,7 +144,19 @@ fn a_pearl_in_the_overworld_takes_its_owner_out_of_the_nether() {
             20.0,
             "no damage before the move"
         );
+        let teleport_sounds = |g: &Game<'_>| {
+            g.audio
+                .capture
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|sound| sound.event == "minecraft:entity.player.teleport")
+                .map(|sound| sound.position)
+                .collect::<Vec<_>>()
+        };
+        assert!(teleport_sounds(&game).is_empty());
         game.run_level_teleports();
+        assert_eq!(teleport_sounds(&game), [[8.5, 64.0, 8.5]]);
         let guest = &game.lan.as_ref().unwrap().hub.guests[0];
         assert_eq!(
             (guest.dimension.as_str(), guest.position),

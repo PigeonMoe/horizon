@@ -833,10 +833,32 @@ impl Game<'_> {
         // vehicle (clearing mount rider & guest.vehicle), discard any active fishing bobber,
         // and close any open container menu (decrementing opener counts in this region).
         self.as_guest(conn, |g| g.stop_riding());
+        // A cancelled dismount must not carry a vehicle ID into another region.
+        // Closing a menu may itself move, remove, or remount the guest.
+        let pearl_origin = |game: &Game<'_>| {
+            let guest = game.lan.as_ref()?.hub.guest(conn)?;
+            (guest.uuid == uuid
+                && guest.placed
+                && guest.vehicle.is_none()
+                && guest.health > 0.0
+                && guest.bed.is_none())
+            .then_some((guest.dimension, guest.position))
+        };
+        let after_dismount = if arrival.pearl_damage.is_some() {
+            let Some(origin) = pearl_origin(self) else {
+                return;
+            };
+            Some(origin)
+        } else {
+            None
+        };
         if let Some(play) = self.lan.as_mut().and_then(|h| h.play.get_mut(&conn)) {
             play.hook.discard();
         }
         self.guest_close_menus_and_tell(conn);
+        if after_dismount.is_some() && pearl_origin(self) != after_dismount {
+            return;
+        }
         let dim = self.dim;
         let Some(kit) = self.take_player_kit(conn, dim) else {
             return;

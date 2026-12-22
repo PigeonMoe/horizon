@@ -395,6 +395,61 @@ fn a_far_pearl_checks_the_throwers_current_boots_at_the_destination() {
 
 #[test]
 #[ignore = "daily"]
+fn a_far_pearl_cannot_take_a_rider_whose_dismount_was_denied() {
+    use mod_api::{EntityMountEvent, Flow, Hooks, ModEntry, ServerHost};
+
+    const BOAT: u32 = 610;
+    struct KeepSeat;
+    #[mod_api::__subscriptions]
+    impl Hooks for KeepSeat {
+        fn entity_mount(&self, _: &mut dyn ServerHost, event: &mut EntityMountEvent<'_>) -> Flow {
+            if event.vehicle == BOAT && !event.mounting {
+                return Flow::Cancel;
+            }
+            Flow::Continue
+        }
+    }
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        let mods: mod_api::Mods = vec![ModEntry::new("keep-seat", Box::new(KeepSeat))].into();
+        mod_platform::testing::with_mods(mods, || {
+            region_of_two_far_players(|a, spare, _shared, spares| {
+                spares.give(spare);
+                let mut b = a.region_topology().born.into_iter().next().unwrap().game;
+                a.boats.push(super::boats::Boat::new(
+                    BOAT,
+                    "oak".into(),
+                    Vec3::new(3.0, 64.0, 5.0),
+                    0.0,
+                ));
+                let hub = &mut a.lan.as_mut().unwrap().hub;
+                hub.update_guest(12, |g| {
+                    g.vehicle = Some(BOAT);
+                    g.loaded = true;
+                    g.load_timeout = 0;
+                })
+                .unwrap();
+                hub.publish_roster();
+                let to = Vec3::new(FAR + 3.5, 66.0, 4.5);
+                b.send_far_pearl(
+                    12,
+                    to,
+                    91,
+                    b.pearl_hit(horizon_client::projectiles::Hit::None),
+                );
+                a.run_region_tasks();
+                b.run_region_tasks();
+                assert_eq!(guest_conns(&b), [13]);
+                let guest = a.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                assert_eq!(guest.vehicle, Some(BOAT));
+                assert_eq!(guest.health, 20.0);
+                assert_eq!(guest.position, [3.0, 64.0, 5.0]);
+            });
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn a_far_pearl_routes_only_the_authorized_target_and_hurts_after_arrival() {
     use horizon_client::projectiles::{Hit, Projectile, ProjectileKind};
     use mod_api::{

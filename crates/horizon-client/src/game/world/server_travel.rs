@@ -2592,6 +2592,10 @@ impl Game<'_> {
                         (damage_type == "minecraft:ender_pearl").then_some("ender_pearl_damage"),
                     );
                 }
+                if t.from.is_some() {
+                    g.audio
+                        .play("minecraft:entity.player.teleport", Some(t.at), 1.0, 1.0);
+                }
             });
             self.server_trips.retain(|trip| !trip.is(t.conn));
             self.server_trips.push(Trip {

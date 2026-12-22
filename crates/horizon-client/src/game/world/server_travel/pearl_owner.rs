@@ -88,25 +88,22 @@ impl Game<'_> {
                 vehicle: None,
                 hurt: (damage > 0.0).then_some(("minecraft:ender_pearl", damage)),
             });
-        } else {
-            // ServerPlayer.teleport: removeVehicle before the placement.
-            let origin = self
-                .player
-                .as_ref()
-                .map(|pl| [pl.position.x, pl.position.y, pl.position.z]);
-            let committed = self.active_teleport_origin();
-            crate::game::creatures::section_steps::teleport_player(self, to);
-            self.notify_active_teleport(committed);
-            if let Some(origin) = origin {
-                self.acting_teleport_cause(origin, "ender_pearl");
-            }
-            if damage > 0.0 {
-                self.hurt_player_by_action(
-                    "minecraft:ender_pearl",
-                    damage,
-                    Some("ender_pearl_damage"),
-                );
-            }
+            // The destination level plays the sound only after the move succeeds.
+            return;
+        }
+        // ServerPlayer.teleport: removeVehicle before the placement.
+        let origin = self
+            .player
+            .as_ref()
+            .map(|pl| [pl.position.x, pl.position.y, pl.position.z]);
+        let committed = self.active_teleport_origin();
+        crate::game::creatures::section_steps::teleport_player(self, to);
+        self.notify_active_teleport(committed);
+        if let Some(origin) = origin {
+            self.acting_teleport_cause(origin, "ender_pearl");
+        }
+        if damage > 0.0 {
+            self.hurt_player_by_action("minecraft:ender_pearl", damage, Some("ender_pearl_damage"));
         }
         self.audio.play(
             "minecraft:entity.player.teleport",
