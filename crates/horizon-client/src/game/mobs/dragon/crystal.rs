@@ -132,7 +132,6 @@ mod tests {
         Dim,
         native_entity_refs::tests::{run_on_guest_stack, with_game},
     };
-    use horizon_core::position::ChunkPos;
     use mod_api::{BlockIgniteEvent, Flow, Hooks, LevelDimension, LevelHost, ModEntry};
     use std::sync::{Arc, Mutex};
 
@@ -168,12 +167,11 @@ mod tests {
                 with_game(|game| {
                     game.dim = Dim::End;
                     game.reset_entity_residency();
-                    game.world
-                        .chunks
-                        .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
-                    game.block_ticks
-                        .add_empty_chunk(ChunkPos::new(0, 0))
-                        .unwrap();
+                    game.load_ticking_neighbourhood(0, 0);
+                    // No player watches this arena to hold its dragon ticket.
+                    game.streaming.forced.insert((0, 0));
+                    game.update_chunk_tickets();
+                    assert!(game.entity_ticking_area()(4, 4));
                     let registry = game.pack.assets.registry;
                     for (id, [x, y, z], floor) in [
                         (71, PROTECTED, "minecraft:obsidian"),

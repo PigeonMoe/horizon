@@ -1445,11 +1445,11 @@ mod tests {
             let villager = spawn(game, 40, "minecraft:villager");
             assert!(villager.set_profession(game, "minecraft:farmer"));
             let old = offer("minecraft:wheat", "minecraft:emerald");
-            let live = offer("minecraft:coal", "minecraft:diamond");
+            let mut live = offer("minecraft:coal", "minecraft:diamond");
             let payment = live.base_cost_a.stack.clone();
             let carried = Some(ItemStack::new("minecraft:apple", 3));
             game.mobs[0].extra.trade = Some(Box::new(Trader {
-                offers: vec![old.clone()],
+                offers: vec![old],
                 xp: 17,
                 ..Trader::default()
             }));
@@ -1476,12 +1476,15 @@ mod tests {
                     .update_guest(13, |guest| guest.carried = carried.clone())
                     .unwrap();
                 let gm = host.play.get_mut(&13).unwrap().merchant.as_mut().unwrap();
-                gm.slots = [Some(payment.clone()), None, Some(live.result)];
+                gm.slots = [Some(payment.clone()), None, Some(live.result.clone())];
                 gm.merchant.session.active = Some(0);
                 gm.merchant.session.future_xp = 7;
                 gm.window
             };
 
+            // Opening the menu mirrors its offers to the villager, after
+            // recomputing prices for the guest's neutral reputation.
+            live.special_price_diff = 0;
             // The trading guest's own player turn borrows its menu.
             game.as_guest(13, |game| {
                 assert!(!villager.reset_villager_career(game));
@@ -1490,7 +1493,7 @@ mod tests {
                     Some("minecraft:farmer")
                 );
                 let trade = game.mobs[0].extra.trade.as_ref().unwrap();
-                assert_eq!((trade.offers.as_slice(), trade.xp), (&[old][..], 17));
+                assert_eq!((trade.offers.as_slice(), trade.xp), (&[live][..], 17));
                 assert_eq!(game.mobs[0].extra.villager_level, 3);
             })
             .unwrap();

@@ -25,6 +25,15 @@ impl Game<'_> {
         {
             return self.use_target_then_item(hit);
         }
+        self.use_hand_phase(block_hit, &mut None)
+    }
+
+    /// Only the integrated click can carry a block decision into its own Item.use.
+    pub(in crate::game) fn use_hand_phase(
+        &mut self,
+        block_hit: Option<&Hit>,
+        previous: &mut Option<(Hit, bool)>,
+    ) -> Result<bool> {
         self.use_failed = false;
         // isSecondaryUseActive with something in either hand keeps blocks
         // from reacting.
@@ -65,6 +74,7 @@ impl Game<'_> {
                     (use_block, use_item) = (TriState::False, TriState::False);
                 }
             }
+            *previous = Some((*hit, use_item.or(true)));
         }
         // ServerPlayerGameMode.useItemOn: the held item's onItemUseFirst, when RightClickBlock didn't deny the item, ahead of the sneak gate and every block behaviour. Any non-PASS answer ends this hand's block interaction.
         if use_item.or(true)
@@ -585,8 +595,8 @@ impl Game<'_> {
             return Ok(true);
         }
         // BoatItem.use also performs its own fluid/block raycast.
-        if !on_block && self.place_boat(&stack) {
-            return Ok(true);
+        if !on_block && super::boats::any_boat_wood(&stack.item).is_some() {
+            return Ok(self.place_boat(&stack, *previous));
         }
         // ItemStack.useOn passes in adventure mode unless the item's
         // can_place_on matches the clicked block; Item.use then runs as usual.

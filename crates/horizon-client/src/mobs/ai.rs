@@ -205,7 +205,10 @@ mod inside_walk_tests {
                 install_walk_hooks();
             },
             |w, types| {
-                let mut mob = mob_at_move(types);
+                // Zombies are in #immune_to_freezing. Use a susceptible walker.
+                let kind = Arc::new(types.types["minecraft:pig"].clone());
+                let mut mob = Mob::new(1, kind, Vec3::new(2.5, 64.0, 1.5), 0.0);
+                mob.previous = Vec3::new(0.5, 64.0, 1.5);
                 let mut level = crate::health::TestLevel::new(0);
                 let mut events = Vec::new();
                 crate::block_contact::in_level(Some("minecraft:overworld"), || {

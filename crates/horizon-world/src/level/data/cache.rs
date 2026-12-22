@@ -1224,9 +1224,18 @@ mod tests {
         let original = super::super::load_uncached(&registry, &root.0).unwrap();
         let captured = Snapshot::capture(&original);
         let restored = captured.restore(&registry).unwrap();
+        let comparable = |behaviours: &Behaviours| {
+            let mut snapshot = Snapshot::capture(behaviours);
+            // A restore builds fresh HashSets. Compare every tag member
+            // without depending on the sets' random iteration order.
+            for members in snapshot.item_tags.values_mut() {
+                members.sort_unstable();
+            }
+            serde_json::to_value(snapshot).unwrap()
+        };
         assert_eq!(
-            serde_json::to_value(Snapshot::capture(&original)).unwrap(),
-            serde_json::to_value(Snapshot::capture(&restored)).unwrap(),
+            comparable(&original),
+            comparable(&restored),
             "all resolved fields, shape grids and identities should roundtrip",
         );
     }

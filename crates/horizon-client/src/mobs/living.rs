@@ -4087,7 +4087,7 @@ mod tests {
     #[ignore = "daily"]
     fn a_mob_asks_before_cracking_turtle_eggs_on_step_or_landing() {
         use crate::mobs::mob_hooks::BlockChangeGuard;
-        use horizon_core::random::{EntityRandom, LegacyRandom, RandomSource};
+        use horizon_core::random::{LegacyRandom, RandomSource};
 
         let at = [1, 63, 1];
         let ran = crate::mobs::world::with_built_test_world(
@@ -4134,10 +4134,12 @@ mod tests {
                     );
 
                     events.clear();
-                    mob.random = EntityRandom::own(LegacyRandom::new(fall_seed));
+                    // TurtleEggBlock draws both rolls from the level. The step
+                    // already advanced its stream, so seed the landing separately.
+                    let mut landing = crate::health::TestLevel::new(fall_seed);
                     mob.fall_distance = 6.0;
                     let before = mob.health;
-                    mob.fall_on_block(&view, &mut lr.level(), &mut events);
+                    mob.fall_on_block(&view, &mut landing.level(), &mut events);
                     assert!(
                         mob.health < before,
                         "the egg veto never cancels fall damage"

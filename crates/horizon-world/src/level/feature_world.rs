@@ -236,7 +236,9 @@ impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> 
         if let Some(nbt) =
             crate::worldgen::generator_decoration::loot_table_nbt_for(name, table, random)
         {
-            self.sim.level.load_block_entity(at, nbt);
+            // The loot belongs to the staged container, not to the block
+            // currently at this position while growth awaits approval.
+            self.set_block_entity(position, nbt)?;
         }
         Ok(())
     }

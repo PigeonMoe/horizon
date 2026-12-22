@@ -397,24 +397,36 @@ fn a_far_pearl_checks_the_throwers_current_boots_at_the_destination() {
 #[ignore = "daily"]
 fn a_far_pearl_cannot_take_a_rider_whose_dismount_was_denied() {
     use mod_api::{EntityMountEvent, Flow, Hooks, ModEntry, ServerHost};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     const BOAT: u32 = 610;
-    struct KeepSeat;
+    struct KeepSeat(Arc<AtomicUsize>);
     #[mod_api::__subscriptions]
     impl Hooks for KeepSeat {
         fn entity_mount(&self, _: &mut dyn ServerHost, event: &mut EntityMountEvent<'_>) -> Flow {
             if event.vehicle == BOAT && !event.mounting {
+                self.0.fetch_add(1, Ordering::Relaxed);
                 return Flow::Cancel;
             }
             Flow::Continue
         }
     }
     crate::game::region_teleport_tests::on_server_stack(|| {
-        let mods: mod_api::Mods = vec![ModEntry::new("keep-seat", Box::new(KeepSeat))].into();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mods: mod_api::Mods = vec![ModEntry::new(
+            "keep-seat",
+            Box::new(KeepSeat(Arc::clone(&attempts))),
+        )]
+        .into();
         mod_platform::testing::with_mods(mods, || {
             region_of_two_far_players(|a, spare, _shared, spares| {
                 spares.give(spare);
                 let mut b = a.region_topology().born.into_iter().next().unwrap().game;
+                // The guest fixture has no server loop. Mount vetoes are server-only.
+                a.options.dedicated = Some(Vec::new());
                 a.boats.push(super::boats::Boat::new(
                     BOAT,
                     "oak".into(),
@@ -438,6 +450,7 @@ fn a_far_pearl_cannot_take_a_rider_whose_dismount_was_denied() {
                 );
                 a.run_region_tasks();
                 b.run_region_tasks();
+                assert_eq!(attempts.load(Ordering::Relaxed), 1);
                 assert_eq!(guest_conns(&b), [13]);
                 let guest = a.lan.as_ref().unwrap().hub.guest(12).unwrap();
                 assert_eq!(guest.vehicle, Some(BOAT));

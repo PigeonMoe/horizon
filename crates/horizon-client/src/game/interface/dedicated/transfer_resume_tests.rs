@@ -347,7 +347,9 @@ fn reopened_current_owner_requires_trusted_resume_and_loads_latest_local_player(
             );
             let mut client = forwarded_login(port, true).unwrap();
             let conn = wait_for_join(game);
-            assert!(!game.lan_guest_joined(conn, &[], [0.5, 64.0, 0.5]));
+            let spawn = [0.5, 64.0, 0.5];
+            crate::game::native_guest_turn_tests::load_spawn_area(game, spawn);
+            assert!(!game.lan_guest_joined(conn, &[], spawn));
             let guest = game.lan.as_ref().unwrap().hub.guest(conn).unwrap();
             assert!(guest.held && !guest.placed);
             assert_eq!(guest.dimension, DIMENSION);

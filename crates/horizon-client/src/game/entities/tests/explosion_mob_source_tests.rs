@@ -839,11 +839,15 @@ fn a_tnt_minecart_keeps_its_igniters_living_credit_and_uses_the_cart_for_protect
                         Vec3::new(6.5, 200.0, 4.5),
                         0.0,
                     ));
-                    game.carts.push(Minecart::new(
+                    // Tick the fuse in mid-air without letting its damage
+                    // target fall out of range during the delayed detonation.
+                    let mut target = Minecart::new(
                         ORDINARY_CART,
                         CartKind::Rideable,
                         Vec3::new(6.5, 200.0, 8.5),
-                    ));
+                    );
+                    target.no_gravity = true;
+                    game.carts.push(target);
                     let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
                     game.mobs
                         .push(Mob::new(PIG, pig, Vec3::new(8.5, 200.0, 8.5), 0.0));

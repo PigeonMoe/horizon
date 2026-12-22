@@ -859,7 +859,21 @@ impl Game<'_> {
         // A callback can reparent a participant into a later subtree.
         // Keep the whole transition's visited set, not only its active path.
         visited.push(id);
-        let riders = self.entity_passengers(entity).unwrap_or_default();
+        use super::commands::Target;
+        // A saved item or nested boat has no ordinary start/stop riding
+        // operation. Preserve its slot while checking its travel permission.
+        let riders: Vec<_> = self
+            .entity_passengers(entity)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|rider| {
+                let saved = !matches!(
+                    self.native_entity_target(rider),
+                    Some(Target::Player | Target::Guest(_) | Target::Mob(_) | Target::General(_))
+                ) && self.passenger_vehicle(rider.id()) == Some(id);
+                (rider, saved)
+            })
+            .collect();
         let mut cancel = false;
         self.native_entity_travel_to_dimension(
             mod_api::EntityRef::new(epoch, id),
@@ -885,8 +899,8 @@ impl Game<'_> {
         }
         // One snapshot in the shared player/mob boarding order. Ejection can
         // itself call mods; refuse changed edges instead of overriding them.
-        for &rider in riders.iter().rev() {
-            if self.entity_vehicle(rider) != Some(entity) {
+        for &(rider, saved) in riders.iter().rev() {
+            if saved || self.entity_vehicle(rider) != Some(entity) {
                 continue;
             }
             if !self.entity_stop_riding_for_travel(rider)
@@ -895,13 +909,23 @@ impl Game<'_> {
                 return false;
             }
         }
-        let accepted: Vec<_> = riders
-            .into_iter()
-            .filter(|rider| {
-                self.entity_is_passenger(*rider) == Some(false)
-                    && self.entity_tree_may_travel(rider.id(), to, cause, visited)
-            })
-            .collect();
+        let mut accepted = Vec::new();
+        for (rider, saved) in riders {
+            if saved {
+                // Leave a refused passenger behind. A callback can discard or
+                // move it, so never detach a different edge on its return.
+                if self.entity_vehicle(rider) == Some(entity)
+                    && !self.entity_tree_may_travel(rider.id(), to, cause, visited)
+                    && self.entity_vehicle(rider) == Some(entity)
+                {
+                    self.unlink_passenger(rider.id());
+                }
+            } else if self.entity_is_passenger(rider) == Some(false)
+                && self.entity_tree_may_travel(rider.id(), to, cause, visited)
+            {
+                accepted.push(rider);
+            }
+        }
         for rider in accepted {
             if self.entity_is_passenger(rider) == Some(false)
                 && !self.mobs.iter().any(|m| m.id == rider.id() && !m.alive())

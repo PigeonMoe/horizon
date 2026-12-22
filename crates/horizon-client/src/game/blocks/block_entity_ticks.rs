@@ -2439,9 +2439,9 @@ mod furnace_process_tests {
                 )
             })
             .collect::<String>();
-        let marker_call =
-            horizon_mod_wasm::fixture::import_id("Host", "block_entity_saved_attachment").unwrap();
-        let module = wat::parse_str(format!(
+        let calls = [("Host", "block_entity_saved_attachment")];
+        let marker_call = horizon_mod_wasm::fixture::import_id(calls[0].0, calls[0].1).unwrap();
+        let wat = format!(
             r#"(module
               (@custom "dylink.0" "\01\04\00\00\00\00")
               (import "env" "memory" (memory 1))
@@ -2454,16 +2454,18 @@ mod furnace_process_tests {
               (func (export "horizon_in") (param i32) (result i32) i32.const 512)
               (func (export "horizon_hook") (param i32) (result i64)
                 i32.const {marker_call} i32.const 4096 i32.const {input_len}
-                i32.const 16384 i32.const 8192 call $host drop
+                i32.const 16384 i32.const 8192 call $host
+                i32.const {marker_len} i32.ne if unreachable end
                 {check_marker}
                 i64.const {reply_address}))"#,
             layout = *mod_api::wire::LAYOUT,
             input = escape(input.bytes()),
             input_len = input.bytes().len(),
+            marker_len = marker.bytes().len(),
             reply = escape(reply.bytes()),
             reply_address = (8192u64 << 32) | reply.bytes().len() as u64,
-        ))
-        .unwrap();
+        );
+        let module = wat::parse_str(horizon_mod_wasm::fixture::by_name(&wat, &calls)).unwrap();
         let module = horizon_mod_wasm::fixture::module(&module).unwrap();
         mod_api::Hooks::furnace_process(&module, host, event);
     }

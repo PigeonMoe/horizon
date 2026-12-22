@@ -4722,6 +4722,7 @@ fn jukebox_update_shape_syncs_playlist_mode() {
         above,
         w.id("chest", &[("facing", "north"), ("type", "single")]),
     );
+    w.level.containers.insert(above);
     f.behaviours
         .handle_neighbor_changed(&mut w.level, &mut w.ticks, pos, air_block);
     assert_eq!(w.get(pos), playing, "container above: playlist stays on");

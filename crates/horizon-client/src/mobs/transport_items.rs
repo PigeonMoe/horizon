@@ -877,6 +877,9 @@ mod tests {
             world: &mut crate::world::World,
             registry: &horizon_world::registry::BlockRegistry,
         ) {
+            world
+                .chunks
+                .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
             let chest = registry.default_state("minecraft:chest").unwrap();
             world.set(0, 64, 0, chest).unwrap();
         }

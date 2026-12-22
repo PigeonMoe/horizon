@@ -1277,6 +1277,11 @@ pub(super) mod tests {
 
             game.tick_lan_packets();
 
+            let guest = game.lan.as_ref().unwrap().hub.guest(1).unwrap();
+            assert!(
+                guest.inbox.is_empty(),
+                "both clicks and the close drained in one tick"
+            );
             let host: &mut dyn ServerHost = game;
             assert!(host.menu(123, window).is_none());
             assert_eq!(held_slot(0).amount(host), 64);
@@ -1549,7 +1554,8 @@ pub(super) mod tests {
         impl Hooks for ProfileBackpack {
             fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
                 r.item_capability(&ITEM_ITEMS, "minecraft:player_head", |host, at| {
-                    let ItemPlace::PlayerHand { player, .. } = at else {
+                    // HeldItem binds the selected inventory slot, including in creative.
+                    let ItemPlace::PlayerSlot { player, slot: 0 } = at else {
                         return None;
                     };
                     let backpack = BackpackSlot(*player);

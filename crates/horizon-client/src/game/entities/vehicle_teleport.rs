@@ -739,7 +739,14 @@ impl Game<'_> {
                 self.pitch = pitch;
             }
         }
-        let [yaw, pitch] = self.vehicle_rotation(vehicle);
+        if !self.guest_rides(vehicle) {
+            return;
+        }
+        // The tree shares the root's displacement, but a nested mount has its
+        // own pose. Only the current level's vehicle can be sent to the rider.
+        let pose = self
+            .level_entity(vehicle as i32)
+            .and_then(|target| Some((self.target_position(target)?, self.target_rotation(target))));
         if let Some(host) = self.lan.as_mut() {
             for i in 0..host.hub.guests.len() {
                 if host.hub.guests[i].vehicle != Some(vehicle) {
@@ -748,24 +755,29 @@ impl Game<'_> {
                 // Entity.sendTeleportTransitionToRidingPlayers: the rider's
                 // client moves the vehicle it drives itself, so it hears the
                 // vehicle's teleport (else its next MoveVehicle undoes it).
-                host.hub.guests[i].send(&C::TeleportEntity(play::TeleportEntity {
-                    id: vehicle as i32,
-                    position: [new.x, new.y, new.z],
-                    delta: [0.0; 3],
-                    yaw,
-                    pitch,
-                    relatives: 0,
-                    on_ground: false,
-                }));
-                if let Some(placed) = rotation {
-                    host.hub.guests.update(i, |g| {
+                if let Some((position, [yaw, pitch])) = pose {
+                    host.hub.guests[i].send(&C::TeleportEntity(play::TeleportEntity {
+                        id: vehicle as i32,
+                        position,
+                        delta: [0.0; 3],
+                        yaw,
+                        pitch,
+                        relatives: 0,
+                        on_ground: false,
+                    }));
+                }
+                host.hub.guests.update(i, |g| {
+                    // Keep the edge for cross-level transfer, but never
+                    // validate a later move against the pre-teleport pose.
+                    g.vehicle_good = pose.map(|(position, _)| position);
+                    if let Some(placed) = rotation {
                         let [yaw, pitch] =
                             passenger_rotation(placed.before, placed.after, [g.yaw, g.pitch]);
                         g.yaw = yaw;
                         g.head_yaw = yaw;
                         g.pitch = pitch;
-                    });
-                }
+                    }
+                });
                 let id = host.hub.guests[i].entity_id as u32;
                 let g = host.hub.guests[i].position;
                 let from = Vec3::new(g[0], g[1], g[2]);
@@ -782,19 +794,6 @@ impl Game<'_> {
         }
         for (id, from, to) in guest_steps {
             self.entity_section_step(id, [from.x, from.y, from.z], [to.x, to.y, to.z]);
-        }
-    }
-
-    /// A vehicle's yaw and pitch, for the riders' teleport packet.
-    fn vehicle_rotation(&self, id: u32) -> [f32; 2] {
-        if let Some(b) = self.boats.iter().find(|b| b.id == id) {
-            [b.yaw, b.pitch]
-        } else if let Some(c) = self.carts.iter().find(|c| c.id == id) {
-            [c.yaw, c.pitch]
-        } else if let Some(m) = self.mob_object(id) {
-            [m.yaw, m.head_pitch]
-        } else {
-            [0.0, 0.0]
         }
     }
 

@@ -3046,6 +3046,69 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn saved_item_passenger_travels_only_with_its_own_permission() {
+        for denied in [false, true] {
+            with_gate(|game, spare, heard| {
+                for id in [101, 102] {
+                    game.boats.push(super::super::boats::Boat::new(
+                        id,
+                        Arc::from("oak"),
+                        Vec3::new(0.5, 64.0, 0.5),
+                        0.0,
+                    ));
+                }
+                game.next_entity = 102;
+                game.spawn_item(
+                    horizon_client::items::ItemStack::new("minecraft:stone", 1),
+                    [0.5, 64.0, 0.5],
+                    [0.0; 3],
+                    0,
+                );
+                let item = game.dropped[0].id;
+                game.link_loaded_passenger(102, 101);
+                game.link_loaded_passenger(item, 102);
+                assert!(game.vehicle_tree_contains_mount(101, 102));
+                assert!(game.vehicle_carries_seat(101, 102));
+                spare.store(if denied { item } else { 0 }, Ordering::Relaxed);
+                game.send_through_portal(101, BlockPos::new(0, 64, 0));
+                assert_eq!(
+                    heard
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|e| e.0)
+                        .collect::<Vec<_>>(),
+                    [101, 102, item]
+                );
+                assert!(game.boats.is_empty());
+                assert_eq!(game.portals.arrivals.len(), 1);
+                let arrival = &game.portals.arrivals[0];
+                let Some(Tag::List(boats)) = arrival.tag.get("Passengers") else {
+                    panic!("the nested boat did not arrive");
+                };
+                assert_eq!(boats.len(), 1);
+                if denied {
+                    assert_eq!(game.dropped.len(), 1);
+                    assert_eq!(game.dropped[0].id, item);
+                    assert_eq!(game.passenger_vehicle(item), None);
+                    assert!(boats[0].get("Passengers").is_none());
+                } else {
+                    assert!(game.dropped.is_empty());
+                    let Some(Tag::List(items)) = boats[0].get("Passengers") else {
+                        panic!("the permitted item did not arrive");
+                    };
+                    assert_eq!(items.len(), 1);
+                    assert_eq!(
+                        items[0].get("id"),
+                        Some(&Tag::String("minecraft:item".into()))
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn passenger_callbacks_cannot_revisit_ancestors_or_discarded_siblings() {
         for attack in [1004, 1001, 1002] {
             with_gate(|game, spare, heard| {

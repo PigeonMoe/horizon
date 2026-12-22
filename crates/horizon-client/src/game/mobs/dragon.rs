@@ -1921,9 +1921,7 @@ impl Game<'_> {
     /// `EndCrystal.tick` in every dimension: the time (the spin and bob),
     /// and fire at its block where there is a dragon fight (the End).
     pub(super) fn tick_crystals(&mut self) {
-        let fire = (self.dimension_type().has_ender_dragon_fight)
-            .then(|| self.pack.assets.registry.default_state("minecraft:fire"))
-            .flatten();
+        let has_fight = self.dimension_type().has_ender_dragon_fight;
         let ticking = self.entity_ticking_area();
         for i in 0..self.crystals.len() {
             // The spin and bob are the client's `time`: `ClientLevel.tickEntities`
@@ -1936,12 +1934,15 @@ impl Game<'_> {
             }
             self.crystal_block_effects(i);
             let p = self.crystals[i].position;
-            let b = [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
-            if let Some(fire) = fire
-                && self.res.facts().is_air(self.world.block(b[0], b[1], b[2]))
-                && self.world.loaded(b[0], b[2])
+            let pos = BlockPos::new(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
+            if has_fight
+                && self
+                    .res
+                    .facts()
+                    .is_air(self.world.block(pos.x, pos.y, pos.z))
+                && self.world.loaded(pos.x, pos.z)
             {
-                let _ = self.level_set(b, fire);
+                let _ = self.ignite_block_from(pos, "ender_crystal", None);
             }
         }
     }

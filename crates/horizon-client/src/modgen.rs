@@ -606,12 +606,30 @@ mod tests {
             shape.column(),
         )
         .unwrap();
-        let name = |x, y, z| biomes.name(back.biome(x, y, z)).to_owned();
-        assert_eq!(name(4, 28, 4), "minecraft:desert");
-        assert_eq!(name(7, 31, 7), "minecraft:desert");
-        assert_eq!(name(8, 28, 4), "minecraft:plains");
-        assert_eq!(name(4, 32, 4), "minecraft:plains");
-        assert_eq!(name(0, -64, 0), "minecraft:plains");
+        // The saved biome boundary is baked at block resolution. The corners
+        // of a 4x4x4 cell need not sample the same quart.
+        use horizon_core::{
+            biome::{BiomeZoom, obfuscate_seed},
+            position::BlockPos,
+        };
+        let zoom = BiomeZoom::new(obfuscate_seed(2));
+        let mut desert_blocks = 0;
+        for y in 24..36 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let quart = zoom.quart_at_block(BlockPos::new(48 + x, y, -32 + z));
+                    let expected = if quart == [13, 7, -7] {
+                        desert_blocks += 1;
+                        "minecraft:desert"
+                    } else {
+                        "minecraft:plains"
+                    };
+                    assert_eq!(biomes.name(back.biome(x, y, z)), expected, "{x} {y} {z}");
+                }
+            }
+        }
+        assert!(desert_blocks > 0);
+        assert_eq!(biomes.name(back.biome(0, -64, 0)), "minecraft:plains");
     }
 
     /// A generator whose stages are all off makes the chunk it makes today,

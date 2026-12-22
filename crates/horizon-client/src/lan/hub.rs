@@ -6472,6 +6472,7 @@ impl Hub {
         // every packet of the tick in order: the arm swing (it starts the attack
         // strength again, #7817) and another drop (holding key.drop sends several a
         // tick; each reads the same position and slot as the one before it, #24560).
+        let mut pending_use = false;
         loop {
             if self.discard_closed_input(i) || self.holds_for_move(i) {
                 if self.pause_for_move(i, &mut credits, events) {
@@ -6493,6 +6494,18 @@ impl Hub {
                 )
             {
                 break;
+            }
+            // A later key update must not change whether an earlier use was
+            // sneaking. Run the queued actions first, then resume this inbox
+            // in the same tick, with the new keys still at its head.
+            if pending_use
+                && matches!(
+                    self.guests[i].inbox.front(),
+                    Some(InboxItem::Packet(S::PlayerInput(_), _))
+                )
+            {
+                events.push(HostEvent::InputCredits(credits));
+                return true;
             }
             let Some(entry) = self.guests.update(i, |g| g.inbox.pop_front()) else {
                 break;
@@ -6880,7 +6893,15 @@ impl Hub {
                     1 | 2 => {
                         if sprint_pre {
                             events.push(HostEvent::Packet(conn, Box::new(S::PlayerCommand(p))));
-                            *held = true;
+                            // Each attempt is admitted in packet order by the
+                            // game. Keep consecutive attempts in the same turn.
+                            *held = !matches!(
+                                self.guests[i].inbox.front(),
+                                Some(InboxItem::Packet(
+                                    S::PlayerCommand(play::PlayerCommand { action: 1 | 2, .. }),
+                                    _
+                                ))
+                            );
                             continue;
                         }
                         let sprinting = p.action == 1;
@@ -6941,6 +6962,7 @@ impl Hub {
                 // handleUseItem uses the player's position and known movement now:
                 // a later move must not overtake a throw before the game runs it.
                 S::UseItem(p) => {
+                    pending_use = true;
                     let (off_hand, sequence) = (p.hand == 1, p.sequence);
                     events.push(HostEvent::Packet(conn, Box::new(S::UseItem(p))));
                     self.guests.update(i, |g| {
@@ -6979,6 +7001,7 @@ impl Hub {
                 // refused: the block went down without the place sound that only the
                 // placer's client plays (BlockItem.place's playSound(player, ...)).
                 S::UseItemOn(p) => {
+                    pending_use = true;
                     self.block_used(i, p.pos, p.face);
                     let waiting = self.guests[i].awaiting_teleport.is_some();
                     self.guests.update(i, |g| g.use_on_waits.push_back(waiting));

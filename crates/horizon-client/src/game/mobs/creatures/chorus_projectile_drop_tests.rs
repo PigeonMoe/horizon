@@ -193,6 +193,18 @@ fn a_guarded_projectile_keeps_the_flower_and_pot_while_other_impact_types_still_
             assert!(game.run_command("execute if block 12 200 8 air"));
             dropped(game, "minecraft:chorus_flower");
 
+            // A protection veto stops the block change and its loot, not the collision.
+            game.dropped.clear();
+            source(game, 4, 6, "chorus_flower");
+            assert!(game.run_command(
+                "summon trident 4.5 202.5 6.5 {UUID:[I;116,0,0,87],NoGravity:1b,Motion:[0d,-2d,0d]}"
+            ));
+            let denied = game.tridents.iter().find(|t| t.id != trident).unwrap().id;
+            game.tick_tridents();
+            assert!(game.run_command("execute if block 4 200 6 chorus_flower"));
+            assert!(game.dropped.is_empty());
+            assert!(game.tridents.iter().any(|t| t.id == denied && t.in_ground));
+
             for (x, tilt) in [(4, "none"), (8, "full")] {
                 assert!(game.run_command(&format!("setblock {x} 199 12 clay strict")));
                 assert!(game.run_command(&format!("setblock {x} 200 12 big_dripleaf strict")));
@@ -220,6 +232,7 @@ fn a_guarded_projectile_keeps_the_flower_and_pot_while_other_impact_types_still_
                     (egg, "minecraft:egg".into(), [8, 200, 4]),
                     (rocket, "minecraft:firework_rocket".into(), [8, 200, 8]),
                     (trident, "minecraft:trident".into(), [12, 200, 8]),
+                    (denied, "minecraft:trident".into(), [4, 200, 6]),
                     (104, "minecraft:snowball".into(), [4, 200, 12]),
                     (108, "minecraft:snowball".into(), [8, 200, 12]),
                 ]
@@ -343,10 +356,16 @@ fn a_guests_flaming_arrow_preserves_the_tnt_blast_owner() {
 
     with_game(|game| {
         bind_guest_shooter(game);
-        assert!(game.run_command("gamerule tnt_explodes true"));
+        assert!(
+            game.ui
+                .rules
+                .bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES)
+        );
         assert!(game.run_command("gamerule mob_griefing false"));
         source(game, 8, 4, "tnt");
         source(game, 12, 4, "tnt");
+        // The empty fixture defaults to Peaceful, which rejects the skeleton control.
+        game.ui.difficulty = 2;
         assert!(game.run_command(
             "summon minecraft:skeleton 12.5 205 8.5 {UUID:[I;0,0,0,178],NoAI:1b,NoGravity:1b}"
         ));
@@ -396,7 +415,11 @@ fn a_guarded_flaming_arrow_hit_keeps_the_tnt_and_still_sticks() {
         let guard = GuardedHit(Arc::default());
         let mods = vec![ModEntry::new("guarded-impact", Box::new(guard.clone()))].into();
         with_mods(mods, || {
-            assert!(game.run_command("gamerule tnt_explodes true"));
+            assert!(
+                game.ui
+                    .rules
+                    .bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES)
+            );
             let mut hits = Vec::new();
             for (x, kind) in [(4, "arrow"), (8, "spectral_arrow")] {
                 source(game, x, 4, "tnt");

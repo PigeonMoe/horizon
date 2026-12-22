@@ -823,7 +823,8 @@ mod tests {
             ("minecraft:mud", &[], "minecraft:air", true),
             ("minecraft:honey_block", &[], "minecraft:air", true),
             ("minecraft:ice", &[], "minecraft:air", false),
-            ("minecraft:packed_ice", &[], "minecraft:air", false),
+            // 26.4.1 cannot_support_snow_layer lists only ice and barrier.
+            ("minecraft:packed_ice", &[], "minecraft:air", true),
             ("minecraft:barrier", &[], "minecraft:air", false),
             ("minecraft:stone", &[], "minecraft:water", false),
             // A top slab's and upside-down stairs' top face is full even

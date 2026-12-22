@@ -675,6 +675,7 @@ fn armor_stand_sweeps_and_sourced_damage_check_the_living_target() {
                 survival_player(game, 225020);
                 game.world.game_time = 100;
                 for (id, x) in [(225021, 1.5), (225022, 2.5)] {
+                    game.next_entity = game.next_entity.max(id);
                     game.armor_stands
                         .push(ArmorStand::new(id, Vec3::new(x, 0.0, 0.0), 0.0));
                 }
@@ -759,6 +760,7 @@ fn mob_drops_record_the_players_credit_on_an_environmental_death() {
             pig.ai.last_hurt_by_player = 20;
             game.last_hurt_by_player
                 .insert(pig.id, super::combat::PlayerCredit(u128::from(id)));
+            game.next_entity = game.next_entity.max(pig.id);
             game.mobs.push(pig.clone());
             game.mob_died(&pig);
         });
@@ -1317,9 +1319,13 @@ fn an_arrow_contacts_a_dragon_only_after_admitted_living_damage() {
                 let dragon = |x, flying| {
                     let mut dragon = Dragon::new(Vec3::new(x, 70.0, 8.5), 0.0, 0);
                     dragon.id = DRAGON as u32;
-                    if flying {
-                        dragon.set_native_phase(mod_api::DragonPhase::HoldingPattern);
-                    }
+                    // Hover is the initial phase and takes arrow damage. Only a
+                    // perched dragon shrugs off arrows without a damage event.
+                    dragon.set_native_phase(if flying {
+                        mod_api::DragonPhase::HoldingPattern
+                    } else {
+                        mod_api::DragonPhase::SittingScanning
+                    });
                     dragon
                 };
                 let impact = |game: &mut super::Game<'_>, id, speed, owner, kind| {
@@ -1693,6 +1699,7 @@ fn a_flying_arrow_hurts_only_an_admitted_non_marker_armor_stand() {
                     .chunks
                     .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
                 for (id, x, z) in [(DENIED, 4., 0.5), (MARKER, 2., 4.5), (ALLOWED, 4., 4.5)] {
+                    game.next_entity = game.next_entity.max(id);
                     let mut stand = ArmorStand::new(id, Vec3::new(x, 64., z), 0.);
                     stand.marker = id == MARKER;
                     game.armor_stands.push(stand);

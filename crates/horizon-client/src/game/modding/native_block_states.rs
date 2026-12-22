@@ -1456,7 +1456,8 @@ mod tests {
                 ("minecraft:air", false, false),
                 ("minecraft:cobweb", false, false),
                 ("minecraft:bamboo_sapling", false, false),
-                ("minecraft:pointed_dripstone", false, true),
+                // The default tip is legacy-solid in 26.4.1 and implements Fallable.
+                ("minecraft:pointed_dripstone", true, true),
             ] {
                 let block = mod_platform::__private::part_tests::block_key(name);
                 let state = host.block_state_default(block).unwrap();

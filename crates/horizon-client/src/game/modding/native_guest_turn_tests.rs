@@ -85,6 +85,14 @@ pub(in crate::game) fn with_guests_configured(
     });
 }
 
+/// A join waits for the 7x7 area around its selected or saved spawn.
+pub(in crate::game) fn load_spawn_area(game: &mut super::Game<'_>, feet: [f64; 3]) {
+    for (x, z) in game.spawn_area_missing(feet) {
+        game.streaming
+            .insert_remote(&mut game.world, horizon_client::chunk::Chunk::empty(x, z));
+    }
+}
+
 #[test]
 #[ignore = "daily"]
 fn a_guest_turn_reports_the_latest_secondary_use_key_before_motion_ticks() {
@@ -135,13 +143,14 @@ fn an_arrow_contact_sends_the_shooters_explicit_velocity_after_its_checked_telep
             assert_eq!(event.contact, "damage");
             assert_eq!(event.owner, SHOOTER);
             let player = host.player(u128::from(SHOOTER)).unwrap();
-            assert!(player.entity().set_velocity(host, BEFORE));
+            assert!(!player.entity().set_velocity(host, BEFORE));
+            assert!(player.set_velocity(host, BEFORE));
             assert_eq!(
                 player.teleport_checked(host, event.dimension, LIFT, None),
                 Ok(PlayerTeleportStatus::Moved)
             );
-            assert!(player.entity().set_velocity(host, [1.0, 0.25, 0.0]));
-            assert!(player.entity().set_velocity(host, PULL));
+            assert!(player.set_velocity(host, [1.0, 0.25, 0.0]));
+            assert!(player.set_velocity(host, PULL));
         }
     }
 

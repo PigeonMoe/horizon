@@ -371,6 +371,9 @@ impl Game<'_> {
         motion.yaw = g.yaw;
         motion.pitch = g.pitch;
         motion.sprinting = g.sprinting;
+        // A use packet may follow a new sneak input before the next motion tick.
+        // Expose the same key to the acting player's entity and the item handlers.
+        motion.shift_key_down = g.sneaking;
         let abilities = g.abilities;
         motion.may_fly = abilities.may_fly;
         motion.flying = abilities.flying;

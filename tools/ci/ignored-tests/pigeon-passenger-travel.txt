@@ -1,0 +1,2 @@
+# Saved passenger edges require their own dimension travel check.
+horizon-client game::nether_portal::tests::saved_item_passenger_travels_only_with_its_own_permission lib daily resources

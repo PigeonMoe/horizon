@@ -6,9 +6,10 @@ impl Game<'_> {
         &mut self,
         hit: &crate::game::Hit,
     ) -> horizon_client::Result<bool> {
+        let mut previous = None;
         self.guest_use = Some(crate::game::GuestUse::OnBlock(self.hand));
         let result = self.with_block_use_original(self.hand, |g| {
-            let result = g.use_hand(Some(hit));
+            let result = g.use_hand_phase(Some(hit), &mut previous);
             if matches!(result, Ok(true)) && !g.use_failed {
                 g.finish_block_use(hit.pos, g.hand);
             }
@@ -18,7 +19,7 @@ impl Game<'_> {
         if result? {
             return Ok(true);
         }
-        self.use_hand(None)
+        self.use_hand_phase(None, &mut previous)
     }
 
     pub(in crate::game) fn use_item_fallthrough(

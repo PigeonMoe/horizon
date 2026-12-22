@@ -709,6 +709,11 @@ impl Game<'_> {
         // and ground.
         let (id, old, yaw, velocity, bounds, step, on_ground) = if let Some(i) = boat {
             let b = &self.boats[i];
+            // handleMoveVehicle moves only the root. A saved passenger
+            // boat follows its parent, even if it has a driver of its own.
+            if !self.persist.passenger_slots.is_empty() && self.passenger_vehicle(b.id).is_some() {
+                return;
+            }
             (
                 b.id,
                 b.position,
@@ -720,6 +725,9 @@ impl Game<'_> {
             )
         } else if let Some(i) = mount {
             let m = &self.mobs[i];
+            if m.extra.mount.is_some() {
+                return;
+            }
             // `maxUpStep`: its rider controls it, so at least 1.
             let step = m.max_up_step(&self.motion.attributes);
             (

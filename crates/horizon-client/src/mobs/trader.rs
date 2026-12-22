@@ -663,8 +663,8 @@ mod drink_sound_tests {
     /// `UseItemGoal` → `LivingEntity.updateUsingItem` → `ItemStack.onUseTick`:
     /// a 32-tick drink gulps at 24, 20, 16, 12, 8 and 4 ticks left and once
     /// more in `Consumable.onConsume`, each `getConsumeSound` at volume 0.5
-    /// and pitch `Mth.randomBetween(0.9, 1.0)` after a `nextBoolean` and a
-    /// `triangle`; the use raises ITEM_INTERACT_START, DRINK and
+    /// and pitch `Mth.randomBetween(0.9, 1.0)`. The drink branch skips
+    /// the food volume and pitch draws. The use raises ITEM_INTERACT_START, DRINK and
     /// ITEM_INTERACT_FINISH at the trader. Loop tick 0 is the first tick
     /// after `startUsingItem` (`updatingUsingItem` already ran on the start
     /// tick), so the first gulp is loop tick 8 (24 left).
@@ -720,9 +720,6 @@ mod drink_sound_tests {
                 let expected: Vec<_> = [8, 12, 16, 20, 24, 28, 31]
                     .into_iter()
                     .map(|tick| {
-                        r.next_boolean();
-                        r.next_float();
-                        r.next_float();
                         // `Mth.randomBetween`: `nextFloat * (max - min) + min` in float.
                         let pitch = r.next_float() * (1.0f32 - 0.9f32) + 0.9f32;
                         (tick, sound.to_owned(), [3.5, 70.0, -1.5], 0.5, pitch)

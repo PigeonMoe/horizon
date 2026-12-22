@@ -66,6 +66,9 @@ impl Game<'_> {
                 .general_row(id)
                 .filter(|_| !self.persist.removals.contains(&t))
                 .and_then(|row| row.mount),
+            _ if !self.persist.passenger_slots.is_empty() => {
+                self.passenger_vehicle(super::native_entities::target_id(t)?)
+            }
             _ => None,
         }
     }
@@ -166,44 +169,50 @@ impl Game<'_> {
         self.entity(self.native_root_vehicle_id(entity.id(), target)?)
     }
 
-    /// Follow full object links, returning no root for a cycle. Only mobs and
-    /// general rows can be intermediate vehicles. Their counts plus the
-    /// non-Mob endpoints bounds the walk without truncating valid trees or
-    /// allocating a visited set.
+    /// Follow full object links, returning no root for a cycle. Each saved
+    /// intermediate vehicle can add one more link to the ordinary seat graph.
     pub(super) fn native_root_vehicle_id(&self, id: u32, target: Target) -> Option<u32> {
         let mut root = id;
         let mut next = self.native_vehicle_id(target);
         for _ in 0..=self.mobs.len()
             + self.resident_entities.general.rows.len()
             + self.persist.off_level.len()
+            + self.persist.passenger_slots.len()
             + 1
         {
             let Some(vehicle) = next else {
                 return Some(root);
             };
             root = vehicle;
-            next = self
-                .native_vehicle_id(Target::Mob(vehicle))
-                .or_else(|| self.native_vehicle_id(Target::General(vehicle)));
+            next = self.parent_seat(vehicle);
         }
         None
     }
-    /// A live portal root carries a direct or indirect mount through complete objects.
+    fn parent_seat(&self, id: u32) -> Option<u32> {
+        self.native_vehicle_id(Target::Mob(id))
+            .or_else(|| self.native_vehicle_id(Target::General(id)))
+            .or_else(|| {
+                if self.persist.passenger_slots.is_empty() {
+                    None
+                } else {
+                    self.passenger_object_vehicle(id)
+                }
+            })
+    }
+
     /// Follow a rider's direct seat up to the moving hull. The hull may be
     /// out of its resident list for a physics update.
     pub(in crate::game) fn vehicle_carries_seat(&self, vehicle: u32, mut seat: u32) -> bool {
         for _ in 0..=self.mobs.len()
             + self.resident_entities.general.rows.len()
             + self.persist.off_level.len()
+            + self.persist.passenger_slots.len()
             + 1
         {
             if seat == vehicle {
                 return true;
             }
-            let Some(parent) = self
-                .native_vehicle_id(Target::Mob(seat))
-                .or_else(|| self.native_vehicle_id(Target::General(seat)))
-            else {
+            let Some(parent) = self.parent_seat(seat) else {
                 return false;
             };
             seat = parent;
@@ -214,7 +223,7 @@ impl Game<'_> {
     /// Use the server's seat order even for a hull borrowed by its tick.
     pub(in crate::game) fn native_indirect_passenger_ids(&self, vehicle: u32) -> Vec<u32> {
         let children = |id| {
-            self.seated_passengers(id)
+            self.native_passenger_seats(id)
                 .into_iter()
                 .rev()
                 .map(|(_, id, _)| id)
@@ -231,10 +240,37 @@ impl Game<'_> {
     }
 
     pub(super) fn vehicle_tree_contains_mount(&self, root: u32, mount: u32) -> bool {
-        self.entity(root).is_some()
-            && (self.mob_object(mount).is_some_and(|mob| !mob.removed)
-                || self.entity(mount).is_some())
-            && self.native_root_vehicle_id(mount, Target::Mob(mount)) == Some(root)
+        let Some(target) = self.level_entity(mount as i32).or_else(|| {
+            self.mob_object(mount)
+                .filter(|mob| !mob.removed)
+                .map(|_| Target::Mob(mount))
+        }) else {
+            return false;
+        };
+        self.entity(root).is_some() && self.native_root_vehicle_id(mount, target) == Some(root)
+    }
+
+    /// Include passengers carried only by the saved tree (e.g. an item on a
+    /// marker stand). Loaded seats use their object id as boarding order, as
+    /// in link_loaded_passenger. Keep retained seats for indirect traversal.
+    fn native_passenger_seats(&self, vehicle: u32) -> Vec<(i64, u32, bool)> {
+        let mut seats = self.seated_passengers(vehicle);
+        let Some(slots) = self.persist.passenger_slots.get(&vehicle) else {
+            return seats;
+        };
+        let len = seats.len();
+        for slot in slots {
+            if let super::persist::PassengerSlot::Live(id) = slot
+                && !seats.iter().any(|(_, rider, _)| rider == id)
+                && self.passenger_object_vehicle(*id) == Some(vehicle)
+            {
+                seats.push((i64::from(*id), *id, false));
+            }
+        }
+        if seats.len() != len {
+            seats.sort_by_key(|&(order, ..)| order);
+        }
+        seats
     }
 
     /// The entities riding this one (`Entity.getPassengers`), in `addPassenger`'s order
@@ -271,7 +307,7 @@ impl Game<'_> {
             return Some(seated.into_iter().map(|(_, _, handle)| handle).collect());
         }
         self.native_entity_target(entity)?;
-        let seats = self.seated_passengers(entity.id()).into_iter();
+        let seats = self.native_passenger_seats(entity.id()).into_iter();
         Some(seats.filter_map(|(_, id, _)| self.entity(id)).collect())
     }
     /// Whether any object rides the entity, including retained off-level passengers
@@ -300,7 +336,11 @@ impl Game<'_> {
             return Some(has_passenger);
         }
         self.native_entity_target(entity)?;
-        Some(self.seat_counts(entity.id()).0 != 0)
+        Some(
+            self.seat_counts(entity.id()).0 != 0
+                || self.persist.passenger_slots.contains_key(&entity.id())
+                    && !self.native_passenger_seats(entity.id()).is_empty(),
+        )
     }
     /// Every entity riding this one, at any depth (`Entity.getIndirectPassengers`): each
     /// passenger in boarding order, followed by those riding it. Traverse off-level
@@ -312,7 +352,7 @@ impl Game<'_> {
         // actually encountered; ordinary resident-only trees keep two buffers.
         let mut visited_off_level = Vec::new();
         let mut next: Vec<u32> = self
-            .seated_passengers(entity.id())
+            .native_passenger_seats(entity.id())
             .into_iter()
             .rev()
             .map(|(_, id, _)| id)
@@ -330,7 +370,7 @@ impl Game<'_> {
                 visited_off_level.push(passenger);
             }
             next.extend(
-                self.seated_passengers(passenger)
+                self.native_passenger_seats(passenger)
                     .into_iter()
                     .rev()
                     .map(|(_, id, _)| id),
@@ -380,7 +420,7 @@ impl Game<'_> {
     /// handle.
     pub(super) fn entity_controlling_passenger(&self, entity: EntityRef) -> Option<LivingRef> {
         let vehicle = self.native_entity_target(entity)?;
-        let first_id = self.seated_passengers(entity.id()).first()?.1;
+        let first_id = self.native_passenger_seats(entity.id()).first()?.1;
         let first = self.entity(first_id)?;
         let rider = self.native_entity_target(first)?;
         let is_player = matches!(rider, Target::Player | Target::Guest(_));
@@ -1827,12 +1867,18 @@ mod tests {
     /// Asks where `rider` gets off `vehicle`, on foot and riding, then has it really get off:
     /// all three must agree. Returns the spot.
     fn get_off(game: &mut Game<'_>, rider: EntityRef, vehicle: EntityRef) -> [f64; 3] {
+        let asked = request_dismount(game, rider, vehicle);
+        assert_eq!(game.entity_position(rider), Some(asked));
+        asked
+    }
+
+    fn request_dismount(game: &mut Game<'_>, rider: EntityRef, vehicle: EntityRef) -> [f64; 3] {
         let living = LivingRef::new(rider);
         let asked = vehicle.dismount_location(game, living).unwrap();
         assert!(game.entity_start_riding(rider, vehicle, true));
         assert_eq!(vehicle.dismount_location(game, living), Some(asked));
         assert!(game.entity_stop_riding(rider));
-        assert_eq!(game.entity_position(rider), Some(asked));
+        assert_eq!(game.entity_is_passenger(rider), Some(false));
         asked
     }
     /// The level holds exactly one dropped item, a single lead at `at`; takes it away.
@@ -1965,12 +2011,18 @@ mod tests {
             let past_strider = [-0.5, 64.0, 1.5];
             assert_near(get_off(game, player, boat), past_boat);
             assert_near(get_off(game, player, strider), past_strider);
-            game.as_guest(1, |game| {
-                assert_eq!(game.native_entity_target(player), Some(Target::Player));
-                assert_near(get_off(game, player, boat), past_boat);
-                assert_near(get_off(game, player, strider), past_strider);
-            })
-            .unwrap();
+            // Each guest turn commits its approved landing after detaching
+            // the seat. Boarding a second vehicle would supersede that move.
+            for (vehicle, expected) in [(boat, past_boat), (strider, past_strider)] {
+                let asked = game
+                    .as_guest(1, |game| {
+                        assert_eq!(game.native_entity_target(player), Some(Target::Player));
+                        request_dismount(game, player, vehicle)
+                    })
+                    .unwrap();
+                assert_near(asked, expected);
+                assert_eq!(game.entity_position(player), Some(asked));
+            }
         });
     }
 

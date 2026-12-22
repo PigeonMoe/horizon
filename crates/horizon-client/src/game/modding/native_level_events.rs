@@ -318,10 +318,9 @@ mod tests {
                     .iter()
                     .map(|b| format!("\\{b:02x}"))
                     .collect::<String>();
-                let call =
-                    horizon_mod_wasm::fixture::import_id("BackendMut", "level_block_break_effect")
-                        .unwrap();
-                let bytes = wat::parse_str(format!(
+                let calls = [("BackendMut", "level_block_break_effect")];
+                let call = horizon_mod_wasm::fixture::import_id(calls[0].0, calls[0].1).unwrap();
+                let wat = format!(
                     r#"(module
               (@custom "dylink.0" "\01\04\00\00\00\00")
               (import "env" "memory" (memory 1))
@@ -338,8 +337,9 @@ mod tests {
                 i64.const 16384 i64.const 32 i64.shl i64.const 16 i64.or))"#,
                     layout = *mod_api::wire::LAYOUT,
                     size = args.bytes().len()
-                ))
-                .unwrap();
+                );
+                let bytes =
+                    wat::parse_str(horizon_mod_wasm::fixture::by_name(&wat, &calls)).unwrap();
                 let module = horizon_mod_wasm::fixture::module(&bytes).unwrap();
                 module.scheduled_task(
                     game,

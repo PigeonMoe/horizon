@@ -78,13 +78,21 @@ fn a_no_ai_camel_runs_down_its_dash_clock() {
 fn a_no_ai_guardian_flops_on_land() {
     let ran = crate::mobs::world::with_built_test_world(
         &[],
-        |_, _| {},
+        |world, registry| {
+            world
+                .chunks
+                .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            world.set(8, 299, 8, stone).unwrap();
+        },
         |w, types| {
             let kind = Arc::new(types.types["minecraft:guardian"].clone());
             let mut m = Mob::new(1, kind, Vec3::new(8.5, 300.0, 8.5), 0.0);
             m.no_ai = true;
             m.persistent = true;
             m.on_ground = true;
+            let falling = -0.1;
+            m.velocity.y = falling;
             let mut test_level = crate::health::TestLevel::new(2);
             let mut events = Vec::new();
             assert!(tick(&mut m, w, &mut test_level.level(), &mut events));
@@ -93,15 +101,21 @@ fn a_no_ai_guardian_flops_on_land() {
                 "Guardian.aiStep's flop lifted it off the land"
             );
             assert!(
-                (m.velocity.y - 0.5).abs() < 1.0e-9,
+                (m.velocity.y - falling - 0.5).abs() < 1.0e-9,
                 "the flop's upward push: {}",
                 m.velocity.y
             );
+            // The local sound follows contact on the first upward tick.
+            assert!(m.extra.guardian_touched_ground);
+            assert!(tick(&mut m, w, &mut test_level.level(), &mut events));
+            assert!(events.iter().any(|e| matches!(
+                e,
+                crate::mobs::MobEvent::LocalSound("entity.guardian.flop", _, 1.0, 1.0)
+            )));
             assert!(
-                events
+                !events
                     .iter()
-                    .any(|e| matches!(e, crate::mobs::MobEvent::Sound("entity.guardian.flop", ..))),
-                "the flop is heard without AI"
+                    .any(|e| matches!(e, crate::mobs::MobEvent::Sound("entity.guardian.flop", ..)))
             );
         },
     );

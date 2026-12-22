@@ -387,14 +387,43 @@ fn a_growth_feature_configures_only_the_accepted_spawner() {
                 .sim(&mut w.level, &mut w.ticks)
                 .grow_tree(grower, origin, sapling)
         );
+        // Capture replays cells in first-write order. The origin is first
+        // cleared of its sapling, but the spawner is configured last.
+        w.level
+            .block_entities
+            .sort_by_key(|(at, ..)| (at.x, at.y, at.z));
         w
     };
 
     let ordinary = grow(None);
     assert_eq!(ordinary.name(origin), "minecraft:spawner");
-    let [(at, state, tag)] = &ordinary.level.block_entities[..] else {
-        panic!("the room configures exactly one spawner");
-    };
+    let chests = [origin.offset(-3, 0, 0), origin.offset(0, 0, 2)];
+    assert_eq!(ordinary.count("chest"), chests.len());
+    assert_eq!(ordinary.level.block_entities.len(), 1 + chests.len());
+    for chest in chests {
+        assert_eq!(ordinary.name(chest), "minecraft:chest");
+        let (_, state, tag) = ordinary
+            .level
+            .block_entities
+            .iter()
+            .find(|(at, ..)| *at == chest)
+            .expect("a dungeon chest receives its loot");
+        assert_eq!(*state, ordinary.level.block_state(chest));
+        assert_eq!(
+            tag.get(&"LootTable".into()),
+            Some(&Tag::String("minecraft:chests/simple_dungeon".into()))
+        );
+        assert!(matches!(
+            tag.get(&"LootTableSeed".into()),
+            Some(Tag::Long(_))
+        ));
+    }
+    let (at, state, tag) = ordinary
+        .level
+        .block_entities
+        .iter()
+        .find(|(at, ..)| *at == origin)
+        .expect("the room configures exactly one spawner");
     assert_eq!(*at, origin);
     assert_eq!(*state, ordinary.level.spawner);
     let nbt = Tag::Compound(tag.clone());
@@ -414,17 +443,41 @@ fn a_growth_feature_configures_only_the_accepted_spawner() {
     assert_eq!(allowed.name(origin), "minecraft:spawner");
     assert_eq!(allowed.level.block_entities, ordinary.level.block_entities);
 
-    let denied = grow(Some(HashSet::from([origin])));
-    assert_ne!(denied.name(origin), "minecraft:spawner");
-    assert!(
-        denied
+    for denied in [
+        HashSet::from([origin]),
+        HashSet::from([chests[0]]),
+        HashSet::from([origin, chests[0], chests[1]]),
+    ] {
+        let protected = grow(Some(denied.clone()));
+        for at in [origin, chests[0], chests[1]] {
+            assert!(
+                protected
+                    .level
+                    .growth_candidates
+                    .borrow()
+                    .iter()
+                    .any(|candidate| candidate.origin == origin
+                        && candidate.pos == at
+                        && candidate.structure)
+            );
+            if denied.contains(&at) {
+                assert_ne!(protected.name(at), ordinary.name(at));
+            } else {
+                assert_eq!(
+                    protected.level.block_state(at),
+                    ordinary.level.block_state(at)
+                );
+            }
+        }
+        let accepted: Vec<_> = ordinary
             .level
-            .growth_candidates
-            .borrow()
+            .block_entities
             .iter()
-            .any(|candidate| { candidate.pos == origin && candidate.structure })
-    );
-    assert!(denied.level.block_entities.is_empty());
+            .filter(|(at, ..)| !denied.contains(at))
+            .cloned()
+            .collect();
+        assert_eq!(protected.level.block_entities, accepted);
+    }
 }
 
 #[test]

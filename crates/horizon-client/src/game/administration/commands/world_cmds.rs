@@ -2141,7 +2141,7 @@ impl Game<'_> {
             };
             let vehicle_name = self.target_name(v);
             match target {
-                Target::Player => self.stop_riding(),
+                Target::Player => self.stop_riding_requested(),
                 Target::Mob(rider) => self.dismount_mob(rider),
                 Target::General(rider) => {
                     if let Some(vehicle) = super::super::native_entities::target_id(v) {
@@ -2187,7 +2187,7 @@ impl Game<'_> {
                 .for_player(target, |g| {
                     let vehicle = g.passenger_vehicle_target(Target::Player)?;
                     let vehicle_name = g.target_name(vehicle);
-                    g.stop_riding();
+                    g.stop_riding_requested();
                     Some(vehicle_name)
                 })
                 .flatten()

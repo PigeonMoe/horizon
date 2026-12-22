@@ -124,8 +124,9 @@ fn wat_bytes(bytes: &[u8]) -> String {
 /// A real Wasm package reads its own NBT through the hook's LevelHost import.
 /// Update the drop experience only after the three host replies match.
 fn wasm_reader() -> ModEntry {
-    let operation =
-        horizon_mod_wasm::fixture_import_id("LevelHost", "server_saved_attachment").unwrap();
+    let calls = [("LevelHost", "server_saved_attachment")];
+    let operation = horizon_mod_wasm::fixture::import_id(calls[0].0, calls[0].1).unwrap();
+    let subscribed = horizon_mod_wasm::fixture_export_id("Hooks", "subscribed").unwrap();
     let hook = horizon_mod_wasm::fixture_export_id("Hooks", "block_drops").unwrap();
     let mut subscriptions = Writer::new();
     subscriptions.put(&vec![("block_drops".to_owned(), 0i32, false)]);
@@ -195,7 +196,7 @@ fn wasm_reader() -> ModEntry {
         (@custom "dylink.0" "\01\04\00\00\00\00") (import "env" "memory" (memory 1)))"#,
     )
     .unwrap();
-    let module = wat::parse_str(format!(
+    let wat = format!(
         r#"(module
         (@custom "dylink.0" "\01\04\00\00\00\00")
         (import "env" "memory" (memory 1))
@@ -210,7 +211,7 @@ fn wasm_reader() -> ModEntry {
         (func (export "horizon_in") (param i32) (result i32)
             local.get 0 global.set $input_len i32.const 512)
         (func (export "horizon_hook") (param i32) (result i64) (local $identity_len i32)
-            local.get 0 i32.eqz if (result i64)
+            local.get 0 i32.const {subscribed} i32.eq if (result i64)
                 i64.const {subscription_reply}
             else local.get 0 i32.const {hook} i32.eq if (result i64)
                 {checks}
@@ -231,8 +232,8 @@ fn wasm_reader() -> ModEntry {
         output_fixed_len = flow.len() + output_tail.len(),
         hook_pointer = 3072_u64 << 32,
         layout = *mod_api::wire::LAYOUT,
-    ))
-    .unwrap();
+    );
+    let module = wat::parse_str(horizon_mod_wasm::fixture::by_name(&wat, &calls)).unwrap();
     let manifest = horizon_mod_package::manifest::Manifest::parse(&format!(
         "id = '{WASM}'\nname = 'Saved attachment fixture'\nversion = '1.0.0'\napi = '0.2'\nside = 'server'\ncapabilities = ['registries']\n\
          [wasm]\nsha512 = '{}'\ntoolchain = 'test'\nbuilt_with = 'test'\n", "a".repeat(128),

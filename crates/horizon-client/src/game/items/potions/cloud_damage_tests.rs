@@ -2,8 +2,8 @@ use super::*;
 use crate::game::native_entity_refs::tests::{bind_local_player, with_game};
 use horizon_client::{chunk::Chunk, motion::PlayerMotion};
 use mod_api::{
-    EntityDamageTargetPreEvent, Flow, Hooks, LevelRandomHost, LivingIncomingDamageEvent, ModEntry,
-    Mods,
+    EntityDamageTargetPreEvent, Flow, Hooks, LevelRandomHost, LivingDamagePostEvent,
+    LivingIncomingDamageEvent, ModEntry, Mods,
 };
 use std::sync::{
     Arc, Mutex,
@@ -19,6 +19,7 @@ const CLOUD_AT: Vec3 = Vec3::new(8.5, 64.0, 8.5);
 struct Observation {
     deny: AtomicBool,
     owners: Mutex<Vec<Option<(u128, [f64; 3])>>>,
+    incoming: Mutex<Vec<(i32, i32)>>,
     sources: Mutex<Vec<(i32, i32)>>,
 }
 
@@ -49,11 +50,26 @@ impl Hooks for Guard {
         assert_eq!(event.entity as u32, VICTIM);
         assert_eq!(event.source.damage_type, "minecraft:indirect_magic");
         self.0
-            .sources
+            .incoming
             .lock()
             .unwrap()
             .push((event.source.causing, event.source.direct));
         Flow::Continue
+    }
+
+    // Incoming runs before the target veto. Only an admitted hit reaches Post.
+    fn living_damage_post(
+        &self,
+        _: &mut dyn LevelRandomHost,
+        event: &mut LivingDamagePostEvent<'_>,
+    ) {
+        assert_eq!(event.entity as u32, VICTIM);
+        assert_eq!(event.source.damage_type, "minecraft:indirect_magic");
+        self.0
+            .sources
+            .lock()
+            .unwrap()
+            .push((event.source.causing, event.source.direct));
     }
 }
 
@@ -93,6 +109,10 @@ fn a_healing_cloud_damaging_undead_keeps_its_live_owner_and_direct_entity() {
                 cloud.age = 9;
                 assert!(g.tick_potion_cloud(cloud, &[], None));
                 assert_eq!(g.mobs[0].health, starting_health);
+                assert_eq!(
+                    *seen.incoming.lock().unwrap(),
+                    [(OWNER_ID, cloud.id as i32)]
+                );
                 assert!(seen.sources.lock().unwrap().is_empty());
 
                 seen.deny.store(false, Ordering::Relaxed);
@@ -102,6 +122,10 @@ fn a_healing_cloud_damaging_undead_keeps_its_live_owner_and_direct_entity() {
                 assert_eq!(
                     *seen.owners.lock().unwrap(),
                     [Some((OWNER, live.components())); 2]
+                );
+                assert_eq!(
+                    *seen.incoming.lock().unwrap(),
+                    [(OWNER_ID, cloud.id as i32); 2]
                 );
                 assert_eq!(*seen.sources.lock().unwrap(), [(OWNER_ID, cloud.id as i32)]);
             });
@@ -151,6 +175,7 @@ fn a_saved_healing_cloud_resolves_its_online_owner_after_reload() {
                 assert!(g.tick_potion_cloud(cloud, &[], None));
                 assert_eq!(g.mobs[0].health, starting_health - 3.0);
                 assert_eq!(*seen.owners.lock().unwrap(), [None]);
+                assert_eq!(*seen.incoming.lock().unwrap(), [(0, cloud_id as i32)]);
                 assert_eq!(*seen.sources.lock().unwrap(), [(0, cloud_id as i32)]);
                 assert_eq!(
                     potion_cloud_to_nbt(cloud, [4, 3, 2, 1], None).get("Owner"),
@@ -166,6 +191,7 @@ fn a_saved_healing_cloud_resolves_its_online_owner_after_reload() {
                 cloud.age = 29;
                 assert!(g.tick_potion_cloud(cloud, &[], None));
                 assert_eq!(g.mobs[0].health, starting_health);
+                assert_eq!(*seen.sources.lock().unwrap(), [(0, cloud_id as i32)]);
 
                 seen.deny.store(false, Ordering::Relaxed);
                 cloud.age = 49;
@@ -177,6 +203,14 @@ fn a_saved_healing_cloud_resolves_its_online_owner_after_reload() {
                         None,
                         Some((OWNER, live.components())),
                         Some((OWNER, live.components()))
+                    ]
+                );
+                assert_eq!(
+                    *seen.incoming.lock().unwrap(),
+                    [
+                        (0, cloud_id as i32),
+                        (RECONNECTED_ID as i32, cloud_id as i32),
+                        (RECONNECTED_ID as i32, cloud_id as i32)
                     ]
                 );
                 assert_eq!(
@@ -230,10 +264,17 @@ fn a_splash_healing_potion_uses_its_direct_entity_when_it_hurts_undead() {
                     g.mobs[0].health,
                     starting_health - if denied { 0.0 } else { 6.0 }
                 );
+                if denied {
+                    assert!(seen.sources.lock().unwrap().is_empty());
+                }
             }
             assert_eq!(
                 *seen.owners.lock().unwrap(),
                 [Some((OWNER, live.components())); 2]
+            );
+            assert_eq!(
+                *seen.incoming.lock().unwrap(),
+                [(OWNER_ID, PROJECTILE as i32); 2]
             );
             assert_eq!(
                 *seen.sources.lock().unwrap(),

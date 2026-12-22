@@ -560,8 +560,8 @@ mod tests {
         use horizon_client::mobs::Mob;
         use horizon_core::geometry::Vec3;
         use mod_api::{
-            EntityDamageTargetPreEvent, Flow, Hooks, LevelRandomHost, LivingIncomingDamageEvent,
-            ModEntry, Mods,
+            EntityDamageTargetPreEvent, Flow, Hooks, LevelRandomHost, LivingDamagePostEvent,
+            LivingIncomingDamageEvent, ModEntry, Mods,
         };
         use std::sync::{Arc, Mutex};
 
@@ -582,6 +582,7 @@ mod tests {
         #[derive(Default)]
         struct Observation {
             actors: Mutex<Vec<Option<(u128, String)>>>,
+            incoming: Mutex<Vec<(String, i32, i32)>>,
             sources: Mutex<Vec<(String, i32, i32)>>,
         }
 
@@ -617,12 +618,26 @@ mod tests {
             ) -> Flow {
                 assert_eq!(event.entity, PIG as i32);
                 let source = event.source;
-                self.seen.sources.lock().unwrap().push((
+                self.seen.incoming.lock().unwrap().push((
                     source.damage_type.to_owned(),
                     source.causing,
                     source.direct,
                 ));
                 Flow::Continue
+            }
+
+            fn living_damage_post(
+                &self,
+                _: &mut dyn LevelRandomHost,
+                event: &mut LivingDamagePostEvent<'_>,
+            ) {
+                assert_eq!(event.entity, PIG as i32);
+                let source = event.source;
+                self.seen.sources.lock().unwrap().push((
+                    source.damage_type.to_owned(),
+                    source.causing,
+                    source.direct,
+                ));
             }
         }
 
@@ -710,19 +725,24 @@ mod tests {
                         } else {
                             assert!(actors.is_empty(), "{scenario:?}");
                         }
+                        let expected_source = match live_id {
+                            Some(id) => (
+                                "minecraft:indirect_magic".into(),
+                                id as i32,
+                                fangs_id as i32,
+                            ),
+                            None => ("minecraft:magic".into(), 0, 0),
+                        };
+                        assert_eq!(
+                            seen.incoming.lock().unwrap().as_slice(),
+                            std::slice::from_ref(&expected_source),
+                            "{scenario:?}"
+                        );
                         if owner_abroad_on_load {
                             assert_eq!(game.mobs[0].health, starting_health);
                             assert!(sources.is_empty());
                         } else {
                             assert_eq!(game.mobs[0].health, starting_health - 6.0);
-                            let expected_source = match live_id {
-                                Some(id) => (
-                                    "minecraft:indirect_magic".into(),
-                                    id as i32,
-                                    fangs_id as i32,
-                                ),
-                                None => ("minecraft:magic".into(), 0, 0),
-                            };
                             assert_eq!(*sources, [expected_source], "{scenario:?}");
                         }
                     });

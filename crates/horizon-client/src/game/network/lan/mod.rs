@@ -2999,7 +2999,18 @@ impl Game<'_> {
                     }
                 }
                 HostEvent::Packet(conn, packet) => {
+                    let click = matches!(&*packet, play::Serverbound::ContainerClick(_));
                     self.lan_guest_packet(conn, *packet);
+                    // The player's turn is over. Apply a native click while its window
+                    // and backing still exist, before the next packet can close either.
+                    if click
+                        && self
+                            .lan
+                            .as_ref()
+                            .is_some_and(|host| !host.hub.native_menu_events.is_empty())
+                    {
+                        self.run_native_menu_events();
+                    }
                     if self
                         .lan
                         .as_ref()

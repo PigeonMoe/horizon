@@ -228,6 +228,27 @@ fn declared_growing_plant_pairs_survive_and_pop_in_both_directions() {
         assert!(b.can_survive(&mut level, &mut ticks, body_pos, body_state));
 
         b.set_block(&mut level, &mut ticks, support_pos, air, flags::UPDATE_ALL);
+        // Each unsupported segment schedules its own tick one tick later.
+        // Removing the head then notifies the adjacent body.
+        assert_eq!(level.block_state(head_pos), head_state);
+        for step in 1..=2 {
+            level.time += 1;
+            ticks.begin_handling_tick();
+            b.tick_scheduled(&mut level, &mut ticks);
+            ticks.end_handling_tick();
+            if step == 1 {
+                assert_eq!(
+                    level.block_state(head_pos),
+                    air,
+                    "first tick: {direction:?}"
+                );
+                assert_eq!(
+                    level.block_state(body_pos),
+                    body_state,
+                    "first tick: {direction:?}"
+                );
+            }
+        }
         assert_eq!(
             level.block_state(head_pos),
             air,

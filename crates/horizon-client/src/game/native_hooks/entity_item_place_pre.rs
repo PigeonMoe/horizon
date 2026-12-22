@@ -163,7 +163,7 @@ mod tests {
                         let inserted = placements(game);
                         *game.held_mut() = Some(stack.clone());
                         let handled = match kind {
-                            "minecraft:oak_boat" => game.place_boat(&stack),
+                            "minecraft:oak_boat" => game.place_boat(&stack, None),
                             "minecraft:minecart" => {
                                 game.place_minecart(&hit([8, 64, 8], [0, 1, 0]), &stack)
                             }

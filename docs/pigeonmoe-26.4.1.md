@@ -30,7 +30,9 @@ Slimefun dev.57 请配套升级 Horizon 26.4.1 的引擎程序、动态库、标
 
 珍珠落到其他区域时，持有投掷者的区域先派发 `ender_pearl_teleport`，允许调整落点、伤害或取消传送。引擎按最终位置检查 `player_teleport_pre`。取消后不移交玩家，也不扣血。获准后在落地时发出 `ender_pearl` 传送原因，随后按 `ender_pearl_damage` 检查脚部装备。免伤保留传送结果。
 
-### 菜单丢弃
+### 菜单点击和丢弃
+
+同一批数据中的点击会在关闭窗口前结算。插件的背包提供器在打开菜单的事件结束后仍以注册插件的身份访问档案。潜行状态以点击当时收到的按键为准，随后松开按键不会改变这次交互。
 
 从 dev.56 开始，手动丢弃会检查领地权限和实体生成许可。
 
@@ -102,3 +104,13 @@ python3 -B tools/pigeonmoe/probe_services.py "$WORK/services"
 带领地包的实例先停服，备份配置、旧插件、玩家档案和世界。若有旧版领地，在插件仓库运行 `python3 scripts/migrate_wasm_data.py "$INSTANCE" --world world`，按实际更换存档目录，旧路径可用 `--source` 指定。核实 `horizon-mod-data/purtmarsarea/areas.yml` 后停用旧版原生领地。将 `optional/purtmarsarea/instance/` 合并到 `instance/`，把 `optional/purtmarsarea/horizon-mods.txt` 的开关合并到实例同名文件，保留其余开关。执行 `./run-service.sh preflight` 核查包、标准库和迁移状态，启用后用 `/pa status` 检查领地数量。预检无法代替游戏内的权限检查。
 
 后台检查覆盖编译、包校验、插件注册、登录协议、浏览器会话和模拟行为。资源依赖的 `daily` 用例在 `tools/ci/ignored-tests/` 登记。使用 `horizon-server --dir DIR preflight` 可只读检查旧实例。生产切换前另行核对资源版本、额外插件、玩家档案及完整回滚备份。
+
+在 Slimefun 的 `codex/horizon-26.4.1` 分支可使用 `horizon/tools/check-worlds.py` 复跑插件相关的世界测试。资源目录须包含 26.4.1 的 `horizon-resources.json`，存档版本为 5141。将 `HORIZON_TEST_RESOURCES` 指向该目录后运行以下命令。
+
+```sh
+python3 "$SLIMEFUN/horizon/tools/check-worlds.py" --engine "$HORIZON" --suite pearls
+python3 "$SLIMEFUN/horizon/tools/check-worlds.py" --engine "$HORIZON" --suite plugins
+python3 "$SLIMEFUN/horizon/tools/check-worlds.py" --engine "$HORIZON" --suite regions
+```
+
+另在 `56aab962b` 的 macOS arm64 交付包上用协议 779 自动化客户端验证了登录、重连、指南和便携垃圾桶。测试使用本机白名单临时服。当前分支后续的引擎改动仍需随新版交付包验收，真人客户端和公网部署尚未验证。

@@ -1249,6 +1249,31 @@ impl Game<'_> {
                             at,
                         )
                     });
+                    if !canceled_block && let Some((at, block, face)) = clip {
+                        // A break during the impact must let the embedded arrow fall next tick.
+                        t.last_state = Some(self.world.block(block.x, block.y, block.z));
+                        // ThrownTrident ticks outside the generic projectile list. A guest
+                        // catcher has a mob-shaped collision id but is still a player.
+                        let shot = super::creatures::ProjectileHitter {
+                            id: t.id,
+                            kind: "minecraft:trident",
+                            position: at,
+                            owner: owner.map(|_| Who::Player).or(owner_who),
+                            guest: owner.and_then(|c| c.guest),
+                            arrow: true,
+                        };
+                        let pos = [block.x, block.y, block.z];
+                        if let Err(error) = self.projectile_block_impact(&shot, pos, at, face) {
+                            log::error!("trident block impact: {error}");
+                        }
+                        self.projectile_destructible_block_hit(
+                            &shot,
+                            t.owner_uuid,
+                            t.can_break.as_ref(),
+                            flight.length(),
+                            pos,
+                        );
+                    }
                     let clip = clip.map(|(at, block, face)| (back_off(at, flight), block, face));
                     if canceled_block && let Some((stop, _, _)) = clip {
                         t.position = stop;
@@ -1273,7 +1298,6 @@ impl Game<'_> {
                         t.position = stop;
                         t.velocity = Vec3::ZERO;
                         t.in_ground = true;
-                        t.last_state = Some(self.world.block(block.x, block.y, block.z));
                         t.shake = 7;
                         // `AbstractArrow.onHitBlock`: `setCritArrow(false)`.
                         t.critical = false;

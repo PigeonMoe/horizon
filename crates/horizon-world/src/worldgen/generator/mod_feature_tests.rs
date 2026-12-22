@@ -211,7 +211,9 @@ fn biome_marker_generator(
     let root = std::env::var_os("HORIZON_TEST_RESOURCES")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.local/horizon-client")
+                .join(horizon_core::VANILLA_VERSION)
         });
     assert!(
         root.join("worldgen/world_presets.json").exists(),
@@ -290,8 +292,11 @@ fn a_mod_feature_queries_the_chosen_biome_in_fixed_and_multi_noise_worlds() {
     )]);
 
     // Fixed-biome world (`minecraft:the_void`): marker places gold at the corner surface.
-    let fixed = biome_marker_generator(1, Some("minecraft:the_void"), "minecraft:plains");
-    let (chunk, _) = with_test_types(&types, || decorate(&fixed, center));
+    // The pipeline decodes feature types at construction, before decoration.
+    let (chunk, _) = with_test_types(&types, || {
+        let fixed = biome_marker_generator(1, Some("minecraft:the_void"), "minecraft:plains");
+        decorate(&fixed, center)
+    });
     let marker_y = (-64..320)
         .rev()
         .find(|&y| chunk.block_name(x, y, z) == "minecraft:gold_block");
@@ -302,8 +307,11 @@ fn a_mod_feature_queries_the_chosen_biome_in_fixed_and_multi_noise_worlds() {
 
     // Multi-noise overworld: first determine the biome chosen at the corner surface, then
     // verify the marker places diamond when `target` matches that biome and emerald otherwise.
-    let probe_gen = biome_marker_generator(1, None, "");
-    let (probe_chunk, _) = with_test_types(&types, || decorate(&probe_gen, center));
+    let (probe_gen, probe_chunk) = with_test_types(&types, || {
+        let probe_gen = biome_marker_generator(1, None, "");
+        let (chunk, _) = decorate(&probe_gen, center);
+        (probe_gen, chunk)
+    });
     let surface_y = (-64..320)
         .rev()
         .find(|&y| probe_chunk.block_name(x, y, z) == "minecraft:emerald_block")
@@ -312,8 +320,10 @@ fn a_mod_feature_queries_the_chosen_biome_in_fixed_and_multi_noise_worlds() {
     let chosen_name = probe_gen.data().biome_name(chosen_id).to_owned();
     assert_ne!(chosen_name, "minecraft:the_void");
 
-    let targeted = biome_marker_generator(1, None, &chosen_name);
-    let (targeted_chunk, _) = with_test_types(&types, || decorate(&targeted, center));
+    let (targeted_chunk, _) = with_test_types(&types, || {
+        let targeted = biome_marker_generator(1, None, &chosen_name);
+        decorate(&targeted, center)
+    });
     assert_eq!(
         targeted_chunk.block_name(x, surface_y, z),
         "minecraft:diamond_block",

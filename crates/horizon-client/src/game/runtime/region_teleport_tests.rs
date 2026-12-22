@@ -333,6 +333,15 @@ impl Bot {
     fn dimension(&self) -> String {
         self.seen.lock().unwrap().dimension.clone()
     }
+
+    /// At view distance two the client tracks a 7 by 7 square around the
+    /// player's chunk. Random spawn can be across either axis from (0, 0).
+    fn has_terrain_around(&self, position: [f64; 3]) -> bool {
+        let cx = (position[0].floor() as i32) >> 4;
+        let cz = (position[2].floor() as i32) >> 4;
+        let seen = self.seen.lock().unwrap();
+        (cx - 3..=cx + 3).all(|x| (cz - 3..=cz + 3).all(|z| seen.chunks.contains(&(x, z))))
+    }
 }
 
 /// Where the server holds a player: its place and level, and the region of the level that has them (None: the
@@ -989,16 +998,9 @@ fn bots_exploring_in_separate_regions_load_their_terrain_without_landing() {
         until(&mut game, "the terrain around the bots", 120, |g| {
             still += 1;
             still > 100
-                && bots.iter().all(|b| {
-                    let h = find(g, b.name).unwrap();
-                    let (cx, cz) = (
-                        (h.position[0].floor() as i32) >> 4,
-                        (h.position[2].floor() as i32) >> 4,
-                    );
-                    let seen = b.seen.lock().unwrap();
-                    (cx - 3..=cx + 3)
-                        .all(|x| (cz - 3..=cz + 3).all(|z| seen.chunks.contains(&(x, z))))
-                })
+                && bots
+                    .iter()
+                    .all(|b| b.has_terrain_around(find(g, b.name).unwrap().position))
         });
         // A third player joins at the world spawn, where no region is any more: a region is made there, and its
         // streamer loads the spawn's chunks.
@@ -1010,10 +1012,8 @@ fn bots_exploring_in_separate_regions_load_their_terrain_without_landing() {
         let charlie = joining.join().unwrap().unwrap();
         until(&mut game, "Charlie in a region of their own", 240, |g| {
             regions_of(g, Dim::Overworld) == before + 1
-                && find(g, "Charlie").is_some_and(|h| h.region.is_some())
-                && (-3..=3).all(|x| {
-                    (-3..=3).all(|z| charlie.seen.lock().unwrap().chunks.contains(&(x, z)))
-                })
+                && find(g, "Charlie")
+                    .is_some_and(|h| h.region.is_some() && charlie.has_terrain_around(h.position))
         });
         assert!(
             regions_of(&game, Dim::Overworld) >= 2,
@@ -1170,11 +1170,9 @@ fn a_big_fill_converges(regions: bool) {
         });
     }
     let mut waited = 0;
-    until(&mut game, "the terrain around Alpha", 120, |_| {
+    until(&mut game, "the terrain around Alpha", 120, |g| {
         waited += 1;
-        waited > 100
-            && (-3..=3)
-                .all(|x| (-3..=3).all(|z| bots[0].seen.lock().unwrap().chunks.contains(&(x, z))))
+        waited > 100 && find(g, "Alpha").is_some_and(|h| bots[0].has_terrain_around(h.position))
     });
     // Alpha lights the sky and the ground over 31 x 21 x 31 blocks from two chunks east to the third, then
     // hollows it out.
@@ -3303,11 +3301,9 @@ fn alpha_in_a_region_in<'a>(
         });
     }
     let mut waited = 0;
-    until(&mut game, "the terrain around Alpha", 120, |_| {
+    until(&mut game, "the terrain around Alpha", 120, |g| {
         waited += 1;
-        waited > 100
-            && (-3..=3)
-                .all(|x| (-3..=3).all(|z| bots[0].seen.lock().unwrap().chunks.contains(&(x, z))))
+        waited > 100 && find(g, "Alpha").is_some_and(|h| bots[0].has_terrain_around(h.position))
     });
     (game, bots)
 }

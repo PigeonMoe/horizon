@@ -3,6 +3,10 @@ use crate::mobs::Seen;
 use horizon_core::random::{EntityRandom, LegacyRandom};
 use std::sync::Arc;
 
+// Java Random(1234572).nextInt(4) is zero, so a mob still in the crowd
+// rolls a cramming hit. Seeds 0..40 all miss on their first draw.
+const CRAM_SEED: i64 = 1_234_572;
+
 fn floor_chunks(
     world: &mut crate::world::World,
     registry: &horizon_world::registry::BlockRegistry,
@@ -75,7 +79,7 @@ fn a_wet_or_crammed_frozen_enderman_is_hurt_by_the_freeze_first() {
             };
             for no_ai in [false, true] {
                 let mut teleported_before_cram = false;
-                for seed in 0..40 {
+                for seed in CRAM_SEED..CRAM_SEED + 40 {
                     let mut m = mob_with_seed(
                         types,
                         2,
@@ -88,6 +92,7 @@ fn a_wet_or_crammed_frozen_enderman_is_hurt_by_the_freeze_first() {
                     m.ticks_frozen = crate::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE;
                     m.age = 40;
                     let start = m.position;
+                    let start_hp = m.health;
                     let mut level = crate::health::TestLevel::new(0);
                     let mut events = Vec::new();
                     ai_and_finish_tick(
@@ -104,6 +109,7 @@ fn a_wet_or_crammed_frozen_enderman_is_hurt_by_the_freeze_first() {
                             Some(DamageKind::Freeze),
                             "freeze must precede cramming (no_ai={no_ai}, seed={seed})"
                         );
+                        assert_eq!(m.health, start_hp - 1.0, "teleported before cramming");
                         teleported_before_cram = true;
                         break;
                     }
@@ -238,7 +244,7 @@ fn freezing_cramming_block_walk_and_mod_hurts_teleport_inline() {
                 ..w.clone()
             };
             let mut cram_moved = false;
-            for seed in 0..40 {
+            for seed in CRAM_SEED..CRAM_SEED + 40 {
                 let mut m = mob_with_seed(
                     types,
                     2,
@@ -258,7 +264,7 @@ fn freezing_cramming_block_walk_and_mod_hurts_teleport_inline() {
             assert!(cram_moved, "cramming hurt must teleport enderman inline");
 
             let mut shulker_crammed = false;
-            for seed in 0..40 {
+            for seed in CRAM_SEED..CRAM_SEED + 40 {
                 let mut s = mob_with_seed(
                     types,
                     3,
@@ -390,7 +396,8 @@ fn walk_powder_snow_outlasts_a_cactus_teleport_and_freezes_across_a_move() {
                 "cactus hurt should teleport enderman for some seed"
             );
 
-            let mut z = mob_with_seed(types, 2, "minecraft:zombie", Vec3::new(3.5, 64.0, 0.5), 0);
+            // Undead are immune to freezing in 26.4.1.
+            let mut z = mob_with_seed(types, 2, "minecraft:pig", Vec3::new(3.5, 64.0, 0.5), 0);
             z.previous = Vec3::new(0.5, 64.0, 0.5);
             let mut level = crate::health::TestLevel::new(0);
             walk_and_freeze(&mut z, w, &mut level.level(), &mut Vec::new());

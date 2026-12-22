@@ -205,7 +205,12 @@ pub(crate) fn ask_providers<O, P: ?Sized + 'static, T: ?Sized>(
         {
             return Answer::Game;
         }
-        if let Some(handler) = get(&provider).and_then(|provider| call(provider, host)) {
+        if let Some(handler) = get(&provider).and_then(|provider| {
+            // A deferred menu refresh can query the provider after the opening
+            // hook has returned. Run it under its own mod, just like its handler.
+            let _guard = crate::mark_mod(owner, "capability_provider");
+            call(provider, host)
+        }) {
             return Answer::Mod(Capability {
                 handler,
                 owner: Some(owner),

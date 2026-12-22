@@ -159,6 +159,8 @@ mod client_information_updated_tests {
             crate::game::native_guest_turn_tests::with_guests(|game| {
                 game.options.dedicated = Some(Vec::new());
                 game.world_root = game.save.root.clone();
+                let spawn = [0.5, 64.0, 0.5];
+                crate::game::native_guest_turn_tests::load_spawn_area(game, spawn);
                 let host = game.lan.as_mut().unwrap();
                 horizon_client::lan::playerdata::save_now(
                     host.hub.guest(13).unwrap(),
@@ -167,7 +169,7 @@ mod client_information_updated_tests {
                 .unwrap();
                 host.hub.guests.update_all(|guest| guest.placed = false);
                 for (conn, expected) in [(12, true), (13, false)] {
-                    let first = game.lan_guest_joined(conn, &[], [0.5, 64.0, 0.5]);
+                    let first = game.lan_guest_joined(conn, &[], spawn);
                     assert_eq!(first, expected);
                     let guest = game.lan.as_ref().unwrap().hub.guest(conn).unwrap();
                     assert!(guest.placed);

@@ -1438,8 +1438,46 @@ impl Game<'_> {
         }
     }
     /// `BoatItem.use`: aim at a block or the water surface.
-    pub(super) fn place_boat(&mut self, stack: &ItemStack) -> bool {
-        let Some(boat) = self.boat_to_place(stack) else {
+    pub(super) fn place_boat(
+        &mut self,
+        stack: &ItemStack,
+        previous: Option<(super::Hit, bool)>,
+    ) -> bool {
+        use super::native_hooks::BlockClickAnswer;
+        use mod_api::InteractionResult as Answer;
+        let Some(hit) = self.boat_item_hit() else {
+            return false;
+        };
+        // A server UseItem has no block target. The boat's own fluid-aware ray
+        // supplies it. Do not ask twice for the same face of an integrated click.
+        let guarded = self.native_authoritative()
+            && mod_api::__private::listened(mod_api::HookId::RightClickBlock);
+        if let Some((_, allowed)) =
+            previous.filter(|(first, _)| first.pos == hit.pos && first.face == hit.face)
+        {
+            if !allowed {
+                return false;
+            }
+        } else if guarded {
+            match self.right_click_block(&hit, self.hand, Some(stack)) {
+                BlockClickAnswer::Go { use_item, .. } => {
+                    if !use_item.or(true) {
+                        return false;
+                    }
+                }
+                BlockClickAnswer::Canceled(answer) => {
+                    if matches!(answer, Answer::Success | Answer::SuccessServer) {
+                        self.swing_arm();
+                    }
+                    self.use_failed = answer == Answer::Fail;
+                    return self.use_failed || answer.consumes_action();
+                }
+            }
+        }
+        if guarded && self.held() != Some(stack) {
+            return false;
+        }
+        let Some(boat) = self.boat_to_place_at(stack, hit.point) else {
             return false;
         };
         if self.entity_item_place_cancelled(&boat.entity_type(), boat.position, Some(stack)) {
@@ -1485,11 +1523,13 @@ impl Game<'_> {
     /// The boat `BoatItem.use` would place for `stack` (its SUCCESS), or
     /// None when it aims at nothing (PASS) or the spot is taken (FAIL).
     pub(super) fn boat_to_place(&self, stack: &ItemStack) -> Option<Boat> {
+        self.boat_to_place_at(stack, self.boat_item_hit()?.point)
+    }
+    fn boat_to_place_at(&self, stack: &ItemStack, hit: [f64; 3]) -> Option<Boat> {
         let (wood, chest) = any_boat_wood(&stack.item)?;
         if !self.boat_models.has(wood, chest) {
             return None;
         }
-        let hit = self.boat_item_hit()?;
         let mut boat = Boat::new(
             self.next_entity + 1,
             Arc::from(wood),
