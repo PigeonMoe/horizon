@@ -242,7 +242,7 @@ impl Game<'_> {
         let Some(menu) = self.native_lifecycle.menu_throw else {
             return false;
         };
-        if self.menu_carried(menu) != Some(None) {
+        if !self.menu_throw_cursor_matches(menu) {
             return false;
         }
         let mut canceled = false;
@@ -257,8 +257,7 @@ impl Game<'_> {
         // Listeners may also have discarded the item without setting canceled.
         !canceled
             && self.transactions.len() == 1
-            && self.native_lifecycle.menu_throw == Some(menu)
-            && self.menu_carried(menu) == Some(None)
+            && self.menu_throw_cursor_matches(menu)
             && self.pending_menu_toss_position(id, mark).is_some()
     }
 

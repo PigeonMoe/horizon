@@ -59,6 +59,9 @@ impl GuestMenus {
     }
 
     pub(super) fn reset_quick_craft(&mut self, window: i32) {
+        if let Some(backed) = self.slot_places.as_mut() {
+            backed.reset_drag(window);
+        }
         if window == 0 {
             if let Some(menu) = self.crafting.inventory.as_mut() {
                 menu.reset_quick_craft();

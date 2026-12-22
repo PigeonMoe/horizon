@@ -226,6 +226,19 @@ fn main() {
         mod_api::testing::with_mods(loaded.mods.into(), || {
             use mod_api::HookId;
             let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+            // The load freezes one item table. Install both fixtures' materials
+            // before either guest can resolve its first item key.
+            let mut host = mod_api::testing::FakeHost::new();
+            host.registries
+                .resolve_items(
+                    ["enchanted_book", "white_stained_glass", "ghast_tear"]
+                        .into_iter()
+                        .chain(slimefun_player::GUIDE_ITEMS.iter().copied())
+                        .map(|name| {
+                            mod_api::Identifier::parse(&format!("minecraft:{name}")).unwrap()
+                        }),
+                )
+                .unwrap();
             if area_wasm {
                 purtmarsarea::check();
             }
@@ -247,7 +260,6 @@ fn main() {
             ] {
                 assert!(mod_api::__private::listened(hook), "missing {name}");
             }
-            let mut host = mod_api::testing::FakeHost::new();
             let package = inventory.iter().find(|p| p.id() == "slimefun").unwrap();
             check_commands(&mut host);
             let owner = 0x8c0e7dd0005e48a59d4928afb237bc91_u128;

@@ -629,7 +629,7 @@ fn tidy(slot: &mut Option<ItemStack>) {
 }
 
 /// Vanilla quick-craft count for one slot, based on the original carried stack.
-pub(crate) fn quick_craft_count(
+pub fn quick_craft_count(
     kind: u8,
     source: u32,
     slots: usize,

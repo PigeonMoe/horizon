@@ -919,6 +919,9 @@ impl Game<'_> {
             && let Some(menu) = self.native_lifecycle.menu_throw
             && menu.fields().player == player
         {
+            if std::mem::replace(&mut self.native_lifecycle.menu_throw_claimed, true) {
+                return Some(stack);
+            }
             return self.drop_from_menu_transaction(menu, stack);
         }
         // `throw_from_eyes` discards a vetoed toss, as `item_toss` always has: keep a copy so
@@ -953,10 +956,10 @@ impl Game<'_> {
                 .is_none_or(|tx| self.transaction_depth(&tx) != Some(0))
             || self.lan_acting.is_some()
             || self.menu(uuid, window) != Some(menu)
-            || self.menu_carried(menu) != Some(None)
+            || !self.menu_throw_cursor_matches(menu)
             || !self.player_drop_allowed(Some(conn))
             || self.menu(uuid, window) != Some(menu)
-            || self.menu_carried(menu) != Some(None)
+            || !self.menu_throw_cursor_matches(menu)
             || !self.menu_places_held_bound(conn, uuid)
         {
             return Some(stack);
@@ -967,7 +970,7 @@ impl Game<'_> {
         });
         if !id.is_some_and(|id| self.stage_menu_toss(id))
             || self.menu(uuid, window) != Some(menu)
-            || self.menu_carried(menu) != Some(None)
+            || !self.menu_throw_cursor_matches(menu)
             || !self.menu_places_held_bound(conn, uuid)
         {
             return Some(stack);

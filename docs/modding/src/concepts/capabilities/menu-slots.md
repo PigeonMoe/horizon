@@ -315,8 +315,16 @@ change notice the menu checks its places: it closes once one stops resolving (th
 gone), or once a `HeldItem` hand or a `ModItem` place no longer holds the stack bound when the slots were backed
 (another stack put in its place, another hotbar slot selected). A provider that changes its place by its own means,
 not through an `ItemPlace` write, is seen at the next click; back the slots again to show it at once. Stacks are values, so the bound stack is told apart by its item and components
-other than its contents. Slots past `places` stay the mod's own (`menu_clicked`). A drag, a number-key swap, a
-double-click collect or a throw on a backed menu is still the mod's to answer.
+other than its contents. The mod still receives button clicks on slots past `places`, number-key swaps,
+double-click collection and the throw key over a slot through `menu_clicked`.
+
+The server handles `QUICK_CRAFT` on backed menus. A left drag splits the carried stack evenly, a right drag
+places one item per slot, and a creative middle drag fills multiple slots. Decorations, output slots, the
+held container and slots whose handlers reject the item do not participate. Rebinding the menu clears a
+pending drag. The server checks the selected slots and cursor again before committing their changes together.
+
+With real storage bound, clicking outside the window drops the carried stack with the left button or one
+item with the right button. The manual drop checks run before the transaction commits. A veto restores the cursor.
 
 Backing the same window again replaces its places. A slot no longer backed (an empty list, or a shorter one) is
 emptied: it never keeps the copy it showed, which stays in the storage it came from. A backing that cannot be made

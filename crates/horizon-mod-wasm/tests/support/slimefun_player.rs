@@ -3,12 +3,30 @@
 use mod_api::{
     __private::{
         built,
-        game::{BackendMutRefOf, BackendRefOf},
+        game::{BackendMutRefOf, BackendRefOf, Fields, menu_ref},
     },
     prelude::*,
     testing::FakeHost,
     *,
 };
+use std::sync::Arc;
+
+pub(super) const GUIDE_ITEMS: &[&str] = &[
+    "name_tag",
+    "gray_stained_glass_pane",
+    "lime_stained_glass_pane",
+    "black_stained_glass_pane",
+    "knowledge_book",
+    "barrier",
+    "crafting_table",
+    "dropper",
+    "iron_ingot",
+    "flint_and_steel",
+    "observer",
+    "raw_iron",
+    "furnace",
+    "blast_furnace",
+];
 
 struct PlayerHost {
     game: FakeHost,
@@ -16,6 +34,8 @@ struct PlayerHost {
     before: Vec<i32>,
     guide_allowed: bool,
     paid_unlocks: Vec<i32>,
+    window: i32,
+    menu_items: Vec<Option<ItemStack>>,
 }
 
 impl Host for PlayerHost {
@@ -30,9 +50,12 @@ impl ServerHost for PlayerHost {
 }
 impl Backend for PlayerHost {}
 impl BackendMut for PlayerHost {}
-mod_api::impl_host_areas!(PlayerHost, except(config, items, players));
-mod_api::impl_server_host_areas!(PlayerHost, except(mod_state, players, services));
-mod_api::impl_backend_areas!(PlayerHost, except(keys, players));
+mod_api::impl_host_areas!(PlayerHost, except(config, items, players, recipes));
+mod_api::impl_server_host_areas!(
+    PlayerHost,
+    except(config, menus, mod_state, players, services)
+);
+mod_api::impl_backend_areas!(PlayerHost, except(keys, menus, players));
 mod_api::impl_backend_mut_areas!(PlayerHost, except(items, players));
 impl PlayersClientBackend for PlayerHost {}
 impl PlayersClientBackendMut for PlayerHost {}
@@ -52,6 +75,62 @@ impl ConfigHost for PlayerHost {
 impl ServicesServerHost for PlayerHost {
     fn commands(&mut self) -> &mut dyn Commands {
         &mut self.game.commands
+    }
+}
+
+impl ConfigServerHost for PlayerHost {
+    fn server_local_minute(&self) -> [i32; 5] {
+        [2026, 12, 22, 15, 30]
+    }
+}
+
+impl MenusServerHost for PlayerHost {
+    fn open_menu(
+        &mut self,
+        uuid: u128,
+        rows: u8,
+        _: Text,
+        items: Vec<Option<ItemStack>>,
+        replace: MenuReplace,
+    ) -> Result<Option<i32>, StackWriteError> {
+        assert!(self.player(uuid).is_some());
+        assert_eq!(replace, MenuReplace::CloseFirst);
+        assert_eq!(items.len(), usize::from(rows) * 9);
+        self.window += 1;
+        self.menu_items = items;
+        Ok(Some(self.window))
+    }
+
+    fn menu(&self, uuid: u128, window: i32) -> Option<MenuRef> {
+        let player = self.player(uuid)?;
+        (window == self.window).then(|| menu_ref(player, window, window as u64))
+    }
+}
+
+impl MenusClientBackend for PlayerHost {}
+impl MenusBackend for PlayerHost {
+    fn menu_slot(&self, menu: MenuRef, slot: usize) -> Option<Option<ItemStack>> {
+        assert_eq!(menu.fields().window, self.window);
+        self.menu_items.get(slot).cloned()
+    }
+}
+
+impl RecipesHost for PlayerHost {
+    fn recipes_of_type(&self, kind: &str) -> Arc<[Recipe]> {
+        let id = match kind {
+            "minecraft:smelting" => "minecraft:iron_ingot_from_smelting_raw_iron",
+            "minecraft:blasting" => "minecraft:iron_ingot_from_blasting_raw_iron",
+            _ => return Arc::from([]),
+        };
+        let ingot = self
+            .item_key(&Identifier::parse("minecraft:iron_ingot").unwrap())
+            .unwrap();
+        let mut recipe = Recipe::new(id, kind, Arc::new(serde_json::json!({})));
+        recipe
+            .ingredients
+            .push(Ingredient::of(vec!["minecraft:raw_iron".into()]));
+        recipe.results.push(ItemStack::new(ingot, 1).unwrap());
+        Arc::from([recipe])
     }
 }
 
@@ -95,7 +174,10 @@ impl PlayersServerHost for PlayerHost {
         owner: u128,
         _: &[PermissionContext],
     ) -> Result<PermissionRead, PermissionError> {
-        assert_eq!(node.name, "slimefun.command.guide");
+        assert!(matches!(
+            node.name.as_str(),
+            "slimefun.command.guide" | "slimefun.command.search"
+        ));
         assert!(self.player(owner).is_some());
         Ok(PermissionRead {
             value: PermissionValue::Boolean(self.guide_allowed),
@@ -130,6 +212,9 @@ impl PlayersBackend for PlayerHost {
 }
 
 impl PlayersBackendMut for PlayerHost {
+    fn player_play_sound(&mut self, _: PlayerRef, _: &str, _: SoundSource, _: f32, _: f32) -> bool {
+        true
+    }
     fn player_set_persistent_data(
         &mut self,
         player: PlayerRef,
@@ -169,6 +254,54 @@ impl ModStateServerHost for PlayerHost {
     }
 }
 
+fn check_guide(host: &mut PlayerHost, owner: u128) {
+    let material = |host: &PlayerHost, slot: usize| {
+        host.item_key_id(host.menu_items[slot].as_ref().unwrap().item())
+    };
+    let click = |host: &mut PlayerHost, slot, size| {
+        let window = host.window;
+        mod_api::dispatch_menu_clicked(host, owner, window, slot, 0, 0);
+        assert_eq!(host.window, window + 1, "click on slot {slot}");
+        assert_eq!(host.menu_items.len(), size, "click on slot {slot}");
+        mod_api::dispatch_menu_closed(host, owner, window);
+    };
+    assert_eq!(host.menu_items.len(), 54);
+    let search = host.menu_items.clone();
+    assert_eq!(material(host, 9), "minecraft:dropper");
+    click(host, 9, 27);
+    let recipe = host.menu_items.clone();
+    let output = recipe[16].as_ref().unwrap();
+    assert_eq!(output.count(), 1);
+    assert_eq!(
+        output
+            .components()
+            .unwrap()
+            .as_nbt()
+            .get(&"minecraft:custom_data".into())
+            .and_then(|tag| tag.get("PublicBukkitValues"))
+            .and_then(|tag| tag.get("slimefun:slimefun_item")),
+        Some(&Tag::String("IGNITION_CHAMBER".into()))
+    );
+    assert_eq!(material(host, 3), "minecraft:iron_ingot");
+    // Follow the actual ingredient shown by the guest. The host only supplies
+    // the two cooking recipes, leaving page construction and history to WASM.
+    click(host, 3, 36);
+    assert_eq!(material(host, 10), "minecraft:furnace");
+    assert_eq!(material(host, 13), "minecraft:raw_iron");
+    assert_eq!(material(host, 16), "minecraft:iron_ingot");
+    click(host, 34, 36);
+    assert_eq!(material(host, 10), "minecraft:blast_furnace");
+    click(host, 0, 27);
+    assert_eq!(host.menu_items, recipe);
+    click(host, 0, 54);
+    assert_eq!(host.menu_items, search);
+    let window = host.window;
+    mod_api::dispatch_menu_closed(host, owner, window);
+    println!(
+        "Slimefun guide passed search, recipe, both iron recipes and back (54/27/36/36/27/54)"
+    );
+}
+
 fn check_versions(host: &mut PlayerHost, version: &str) {
     // The panel uses an owner console. Check that the guest reports the version
     // of the installed package and that a low-level source gets no inventory.
@@ -205,10 +338,11 @@ pub(super) fn check(owner: u128, version: &str) -> FakeHost {
         before: vec![],
         guide_allowed: true,
         paid_unlocks: vec![],
+        window: 0,
+        menu_items: Vec::new(),
     };
     check_versions(&mut host, version);
     let item = Identifier::parse("minecraft:enchanted_book").unwrap();
-    host.game.registries.resolve_items([item.clone()]).unwrap();
     host.game.join(owner, 21);
     let player = host.player(owner).unwrap();
     let source = CommandSource::Player {
@@ -248,6 +382,24 @@ pub(super) fn check(owner: u128, version: &str) -> FakeHost {
             .get("slimefun:slimefun_guide_mode"),
         Some(&Tag::String("SURVIVAL_MODE".into())),
     );
+    // Older development packages use six rows for every recipe.
+    if !version
+        .strip_prefix("0.1.0-dev.")
+        .and_then(|n| n.parse::<u32>().ok())
+        .is_some_and(|n| n < 59)
+    {
+        let before = host.game.players.get(owner).unwrap().slots.clone();
+        execute(
+            &mut host,
+            "search",
+            vec![CommandArgument::new(
+                "query".into(),
+                CommandArgumentValue::String("IGNITION_CHAMBER".into()),
+            )],
+        );
+        check_guide(&mut host, owner);
+        assert_eq!(host.game.players.get(owner).unwrap().slots, before);
+    }
     host.guide_allowed = false;
     let slots = host.game.players.get(owner).unwrap().slots.clone();
     execute(&mut host, "guide", vec![]);

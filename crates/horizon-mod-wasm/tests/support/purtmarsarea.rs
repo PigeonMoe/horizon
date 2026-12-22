@@ -306,18 +306,6 @@ impl AreaHost {
 
 pub(super) fn check() {
     let mut host = AreaHost::default();
-    // The item table is frozen once per load, shared with the Slimefun probe.
-    host.game
-        .registries
-        .resolve_items(
-            [
-                "minecraft:enchanted_book",
-                "minecraft:white_stained_glass",
-                "minecraft:ghast_tear",
-            ]
-            .map(|id| Identifier::parse(id).unwrap()),
-        )
-        .unwrap();
     // Block state arguments sent back by a guest are validated against the
     // installed registry. The starter core uses one property-free glass state.
     mod_api::__private::resolve_block_keys(["minecraft:white_stained_glass"], |_| {

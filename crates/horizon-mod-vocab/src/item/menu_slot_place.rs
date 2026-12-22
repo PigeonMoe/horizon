@@ -343,6 +343,29 @@ impl MenuSlotPlace {
                 .handler(host, player)
                 .is_some_and(|(handler, slot)| handler.with_handler(|h| slot < h.size(host)))
     }
+
+    /// Storage-side limit for a proposed insertion. A drag needs the set of
+    /// accepting slots before dividing the stack, without doing trial writes.
+    pub fn insertion_limit(
+        self,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        item: &ItemResource,
+    ) -> u32 {
+        if !self.allows_insertion() {
+            return 0;
+        }
+        let Some((handler, slot)) = self.handler(host, player) else {
+            return 0;
+        };
+        handler.with_handler(|h| {
+            if slot < h.size(host) && h.is_valid(host, slot, item) {
+                h.capacity(host, slot, item)
+            } else {
+                0
+            }
+        })
+    }
 }
 
 struct ModMenuSlot {

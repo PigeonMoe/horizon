@@ -7,7 +7,7 @@ PigeonMoe 的 `Horizon` 分支 基于 [Horizon 26.4.1](https://github.com/horizo
 | 项目 | 旧版对照 | 26.4.1 候选版 | 部署方式 |
 | --- | --- | --- | --- |
 | Horizon | `50888ff47` | 以插件锁定的本分支提交为准 | 使用同一次构建的服务端程序和动态库 |
-| Slimefun | `76ae29ad8` | `0.1.0-dev.57` | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
+| Slimefun | `76ae29ad8` | `0.1.0-dev.59` | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
 | PurtmarsArea | `7bd2be0` | `2.1.1-horizon.33` | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
 
 [PigeonAuth 与面板 HTTPS](pigeonauth.md) 已接入服务端。认证进程采用 `PigeonMoe/PigeonAuth` 的 `5147389`（0.1.5），独立保存账号。HTTPS 由同机反向代理终止，面板只监听回环地址。未配置时沿用普通正版入口和私有面板。下文的两个游戏插件均不负责登录鉴权。
@@ -31,6 +31,8 @@ Slimefun dev.57 请配套升级 Horizon 26.4.1 的引擎程序、动态库、标
 珍珠落到其他区域时，持有投掷者的区域先派发 `ender_pearl_teleport`，允许调整落点、伤害或取消传送。引擎按最终位置检查 `player_teleport_pre`。取消后不移交玩家，也不扣血。获准后在落地时发出 `ender_pearl` 传送原因，随后按 `ender_pearl_damage` 检查脚部装备。免伤保留传送结果。
 
 ### 菜单点击和丢弃
+
+Slimefun dev.59 的配方页按内容显示 3、4 或 6 行。拖拽分堆和窗外丢弃需要同时升级引擎。使用插件提供的实物槽位时，引擎会在松开鼠标后核对光标、各槽内容及容量，整次提交或撤销。拖过按钮不会触发按钮操作。左键点击窗口外丢弃全部光标物品，右键仅丢一件。保护取消、投掷取消和实体生成拒绝都会撤销扣减。
 
 同一批数据中的点击会在关闭窗口前结算。插件的背包提供器在打开菜单的事件结束后仍以注册插件的身份访问档案。潜行状态以点击当时收到的按键为准，随后松开按键不会改变这次交互。
 

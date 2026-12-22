@@ -1,5 +1,5 @@
 //! Server menus for native mods (docs/modding/src/how-to/native-mods.md, "Server menus"): a vanilla chest menu (`generic_9x1` to `generic_9x6`) a mod opens
-//! for a player and fills with items to look at. No click moves anything:
+//! for a player and fills with items to look at. Without slot backings no click moves anything:
 //! each reaches the mod (`native_menu_clicked`), as does the menu's closing
 //! (`native_menu_closed`), and the client shows the menu as the server sends
 //! it again. A stock client shows it; nothing on the player's side. A trade
@@ -538,18 +538,64 @@ impl Game<'_> {
         }
     }
 
+    /// A slot THROW requires an empty cursor. An outside PICKUP pays from the
+    /// cursor instead. Recheck the exact remainder around every mutable hook.
+    pub(super) fn menu_throw_cursor_matches(&self, menu: MenuRef) -> bool {
+        self.native_lifecycle.menu_throw == Some(menu)
+            && self
+                .player_frozen_handover(menu.fields().player.uuid())
+                .is_none()
+            && self.menu_carried(menu).is_some_and(|carried| {
+                carried.as_ref() == self.native_lifecycle.menu_throw_remainder.as_deref()
+            })
+    }
+
+    /// AbstractContainerMenu.doClick at -999. Debit the finite cursor even
+    /// in creative. The item, its drop statistics and any cancellation refund
+    /// belong to the same root transaction as the cursor change.
+    fn drop_outside_menu(&mut self, menu: MenuRef, one: bool) {
+        let player = menu.fields().player;
+        if self.transaction_lifecycle() != mod_api::TransactionLifecycle::None
+            || self.player_is_spectator(player) != Some(false)
+            || self.player_frozen_handover(player.uuid()).is_some()
+        {
+            return;
+        }
+        let Some(Some(mut stack)) = self.menu_carried(menu) else {
+            return;
+        };
+        if one && stack.count > 1 {
+            self.native_lifecycle.menu_throw_remainder = Some(Box::new(ItemStack {
+                count: stack.count - 1,
+                ..stack.clone()
+            }));
+            stack.count = 1;
+        }
+        let seal = self.transaction_open();
+        let paid = self.game_extract(&menu.cursor(), &stack, stack.count, seal.transaction());
+        let commit = paid == stack.count && self.player_drop_stack(player, stack, true).is_none();
+        self.transaction_close(&seal, commit);
+    }
+
     /// A THROW over storage may be answered by a mod after checking its own access
-    /// rules. Scope the manual-drop checks to that dispatch, never to a button,
-    /// a programmatic reward, or another player's drop.
+    /// rules. Scope the manual-drop checks to that dispatch or an outside pickup,
+    /// never to a button, a programmatic reward, or another player's drop.
     fn dispatch_menu_click(&mut self, uuid: u128, window: i32, slot: i32, button: i32, mode: i32) {
+        let outside = mode == 0 && slot == -999;
         let target = (|| {
-            if mode != 4 || !matches!(button, 0 | 1) {
+            if (mode != 4 && !outside) || !matches!(button, 0 | 1) {
                 return None;
             }
             let menu = self.menu(uuid, window)?;
             let conn = self.native_conn(uuid)?;
-            let slot = usize::try_from(slot).ok()?;
             let (places, locked) = self.menu_places_snapshot(conn, window);
+            if outside {
+                return places
+                    .iter()
+                    .any(|p| !p.is_decoration())
+                    .then_some((menu, conn));
+            }
+            let slot = usize::try_from(slot).ok()?;
             if places.is_empty() {
                 return None;
             }
@@ -564,7 +610,15 @@ impl Game<'_> {
             &mut self.native_lifecycle.menu_throw,
             target.map(|(menu, _)| menu),
         );
-        self.native_menu_clicked(uuid, window, slot, button, mode);
+        let remainder = self.native_lifecycle.menu_throw_remainder.take();
+        let claimed = std::mem::take(&mut self.native_lifecycle.menu_throw_claimed);
+        if outside && let Some((menu, _)) = target {
+            self.drop_outside_menu(menu, button == 1);
+        } else {
+            self.native_menu_clicked(uuid, window, slot, button, mode);
+        }
+        self.native_lifecycle.menu_throw_claimed = claimed;
+        self.native_lifecycle.menu_throw_remainder = remainder;
         self.native_lifecycle.menu_throw = previous;
         if let Some((menu, conn)) = target
             && self.menu(uuid, window) == Some(menu)

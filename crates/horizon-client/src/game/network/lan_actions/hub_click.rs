@@ -356,7 +356,11 @@ impl Game<'_> {
                         };
                         let hosted = drag.map_or(&[][..], |(_, slots)| slots);
                         let engine = menus.map_or(&[][..], |m| m.quick_craft_slots(p.container));
-                        hosted.iter().chain(engine).copied().any(|slot| {
+                        let backed = menus
+                            .and_then(|m| m.slot_places.as_ref())
+                            .into_iter()
+                            .flat_map(|m| m.drag_slots(p.container));
+                        hosted.iter().chain(engine).copied().chain(backed).any(|slot| {
                             if !external {
                                 return guest
                                     .menu_slot_ref(slot)

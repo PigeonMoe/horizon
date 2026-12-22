@@ -2,7 +2,7 @@
 //! NeoForge 26.3's `StackCopySlot` and `ResourceHandlerSlot`. A mod opens its menu with
 //! `player_open_mod_menu` (arismoko/horizon#3384) and backs its container slots with
 //! `player_back_mod_menu_slots`. The guest's `native_menu` then mirrors those places, so the
-//! client sees ordinary synced slots, and a pickup or shift-click on the menu goes through the
+//! client sees ordinary synced slots, and pickups, shift-clicks and drags go through the
 //! places' own handlers in one transaction. Nothing runs per tick: the mirror is refreshed after
 //! each click on the menu and at each change notice (an `ItemPlace` write to the backing
 //! player's places, queued as `NativeMenuEvent::PlacesChanged` and taken after the write), and
@@ -47,6 +47,36 @@ pub(in crate::game) struct MenuSlotPlaces {
     mod_bound: Vec<(&'static str, u64, mod_api::ItemStack)>,
     /// A change notice is queued; further writes queue none until it is taken.
     noticed: bool,
+    /// The selection belongs to this binding, even if a new menu reuses its window id.
+    drag: Option<PlaceDrag>,
+}
+
+struct PlaceDrag {
+    kind: u8,
+    carried: mod_api::ItemStack,
+    slots: Vec<DragSlot>,
+}
+
+#[derive(PartialEq)]
+struct DragSlot {
+    slot: usize,
+    have: u32,
+    limit: u32,
+}
+
+impl MenuSlotPlaces {
+    pub(in crate::game) fn drag_slots(&self, window: i32) -> impl Iterator<Item = usize> + '_ {
+        self.drag
+            .iter()
+            .filter(move |_| self.window == window)
+            .flat_map(|drag| drag.slots.iter().map(|s| s.slot))
+    }
+
+    pub(in crate::game) fn reset_drag(&mut self, window: i32) {
+        if self.window == window {
+            self.drag = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -65,6 +95,7 @@ impl MenuSlotPlaces {
             held: [None, None],
             mod_bound: Vec::new(),
             noticed: false,
+            drag: None,
         }
     }
 }
@@ -289,6 +320,7 @@ impl Game<'_> {
             held,
             mod_bound,
             noticed: defer,
+            drag: None,
         });
         if replace_backing(entry, new) {
             lan.hub
@@ -877,7 +909,102 @@ impl Game<'_> {
         }
     }
 
-    /// A click on a backed menu (`AbstractContainerMenu.clicked`'s `PICKUP` and `QUICK_MOVE`),
+    /// QUICK_CRAFT packets select storage only. The release does all actual
+    /// writes together, after checking the cursor and selected slots again.
+    fn drag_menu_places(
+        &mut self,
+        conn: u32,
+        menu: MenuRef,
+        drag: Option<PlaceDrag>,
+        slot: i32,
+        button: i32,
+        locked: Option<usize>,
+    ) -> Option<PlaceDrag> {
+        let owner = menu.fields().player.uuid();
+        let guest = self.lan.as_ref()?.hub.guest(conn)?;
+        let kind = u8::try_from(button).ok()? >> 2;
+        if guest.spectator()
+            || kind > 2
+            || (kind == 2 && !guest.creative())
+            || self.player_frozen_handover(owner).is_some()
+        {
+            return None;
+        }
+        let carried = menu.carried(self)??;
+        let stage = button & 3;
+        if stage == 0 {
+            return (slot == -999 && drag.is_none()).then_some(PlaceDrag {
+                kind,
+                carried,
+                slots: Vec::new(),
+            });
+        }
+        let mut drag = drag.filter(|d| d.kind == kind && d.carried == carried)?;
+        let resource = mod_api::ItemResource::of(&carried);
+        if stage == 1 {
+            let slot = usize::try_from(slot).ok()?;
+            if !drag.slots.iter().any(|s| s.slot == slot)
+                && let Some(target) = drag_slot(self, menu, slot, locked, &resource)
+            {
+                drag.slots.push(target);
+            }
+            return Some(drag);
+        }
+        let count = drag.slots.len();
+        if stage != 2
+            || slot != -999
+            || count == 0
+            || (kind != 2 && count > carried.count() as usize)
+            || (kind == 2 && count == 1)
+        {
+            return None;
+        }
+        let bound = self.mod_bound_of(conn);
+        let host: &mut dyn ServerHost = self;
+        let _ = host.transaction(|host, tx| {
+            let cursor = menu.cursor();
+            let mut left = carried.count();
+            for target in drag.slots {
+                let DragSlot { slot, have, limit } = target;
+                if drag_slot(host, menu, slot, locked, &resource) != Some(target) {
+                    return Err(());
+                }
+                let total = horizon_client::menu::quick_craft_count(
+                    kind,
+                    carried.count(),
+                    count,
+                    have,
+                    limit,
+                    limit,
+                );
+                let add = total.saturating_sub(have);
+                if add == 0 {
+                    continue;
+                }
+                let place = ItemPlace::MenuSlot { menu, slot };
+                if place.insert(host, tx, &resource, add) != add
+                    || place.stack(host) != resource.to_stack(total)
+                {
+                    return Err(());
+                }
+                left = left.saturating_sub(add);
+            }
+            let spent = carried.count() - left;
+            if cursor.stack(host).as_ref() != Some(&carried)
+                || (spent > 0 && cursor.extract(host, tx, &resource, spent) != spent)
+                || cursor.stack(host) != resource.to_stack(left)
+                || host.menu(owner, menu.fields().window) != Some(menu)
+                || host.player_frozen_handover(owner).is_some()
+                || !mod_places_bound(host, &bound)
+            {
+                return Err(());
+            }
+            Ok(())
+        });
+        None
+    }
+
+    /// A click on a backed menu (`PICKUP`, `QUICK_MOVE` and `QUICK_CRAFT`),
     /// done through the places' handlers in one transaction; true when it was answered here,
     /// false to leave it to the mods (`native_menu_clicked`): a click in a menu no mod backed,
     /// on a container slot past the places, outside the menu, or of another kind. Before any
@@ -929,6 +1056,34 @@ impl Game<'_> {
             self.close_menu(uuid);
             return true;
         }
+        // Start and release have slot -999. A drag never fires a mod button,
+        // and the first non-drag click only cancels it, as in Menu::click.
+        let drag = self
+            .lan
+            .as_mut()
+            .and_then(|lan| lan.menus.get_mut(&conn)?.slot_places.as_mut())
+            .and_then(|backed| backed.drag.take());
+        if mode == 5 {
+            let next = self.drag_menu_places(conn, menu, drag, slot, button, locked);
+            if let Some(next) = next {
+                if let Some(backed) = self
+                    .lan
+                    .as_mut()
+                    .and_then(|lan| lan.menus.get_mut(&conn)?.slot_places.as_mut())
+                    .filter(|backed| backed.window == window)
+                {
+                    backed.drag = Some(next);
+                }
+            } else if self.refresh_menu_places(conn, uuid, menu)
+                && let Some(lan) = self.lan.as_mut()
+            {
+                lan.hub.resend_menu(conn, window, &self.world);
+            }
+            return true;
+        }
+        if drag.is_some() {
+            return true;
+        }
         let Ok(at) = usize::try_from(slot) else {
             return false;
         };
@@ -970,6 +1125,35 @@ impl Game<'_> {
         }
         true
     }
+}
+
+/// A slot must satisfy the menu rules and the actual backing handler. A
+/// decoration, locked hand or filtered stack never counts towards the split.
+fn drag_slot(
+    host: &mut dyn ServerHost,
+    menu: MenuRef,
+    slot: usize,
+    locked: Option<usize>,
+    resource: &mod_api::ItemResource,
+) -> Option<DragSlot> {
+    let mut limit = menu.slot_holds(host, slot, resource.as_stack())?;
+    match menu.slot_backing(host, slot)? {
+        mod_api::MenuSlotBacking::Place(place) if limit > 0 => {
+            limit = limit.min(place.insertion_limit(host, menu.fields().player, resource));
+        }
+        mod_api::MenuSlotBacking::Player(i) if i < 36 && Some(i) != locked => {}
+        _ => return None,
+    }
+    let shown = menu.slot(host, slot)?;
+    if limit == 0 || (ItemPlace::MenuSlot { menu, slot }).stack(host) != shown {
+        return None;
+    }
+    let have = match shown {
+        Some(s) if resource.matches(&s) && s.count() <= limit => s.count(),
+        None => 0,
+        _ => return None,
+    };
+    Some(DragSlot { slot, have, limit })
 }
 
 /// Unwraps container nesting and access-mode wrappers to the underlying storage root.
@@ -1288,6 +1472,144 @@ pub(super) mod tests {
             let guest = game.lan.as_ref().unwrap().hub.guest(1).unwrap();
             assert!(guest.inventory[9].is_none());
             assert!(guest.carried.is_none());
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_drag_splits_between_backpack_and_inventory_without_touching_buttons_or_results() {
+        use horizon_client::lan::guest::InboxItem;
+        use horizon_protocol::packets::play::{ContainerClick, Serverbound};
+
+        with_game(|game| {
+            let window = backpack_menu(game);
+            let menu = game.menu(123, window).unwrap();
+            let mut places = held_places(Hand::Main, 0..27);
+            places[2] = MenuSlotPlace::Decoration;
+            places[3] = places[3].into_result();
+            game.player_back_mod_menu_slots(menu.fields().player, window, places)
+                .unwrap();
+            edit_guest(game, |guest| {
+                guest.load_timeout = 0;
+                guest.game_mode = 0;
+                guest.inventory[9] = Some(ItemStack::new("minecraft:stone", 11));
+            });
+            let packets = |game: &mut Game<'_>, clicks: &[(i16, i8, i32)]| {
+                edit_guest(game, |guest| {
+                    for &(slot, button, input) in clicks {
+                        let packet = Serverbound::ContainerClick(ContainerClick {
+                            container: window,
+                            state: 0,
+                            slot,
+                            button,
+                            input,
+                            changed: Vec::new(),
+                            carried: None,
+                        });
+                        guest.inbox.push_back(InboxItem::Packet(packet, None));
+                    }
+                });
+                // Each batch is a new game tick, with its own packet drain.
+                game.level_pass.packets_drained = false;
+                game.tick_lan_packets();
+                let guest = game
+                    .lan
+                    .as_ref()
+                    .unwrap()
+                    .hub
+                    .guest(1)
+                    .expect("guest still placed");
+                assert!(guest.inbox.is_empty(), "a pending packet remains");
+                assert_eq!(game.menu(123, window), Some(menu), "window disappeared");
+            };
+            // Select the same slot twice, a button, an output and the held box.
+            // Only two real backpack slots and one inventory slot participate.
+            packets(game, &[(27, 0, 0), (-999, 0, 5), (0, 1, 5), (1, 1, 5)]);
+            assert_eq!(held_slot(0).amount(game), 0);
+            assert_eq!(menu.cursor().amount(game), 11);
+            packets(
+                game,
+                &[
+                    (0, 1, 5),
+                    (2, 1, 5),
+                    (3, 1, 5),
+                    (54, 1, 5),
+                    (28, 1, 5),
+                    (-999, 2, 5),
+                ],
+            );
+            let player_slot = ItemPlace::MenuSlot { menu, slot: 28 };
+            assert_eq!(held_slot(0).amount(game), 3);
+            assert_eq!(held_slot(1).amount(game), 3);
+            assert_eq!(player_slot.amount(game), 3);
+            assert_eq!(held_slot(2).amount(game) + held_slot(3).amount(game), 0);
+            assert_eq!(menu.cursor().amount(game), 2);
+            // A stray outside pickup cancels a drag without dropping the cursor.
+            packets(game, &[(-999, 0, 5), (0, 1, 5), (-999, 0, 0), (-999, 2, 5)]);
+            assert_eq!(held_slot(0).amount(game), 3);
+            assert_eq!(menu.cursor().amount(game), 2);
+            packets(game, &[(-999, 4, 5), (1, 5, 5), (28, 5, 5), (-999, 6, 5)]);
+            assert_eq!(held_slot(1).amount(game), 4);
+            assert_eq!(player_slot.amount(game), 4);
+            assert_eq!(menu.cursor().amount(game), 0);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_drag_rolls_back_changed_slots_and_checks_creative_and_window_state() {
+        with_game(|game| {
+            let window = backpack_menu(game);
+            let menu = game.menu(123, window).unwrap();
+            let bind = |game: &mut Game<'_>| {
+                game.player_back_mod_menu_slots(
+                    menu.fields().player,
+                    window,
+                    held_places(Hand::Main, 0..27),
+                )
+                .unwrap();
+            };
+            bind(game);
+            edit_guest(game, |guest| {
+                guest.game_mode = 0;
+                guest.carried = Some(ItemStack::new("minecraft:stone", 9));
+            });
+            let select = |game: &mut Game<'_>, kind| {
+                for (slot, stage) in [(-999, 0), (0, 1), (28, 1)] {
+                    assert!(game.place_menu_click(123, window, slot, kind * 4 + stage, 5));
+                }
+            };
+            let release = |game: &mut Game<'_>, kind| {
+                assert!(game.place_menu_click(123, window, -999, kind * 4 + 2, 5));
+            };
+            select(game, 0);
+            edit_guest(game, |g| {
+                g.inventory[10] = Some(ItemStack::new("minecraft:dirt", 1))
+            });
+            release(game, 0);
+            assert_eq!(held_slot(0).amount(game), 0);
+            assert_eq!(menu.cursor().amount(game), 9);
+            assert_eq!(
+                game.lan.as_ref().unwrap().hub.guest(1).unwrap().inventory[10],
+                Some(ItemStack::new("minecraft:dirt", 1))
+            );
+            edit_guest(game, |g| g.inventory[10] = None);
+            select(game, 0);
+            bind(game);
+            release(game, 0);
+            select(game, 0);
+            assert!(game.place_menu_click(123, window, -999, 0, 6));
+            release(game, 0);
+            select(game, 2);
+            release(game, 2);
+            assert_eq!(held_slot(0).amount(game), 0);
+            assert_eq!(menu.cursor().amount(game), 9);
+            edit_guest(game, |g| g.game_mode = 1);
+            select(game, 2);
+            release(game, 2);
+            assert_eq!(held_slot(0).amount(game), 64);
+            assert_eq!(ItemPlace::MenuSlot { menu, slot: 28 }.amount(game), 64);
+            assert_eq!(menu.cursor().amount(game), 0);
         });
     }
 
@@ -2165,6 +2487,7 @@ pub(super) mod tests {
                 held: [None, None],
                 mod_bound: Vec::new(),
                 noticed,
+                drag: None,
             })
         };
         let mut entry = None;

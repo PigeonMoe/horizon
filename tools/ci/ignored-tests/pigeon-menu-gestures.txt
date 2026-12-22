@@ -1,0 +1,4 @@
+# Native backed menus must apply gestures through their inventory handlers.
+horizon-client game::native_menu_places::tests::a_drag_rolls_back_changed_slots_and_checks_creative_and_window_state lib daily resources
+horizon-client game::native_menu_places::tests::a_drag_splits_between_backpack_and_inventory_without_touching_buttons_or_results lib daily resources
+horizon-client game::native_menu_throw_tests::outside_clicks_drop_the_carried_stack_only_after_admission lib daily resources
