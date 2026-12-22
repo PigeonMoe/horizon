@@ -60,10 +60,17 @@ mod_api::impl_server_host_areas!(
     AreaHost,
     except(boss_bars, config, mod_state, players, services)
 );
-mod_api::impl_backend_areas!(AreaHost, except(block_states, entities, players));
+mod_api::impl_backend_areas!(AreaHost, except(block_states, entities, levels, players));
 
-// The same explosion list reaches Slimefun's cargo filter protection. Its
-// lookup needs the loaded level even when this test has no machines in it.
+// Slimefun checks the carrier and block entity for each position left in
+// the explosion list, including positions outside the protected claim.
+impl LevelsClientBackend for AreaHost {}
+impl LevelsBackend for AreaHost {
+    fn level_block(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockKey> {
+        LevelsBackend::level_block(&self.game, level, pos)
+    }
+}
+
 impl EntitiesHost for AreaHost {
     fn level(&self, dimension: &str) -> Option<LevelRef> {
         self.game.level(dimension)
