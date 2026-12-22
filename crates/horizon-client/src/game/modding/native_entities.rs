@@ -193,6 +193,33 @@ impl Game<'_> {
     fn joins_pending(&self) -> bool {
         horizon_client::join_seq::JoinSeq::latest() > self.persist.joined_seq
     }
+    /// Only a new, still-held item may be admitted before the root commit
+    /// publishes its queues. Never flush a sibling to get to it, or change
+    /// the insertion order in which join listeners see entities.
+    pub(in crate::game) fn pending_menu_toss_position(
+        &self,
+        id: u32,
+        mark: horizon_client::join_seq::JoinSeq,
+    ) -> Option<[f64; 3]> {
+        if !self.native_lifecycle.held_joins.is_empty()
+            || self.removal_pending(&Target::Item(id))
+            || !self
+                .native_lifecycle
+                .pending_item_spawns
+                .iter()
+                .any(|spawn| spawn.0 == id)
+        {
+            return None;
+        }
+        let (_, first, seq) = self.next_unannounced(self.persist.joined_seq, &[], None)?;
+        if first != id || seq < mark {
+            return None;
+        }
+        let item = self.dropped.iter().rev().find(|item| item.id == id)?;
+        let p = item.position;
+        (item.thrower.is_some() && self.stack_spawns(&item.stack)).then_some([p.x, p.y, p.z])
+    }
+
     /// Tells `native_entity_join_level` once for every entity added since the
     /// last call, of any kind, in insertion order. A mod that cancels takes
     /// the entity back out here,
@@ -257,14 +284,16 @@ impl Game<'_> {
             let mut canceled = false;
             let dimension = self.dim.id();
             self.construct_joining(id, &kind);
-            self.native_entity_join_level(
-                dimension,
-                id,
-                &kind,
-                [at.x, at.y, at.z],
-                loaded_from_disk,
-                &mut canceled,
-            );
+            if !self.take_admitted_menu_toss(id) {
+                self.native_entity_join_level(
+                    dimension,
+                    id,
+                    &kind,
+                    [at.x, at.y, at.z],
+                    loaded_from_disk,
+                    &mut canceled,
+                );
+            }
             let spawn = self
                 .native_lifecycle
                 .pending_item_spawns

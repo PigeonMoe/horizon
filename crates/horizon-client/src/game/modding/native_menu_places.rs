@@ -663,12 +663,15 @@ impl Game<'_> {
 
     /// One batch per root commit, before any storage becomes final. A queued mirror
     /// update may cover several commits, so it cannot serve as the notification boundary.
-    pub(in crate::game) fn validate_menu_changes(&mut self, tx: &Transaction) -> bool {
+    pub(in crate::game) fn prepare_menu_changes(
+        &mut self,
+        tx: &Transaction,
+    ) -> Option<Vec<(u32, MenuRef, usize)>> {
         if !mod_api::__private::has_part_hook(HookId::MenuSlotChanged) {
-            return true;
+            return Some(Vec::new());
         }
         let Some(lan) = &self.lan else {
-            return true;
+            return Some(Vec::new());
         };
         let mut menus: Vec<_> = lan
             .menus
@@ -693,24 +696,13 @@ impl Game<'_> {
                 continue;
             }
             let mut main = self.read_backed_stacks(menu, count);
-            let Some(lan) = &self.lan else {
-                return false;
-            };
-            let Some(backed) = lan.menus.get(&conn).and_then(|m| m.slot_places.as_ref()) else {
-                return false;
-            };
+            let backed = self.lan.as_ref()?.menus.get(&conn)?.slot_places.as_ref()?;
             let changes = diff_input_changes(&backed.last_stacks, &main, &backed.take_only);
             if changes.is_empty() {
                 continue;
             }
             main.extend((count..size).map(|slot| ItemPlace::MenuSlot { menu, slot }.stack(self)));
-            let Some(open) = self
-                .lan
-                .as_ref()
-                .and_then(|lan| lan.hub.guest(conn)?.menu.as_ref())
-            else {
-                return false;
-            };
+            let open = self.lan.as_ref()?.hub.guest(conn)?.menu.as_ref()?;
             let pos = open.pos.map(|(x, y, z)| [x, y, z]);
             let context = MenuSlotContext::new(Some(uuid), pos, vec![main]);
             let mut writes = Vec::new();
@@ -721,10 +713,17 @@ impl Game<'_> {
                 writes: &mut writes,
             });
             if !self.apply_menu_slot_writes(menu, count, tx, &writes) {
-                return false;
+                return None;
             }
             accepted.push((conn, menu, count));
         }
+        Some(accepted)
+    }
+
+    pub(in crate::game) fn acknowledge_menu_changes(
+        &mut self,
+        accepted: Vec<(u32, MenuRef, usize)>,
+    ) {
         // A later rejection rolls back earlier menus too. Acknowledge only after all
         // listeners succeed, including any input replacements they requested.
         for (conn, menu, count) in accepted {
@@ -738,7 +737,6 @@ impl Game<'_> {
             }
             self.queue_menu_refresh(conn, menu.fields().player.uuid());
         }
-        true
     }
 
     /// Validates and applies `writes` to backed slots `0..count` inside `tx`. Returns `false` if

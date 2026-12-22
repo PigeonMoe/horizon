@@ -120,6 +120,8 @@ pub(super) struct NativeLifecycle {
     /// Tossed item entities `item_toss` is still asking about, innermost last: a join flush
     /// stops before them, so a cancel never takes back an entity already announced.
     pub(super) held_joins: Vec<u32>,
+    /// The backed menu currently dispatching a manual THROW to a mod, if any.
+    pub(super) menu_throw: Option<mod_api::MenuRef>,
     /// Tossed item entities a listener asked to hand back to the thrower if it cancels
     /// (`item_entity_return_on_cancel`); each toss clears its own id once it is decided.
     pub(super) return_on_cancel: Vec<u32>,

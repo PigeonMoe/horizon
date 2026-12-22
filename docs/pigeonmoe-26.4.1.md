@@ -7,8 +7,8 @@ PigeonMoe 的 `Horizon` 分支 基于 [Horizon 26.4.1](https://github.com/horizo
 | 项目 | 旧版对照 | 26.4.1 候选版 | 部署方式 |
 | --- | --- | --- | --- |
 | Horizon | `50888ff47` | 以插件锁定的本分支提交为准 | 使用同一次构建的服务端程序和动态库 |
-| Slimefun | `76ae29ad8` | `0.1.0-dev.33` | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
-| PurtmarsArea | `7bd2be0` | `2.1.1-horizon.32` | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
+| Slimefun | `76ae29ad8` | `0.1.0-dev.56` | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
+| PurtmarsArea | `7bd2be0` | `2.1.1-horizon.33` | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
 
 [PigeonAuth 与面板 HTTPS](pigeonauth.md) 已接入服务端。认证进程采用 `PigeonMoe/PigeonAuth` 的 `5147389`（0.1.5），独立保存账号。HTTPS 由同机反向代理终止，面板只监听回环地址。未配置时沿用普通正版入口和私有面板。下文的两个游戏插件均不负责登录鉴权。
 
@@ -23,6 +23,12 @@ PigeonMoe 的 `Horizon` 分支 基于 [Horizon 26.4.1](https://github.com/horizo
 - 领地保护。补齐玩家与载具移动、跨维度传送、容器、丢弃与拾取、附魔、红石、生长、邻居更新、投射物、药水和爆炸的事件。骑乘时用按键打开背包也检查坐骑所在方块。领地与 Slimefun 使用新版权限声明和跨插件事件。
 - 档案同步。按来源处理 26.2、26.3 和 26.4.1 快照，接入玩家档案采集、预告校验、暂存、交接确认和断线恢复。只保留 Horizon 原生跨服交接和离线数据转换，移除旧服外部 SQL 同步通道。
 - 管理。面板按加载状态与 `panel-plugins/*.toml` 显示允许的固定操作，见[服务端文档](server.md)。控制台和 RCON 的所有者执行已解析的管理员模组命令时，默认 WASM 预算为 500 毫秒。普通命令和事件默认 100 毫秒，嵌套调用沿用外层剩余预算。
+
+### 菜单丢弃与升级
+
+Slimefun dev.56 需要本次更新的 Horizon 服务端。请一起替换引擎程序、动态库、标准库和插件包，保留实例配置、玩家与世界数据。旧版引擎仍能识别插件的 API 版本，但缺少手动丢弃的领地检查与实体生成否决保护。
+
+实物槽由插件判断是否允许 Q 或 Ctrl+Q。插件在最外层事务内从实际库存精确取出物品，再调用 `player.drop_stack(host, stack, true)`。收到拒绝时应中止整个事务。即使有监听器请求返还，也不要额外补发物品。引擎在菜单写入校验后询问掉落物能否加入世界，否决时回滚原槽。需要更新显示或持久化缓存的插件应在事务关闭后重读库存。
 
 ## 从源码复现
 

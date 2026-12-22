@@ -1,0 +1,4 @@
+# Atomic throws from backed menus exercise real guest inventories and item entities.
+# PACKAGE TEST TARGET daily REASON, sorted.
+horizon-client game::native_menus::throw_tests::a_mod_menu_throw_obeys_protection_and_refunds_exactly_once lib daily resources
+horizon-client game::transactions::menu_toss_tests::menu_toss_requires_both_valid_slot_writes_and_one_successful_join lib daily resources

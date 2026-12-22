@@ -43,6 +43,9 @@ pub(super) struct EntityJournal {
     mob_removed: HashMap<u32, bool>,
     /// The join and leave announcements held for the root commit, in order.
     announcements: Vec<Announcement>,
+    /// The one player throw whose admission is required to commit this menu click.
+    /// Only a root journal can own one, so child merges never transfer it.
+    menu_toss: Option<u32>,
     /// Each raw record a spawn wrote over in `persist.anon` (by kind and position: an end
     /// crystal standing there keeps its own there), as it was before the first such spawn.
     anon: Vec<KeptAnon>,
@@ -106,6 +109,8 @@ pub(super) struct Committing {
     /// The entity whose removal is running: it reads as present until it has run, as it does
     /// outside a transaction.
     removing: Option<u32>,
+    /// Already checked while its source inventory could still be restored.
+    admitted_toss: Option<u32>,
 }
 
 /// Takes the commit it pushed, and any a listener's left, off the stack when it ends, however
@@ -196,6 +201,76 @@ impl Game<'_> {
             ..EntityJournal::default()
         }
     }
+    /// Pair one tentative player throw with the root storage edit that paid for it.
+    /// A nested transaction, a different level or a join already being published
+    /// cannot make this promise. The caller aborts the edit on refusal.
+    pub(in crate::game) fn stage_menu_toss(&mut self, id: u32) -> bool {
+        let [root] = self.transactions.levels.as_slice() else {
+            return false;
+        };
+        if root.dimension != Some(self.dim)
+            || self.native_lifecycle.menu_throw.is_none()
+            || root.action.is_some()
+            || !self.transactions.closing.is_empty()
+            || !self.transactions.committing.is_empty()
+            || root.lifetimes.menu_toss.is_some()
+            || root.lifetimes.arrivals.contains(&id)
+            || self
+                .pending_menu_toss_position(id, root.lifetimes.mark)
+                .is_none()
+        {
+            return false;
+        }
+        self.transactions[0].lifetimes.menu_toss = Some(id);
+        true
+    }
+
+    /// Decide just the toss after all tentative menu writes. The normal entity
+    /// queue still owns publication, including any items a listener spawned.
+    pub(super) fn admit_menu_toss(&mut self) -> bool {
+        let root = &self.transactions[0];
+        let Some(id) = root.lifetimes.menu_toss else {
+            return true;
+        };
+        let mark = root.lifetimes.mark;
+        if root.dimension != Some(self.dim) || self.transactions.len() != 1 {
+            return false;
+        }
+        let Some(position) = self.pending_menu_toss_position(id, mark) else {
+            return false;
+        };
+        let Some(menu) = self.native_lifecycle.menu_throw else {
+            return false;
+        };
+        if self.menu_carried(menu) != Some(None) {
+            return false;
+        }
+        let mut canceled = false;
+        self.native_entity_join_level(
+            self.dim.id(),
+            id,
+            "minecraft:item",
+            position,
+            false,
+            &mut canceled,
+        );
+        // Listeners may also have discarded the item without setting canceled.
+        !canceled
+            && self.transactions.len() == 1
+            && self.native_lifecycle.menu_throw == Some(menu)
+            && self.menu_carried(menu) == Some(None)
+            && self.pending_menu_toss_position(id, mark).is_some()
+    }
+
+    /// The exemption belongs to this commit alone. Telling's guard clears
+    /// even an unused exemption on return or unwind.
+    pub(in crate::game) fn take_admitted_menu_toss(&mut self, id: u32) -> bool {
+        let Some(commit) = committing_in(&mut self.transactions.committing, self.dim) else {
+            return false;
+        };
+        commit.admitted_toss.take_if(|toss| *toss == id).is_some()
+    }
+
     /// Holds `announcement` for the root commit when a transaction is open in the level the game
     /// is in, or for the end of the commit being told in it: true when it waits.
     pub(in crate::game) fn hold_announcement(&mut self, announcement: Announcement) -> bool {
@@ -325,6 +400,7 @@ impl Game<'_> {
             removed,
             queue: steps,
             removing: None,
+            admitted_toss: journal.menu_toss,
         };
         let frame = self.transactions.committing.len();
         self.transactions.committing.push(commit);
@@ -426,6 +502,12 @@ impl Game<'_> {
         // One load when nothing joined anywhere since the transaction opened.
         if JoinSeq::latest() >= journal.mark {
             self.discard_joined_since(journal.mark, &journal.arrivals);
+        }
+        // Also retire the notice if a callback already removed the item's body.
+        if let Some(id) = journal.menu_toss {
+            self.native_lifecycle
+                .pending_item_spawns
+                .retain(|spawn| spawn.0 != id);
         }
         // After the discard: forgetting an aborted entity reads nothing keyed by position.
         for kept in journal.anon {

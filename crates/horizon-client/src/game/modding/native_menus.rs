@@ -538,6 +538,43 @@ impl Game<'_> {
         }
     }
 
+    /// A THROW over storage may be answered by a mod after checking its own access
+    /// rules. Scope the manual-drop checks to that dispatch, never to a button,
+    /// a programmatic reward, or another player's drop.
+    fn dispatch_menu_click(&mut self, uuid: u128, window: i32, slot: i32, button: i32, mode: i32) {
+        let target = (|| {
+            if mode != 4 || !matches!(button, 0 | 1) {
+                return None;
+            }
+            let menu = self.menu(uuid, window)?;
+            let conn = self.native_conn(uuid)?;
+            let slot = usize::try_from(slot).ok()?;
+            let (places, locked) = self.menu_places_snapshot(conn, window);
+            if places.is_empty() {
+                return None;
+            }
+            match self.menu_slot_backing(menu, slot)? {
+                mod_api::MenuSlotBacking::Place(place) if !place.is_decoration() => {}
+                mod_api::MenuSlotBacking::Player(index) if Some(index) != locked => {}
+                _ => return None,
+            }
+            Some((menu, conn))
+        })();
+        let previous = std::mem::replace(
+            &mut self.native_lifecycle.menu_throw,
+            target.map(|(menu, _)| menu),
+        );
+        self.native_menu_clicked(uuid, window, slot, button, mode);
+        self.native_lifecycle.menu_throw = previous;
+        if let Some((menu, conn)) = target
+            && self.menu(uuid, window) == Some(menu)
+            && self.recheck_and_refresh_menu_places(conn, uuid, window)
+            && let Some(lan) = self.lan.as_mut()
+        {
+            lan.hub.resend_menu(conn, window, &self.world);
+        }
+    }
+
     /// The clicks on and closings of native menus the hub collected, each
     /// told to the mods with the hub in `self.lan`, no player's state
     /// swapped in.
@@ -559,7 +596,7 @@ impl Game<'_> {
                 } => {
                     // A click a mod's backed slots answer (arismoko/horizon#3385); any other goes to the mods.
                     if !self.place_menu_click(uuid, window, slot, button, mode) {
-                        self.native_menu_clicked(uuid, window, slot, button, mode);
+                        self.dispatch_menu_click(uuid, window, slot, button, mode);
                     }
                 }
                 NativeMenuEvent::Closed { uuid, window } => {
@@ -1685,3 +1722,7 @@ mod typed_menu_tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "native_menu_throw_tests.rs"]
+mod throw_tests;

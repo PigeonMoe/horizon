@@ -915,6 +915,12 @@ impl Game<'_> {
         if stack.count == 0 {
             return Some(stack);
         }
+        if thrown_by_player
+            && let Some(menu) = self.native_lifecycle.menu_throw
+            && menu.fields().player == player
+        {
+            return self.drop_from_menu_transaction(menu, stack);
+        }
         // `throw_from_eyes` discards a vetoed toss, as `item_toss` always has: keep a copy so
         // the caller gets it back.
         let copy = stack.clone();
@@ -923,6 +929,61 @@ impl Game<'_> {
             dropped = game.drop_stack_from_eyes(stack, thrown_by_player).is_some();
         });
         (!(ran && dropped)).then_some(copy)
+    }
+
+    /// Only a root transaction can restore both the exact menu slot and a refund
+    /// requested by an item_toss listener. Keep the join and statistics pending
+    /// until that same transaction closes. On refusal the caller aborts it.
+    fn drop_from_menu_transaction(
+        &mut self,
+        menu: mod_api::MenuRef,
+        stack: ItemStack,
+    ) -> Option<ItemStack> {
+        use super::transactions::DeferredEffect;
+        let player = menu.fields().player;
+        let uuid = player.uuid();
+        let window = menu.fields().window;
+        let Some(conn) = self.native_conn(uuid) else {
+            return Some(stack);
+        };
+        if self.transaction_lifecycle() != mod_api::TransactionLifecycle::Open
+            || !self.transaction_open_here()
+            || self
+                .transaction_current()
+                .is_none_or(|tx| self.transaction_depth(&tx) != Some(0))
+            || self.lan_acting.is_some()
+            || self.menu(uuid, window) != Some(menu)
+            || self.menu_carried(menu) != Some(None)
+            || !self.player_drop_allowed(Some(conn))
+            || self.menu(uuid, window) != Some(menu)
+            || self.menu_carried(menu) != Some(None)
+            || !self.menu_places_held_bound(conn, uuid)
+        {
+            return Some(stack);
+        }
+        let mut id = None;
+        self.native_as_player_handle(player, |game| {
+            id = game.drop_stack_from_eyes(stack.clone(), true);
+        });
+        if !id.is_some_and(|id| self.stage_menu_toss(id))
+            || self.menu(uuid, window) != Some(menu)
+            || self.menu_carried(menu) != Some(None)
+            || !self.menu_places_held_bound(conn, uuid)
+        {
+            return Some(stack);
+        }
+        self.defer_effect(DeferredEffect::ItemStat {
+            player: uuid,
+            stat: "dropped",
+            item: stack.item,
+            amount: stack.count as i32,
+        });
+        self.defer_effect(DeferredEffect::CustomStat {
+            player: uuid,
+            key: "drop",
+            amount: 1,
+        });
+        None
     }
 
     /// `Player.isSpectator`; Paper `HumanEntity#getGameMode`.

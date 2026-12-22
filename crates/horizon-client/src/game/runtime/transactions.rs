@@ -35,6 +35,10 @@ use horizon_mod_runtime::attachments::{Attachments, Holder};
 use mod_api::{Transaction, TransactionLifecycle, TransactionSeal};
 use std::collections::HashMap;
 
+#[cfg(test)]
+#[path = "transactions/menu_toss_tests.rs"]
+mod menu_toss_tests;
+
 #[path = "transactions/decision.rs"]
 pub(in crate::game) mod decision;
 #[path = "transactions/entities.rs"]
@@ -532,8 +536,24 @@ impl Game<'_> {
             self.close_storage_transaction(false);
         }
         // Listener writes must join the outer journal before it becomes irreversible.
-        let commit = commit && (at != 0 || self.validate_menu_changes(seal.transaction()));
+        let commit = commit && (at != 0 || self.prepare_root_commit(seal.transaction()));
+        // A join listener can leave a child open too. Never close it in place
+        // of the seal's own journal.
+        while self.transactions.len() > at + 1 {
+            self.close_storage_transaction(false);
+        }
         self.close_storage_transaction(commit);
+    }
+
+    fn prepare_root_commit(&mut self, tx: &Transaction) -> bool {
+        let Some(changes) = self.prepare_menu_changes(tx) else {
+            return false;
+        };
+        if !self.admit_menu_toss() {
+            return false;
+        }
+        self.acknowledge_menu_changes(changes);
+        true
     }
     /// Whether `tx` names an open transaction: a write given any other changes nothing, so none
     /// happens outside the journal.

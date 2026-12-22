@@ -307,6 +307,20 @@ impl Game<'_> {
         };
         self.in_target_level(target, |game| {
             let source = game.dim;
+            // An uncommitted menu throw cannot leave its journal's level.
+            // Moving it now would recreate it under another id on rollback.
+            if matches!(target, Target::Item(_))
+                && game.native_lifecycle.menu_throw.is_some()
+                && game.transaction_open_here()
+                && (game.native_lifecycle.held_joins.contains(&id)
+                    || game
+                        .native_lifecycle
+                        .pending_item_spawns
+                        .iter()
+                        .any(|spawn| spawn.0 == id))
+            {
+                return Ok(Some(false));
+            }
             // Entity.teleportCrossDimension carries the riders; nothing rides
             // these kinds but a mob a server seats on a primed TNT.
             if source == destination
