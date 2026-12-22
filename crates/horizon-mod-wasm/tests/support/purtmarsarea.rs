@@ -45,12 +45,36 @@ impl BackendMut for AreaHost {}
 impl PlayersClientBackend for AreaHost {}
 impl PlayersClientBackendMut for AreaHost {}
 mod_api::impl_backend_mut_areas!(AreaHost, except(players));
-mod_api::impl_host_areas!(AreaHost, except(block_states, config, items, players));
+mod_api::impl_host_areas!(
+    AreaHost,
+    except(
+        block_entities,
+        block_states,
+        config,
+        entities,
+        items,
+        players
+    )
+);
 mod_api::impl_server_host_areas!(
     AreaHost,
     except(boss_bars, config, mod_state, players, services)
 );
 mod_api::impl_backend_areas!(AreaHost, except(block_states, entities, players));
+
+// The same explosion list reaches Slimefun's cargo filter protection. Its
+// lookup needs the loaded level even when this test has no machines in it.
+impl EntitiesHost for AreaHost {
+    fn level(&self, dimension: &str) -> Option<LevelRef> {
+        self.game.level(dimension)
+    }
+}
+
+impl BlockEntitiesHost for AreaHost {
+    fn block_entity(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockEntityRef> {
+        self.game.block_entity(level, pos)
+    }
+}
 
 impl ConfigHost for AreaHost {
     fn data_files(&self) -> &'static dyn ConfigFiles {
