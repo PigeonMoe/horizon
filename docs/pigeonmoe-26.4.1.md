@@ -1,6 +1,6 @@
 # PigeonMoe Horizon 26.4.1 迁移与离线验证
 
-本地候选分支 `codex/horizon-26.4.1` 基于 [Horizon 26.4.1](https://github.com/horizon-rust/horizon/commit/7081b952ab7a5e61549e7848367a1191cd4bde29)，协议号 779，存档版本 5141。旧服对照版本为 [PigeonMoe 26.3](https://github.com/PigeonMoe/horizon/commit/50888ff4785835889760a3e904dacd22310e9121)。上游与旧分支改动较大，按插件所需的行为分批移植。候选版只做后台验证，保留原发布分支、生产配置和存档。
+PigeonMoe 的 `Horizon` 分支 基于 [Horizon 26.4.1](https://github.com/horizon-rust/horizon/commit/7081b952ab7a5e61549e7848367a1191cd4bde29)，协议号 779，存档版本 5141。旧服对照版本为 [PigeonMoe 26.3](https://github.com/PigeonMoe/horizon/commit/50888ff4785835889760a3e904dacd22310e9121)。上游与旧分支改动较大，按插件所需的行为分批移植。候选版只做后台验证，保留生产配置和存档。
 
 ## 版本选择
 
@@ -8,13 +8,13 @@
 | --- | --- | --- | --- |
 | Horizon | `50888ff47` | 以插件锁定的本分支提交为准 | 使用同一次构建的服务端程序和动态库 |
 | Slimefun | `76ae29ad8` | `0.1.0-dev.33` | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
-| PurtmarsArea | `7bd2be0` | `2.1.1-horizon.31` | 原生源码包按服务端 SDK 编译，库和 `native-mods.json` 放在引擎程序旁，清单和代码放在 `horizon-native-mods/purtmarsarea/` |
+| PurtmarsArea | `7bd2be0` | `2.1.1-horizon.32` | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
 
 [PigeonAuth 与面板 HTTPS](pigeonauth.md) 已接入服务端。认证进程采用 `PigeonMoe/PigeonAuth` 的 `2481798`（0.1.4），独立保存账号。HTTPS 由同机反向代理终止，面板只监听回环地址。未配置时沿用普通正版入口和私有面板。下文的两个游戏插件均不负责登录鉴权。
 
 两者均仅在服务端安装。客户端协议兼容性要单独确认。Horizon 的加载器支持原生模组与 WebAssembly 包，不能直接运行 Bukkit、Spigot 或 Paper 插件 JAR。
 
-在接口与标准库兼容时，Slimefun 可以单独换包，重启加载。原生插件与引擎提交、目标架构和 Rust 版本绑定。相同 SDK 下重编插件即可复用引擎，更新引擎要重新生成原生库和清单。不要将预编译的客户端库放进专用服务端。
+两个插件均可在接口与标准库兼容时单独换包，重启生效。两个包的 `horizon-wasm-std.wasm` 需要一致。PurtmarsArea 从原生版升级须先停服、备份并迁移数据，再停用原生库及对应清单条目。
 
 ## 迁入的服务端能力
 
@@ -26,7 +26,7 @@
 
 ## 从源码复现
 
-使用三个仓库配套的候选分支。将 `HORIZON`、`SLIMEFUN`、`PURTMARSAREA` 设为各自仓库根目录的绝对路径，`WORK` 指向新的构建目录。引擎 HEAD 需与 Slimefun 的 `horizon/Cargo.toml` 中的 `sdk` 和 PurtmarsArea 的 `horizon/horizon-mod.toml` 中的 `[native].horizon` 一致。先准备引擎 `tools/ci/rust-version` 中的 Rust 工具链、`rust-src`、`wasm32-unknown-unknown` 以及 Python 3.11 或更新版本。
+引擎使用 `Horizon` 分支，两个插件使用各自的 `codex/horizon-26.4.1` 分支。将 `HORIZON`、`SLIMEFUN`、`PURTMARSAREA` 设为各自仓库根目录的绝对路径，`WORK` 指向新的构建目录。引擎需包含两个插件的 `horizon/Cargo.toml` 中 `package.metadata.horizon.sdk` 指定的提交，并通过实际加载检查。先准备引擎 `tools/ci/rust-version` 指定的工具链、`rust-src`、`wasm32-unknown-unknown` 以及 Python 3.11 或以上版本。
 
 ```sh
 export RUSTUP_TOOLCHAIN="$(cat "$HORIZON/tools/ci/rust-version")"
@@ -36,25 +36,24 @@ export RUSTUP_TOOLCHAIN="$(cat "$HORIZON/tools/ci/rust-version")"
 (cd "$PURTMARSAREA" && python3 scripts/package_horizon.py "$HORIZON")
 ```
 
-以下后台测试使用真实的 Slimefun 包和模拟玩家，检查命令注册、两种状态查询别名、下界淘金盘配方、指南权限、研究扣费以及同一玩家研究数据的跨服采集和暂存。可以同时检查领地源码包的清单。单独检查 Slimefun 时，省略环境变量 `HORIZON_PURTMARSAREA_HMOD`。此步骤无需完整服务端 SDK。
+以下测试用实际 WASM 包和模拟宿主检查命令、研究、档案交接、权限、载具保护、爆炸、跨界事件和领地存档重载。单插件检查只设置相应的包路径和标准库，取消另一个插件的环境变量。
 
 ```sh
 cd "$HORIZON"
 export HORIZON_SLIMEFUN_HMOD="$SLIMEFUN/horizon/target/horizon-mod/slimefun.hmod"
 export HORIZON_WASM_STD="$SLIMEFUN/horizon/target/horizon-mod/horizon-wasm-std.wasm"
 export HORIZON_PURTMARSAREA_HMOD="$PURTMARSAREA/horizon/target/horizon-mod/purtmarsarea.hmod"
-export HORIZON_EXPECTED_NATIVE_BUILD="$(git rev-parse HEAD)"
+cmp "$HORIZON_WASM_STD" "$PURTMARSAREA/horizon/target/horizon-mod/horizon-wasm-std.wasm"
 cargo test --locked -p horizon-mod-wasm --features runtime-fixture --test pigeon_slimefun
 ```
 
-需要同时验证本机原生库时，从干净的引擎提交构建专用 SDK。以下命令只用于可信的本地源码，验证程序会执行原生插件的入口和 WASM 初始化代码。无需启动游戏、接受 EULA、操作启动器或准备玩家存档。
+构建完整服务端交付目录时，从干净的引擎提交构建专用服务端 SDK。打包工具验证双 WASM 和默认单插件的加载情况。该过程不启动游戏。
 
 ```sh
 cd "$HORIZON"
 mkdir -p "$WORK"
 python3 tools/prebuilt_game.py build "$WORK/server-sdk" --server
 cargo build --release --locked -p horizon-server -p horizon-prepare
-(cd "$PURTMARSAREA" && python3 scripts/package_horizon.py "$HORIZON" --server-sdk "$WORK/server-sdk")
 python3 tools/pigeonmoe_bundle.py --sdk "$WORK/server-sdk" \
   --slimefun "$SLIMEFUN/horizon" --purtmarsarea "$PURTMARSAREA/horizon" \
   --supervisor "${CARGO_TARGET_DIR:-$HORIZON/target}/release/horizon-server" \
@@ -86,8 +85,8 @@ python3 -B tools/pigeonmoe/probe_services.py "$WORK/services"
 
 ## 交付与验证边界
 
-默认只加载 Slimefun。仅构建 Slimefun 服务端时，可以跳过 PurtmarsArea 的编译与打包步骤，并省略 `--purtmarsarea` 参数。此时无需原生领地源码或编译产物，输出也不含领地插件。已有兼容引擎且只更新 Slimefun 时，只需在 Slimefun 仓库执行前面的 `build.sh` 打包命令。
+默认只加载 Slimefun。无需领地时可省略 `--purtmarsarea` 和相应构建步骤。
 
-带领地备选包时，`runtime/` 保留服务端引擎及配套库，`instance/` 提供游戏目录和面板配置示例，`packages/` 保留原生源码包。需要领地保护时，将 `optional/purtmarsarea/` 下的 `runtime/` 和 `instance/` 分别合并到同一次构建的对应目录。已有其他原生插件的服务器需统一重建清单，不能直接覆盖。打包工具分别用双插件和仅 Slimefun 的布局验证注册。项目不会覆盖已有输出目录。先将新配置逐项合并到隔离实例中，保留现有的模组开关、面板授权、玩家档案和世界数据。资源须来自合法的 26.4.1 安装，按需配置 `engine.path` 和 `engine.resources`。不要直接用旧服唯一存档测试升级，也不要把升级后的世界交回旧版引擎。
+带领地包的实例先停服，备份配置、旧插件、玩家档案和世界。若有旧版领地，在插件仓库运行 `python3 scripts/migrate_wasm_data.py "$INSTANCE" --world world`，按实际更换存档目录，旧路径可用 `--source` 指定。核实 `horizon-mod-data/purtmarsarea/areas.yml` 后停用旧版原生领地。将 `optional/purtmarsarea/instance/` 合并到 `instance/`，把 `optional/purtmarsarea/horizon-mods.txt` 的开关合并到实例同名文件，保留其余开关。执行 `./run-service.sh preflight` 核查包、标准库和迁移状态，启用后用 `/pa status` 检查领地数量。预检无法代替游戏内的权限检查。
 
 后台检查覆盖编译、包校验、插件注册、登录协议、浏览器会话和模拟行为。资源依赖的 `daily` 用例在 `tools/ci/ignored-tests/` 登记。使用 `horizon-server --dir DIR preflight` 可只读检查旧实例。生产切换前另行核对资源版本、额外插件、玩家档案及完整回滚备份。

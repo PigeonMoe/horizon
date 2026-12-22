@@ -1,6 +1,7 @@
 """Local packaging regressions. No Rust toolchain, SDK, game files or network required."""
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -33,7 +34,7 @@ class ServerBundle(unittest.TestCase):
                               supervisor=None, prepare=None, pigeonauth=None, pigeonauth_bin=None)
         self.plugin(self.args.slimefun)
 
-    def plugin(self, root):
+    def plugin(self, root, *, native=False, pin=None, embed_defaults=True):
         name = root.name
         (root / "panel-plugins").mkdir(parents=True)
         (root / "panel-plugins" / f"{name}.toml").write_text(f'title = "{name}"')
@@ -42,13 +43,20 @@ class ServerBundle(unittest.TestCase):
         files = {"Cargo.lock": b"", "src/lib.rs": b"// test only\n"}
         product = root / "target/horizon-mod"
         product.mkdir(parents=True)
-        if name == "slimefun":
-            cargo += f'[package.metadata.horizon]\nsdk = "{self.build}"\n'
-            (product / "horizon-wasm-std.wasm").write_bytes(b"std")
+        if not native:
+            cargo += f'[package.metadata.horizon]\nsdk = "{pin or self.build}"\n'
+            (product / "horizon-wasm-std.wasm").write_bytes(b"\0asm\1\0\0\0std")
             (root / "horizon-mod.toml").write_text(manifest)
-            (root / "src").mkdir()
-            (root / "src/guide.tsv").write_bytes(b"guide")
-            files["mod.wasm"] = b"\0asmguide"
+            files["mod.wasm"] = b"\0asm\1\0\0\0"
+            if name == "slimefun":
+                (root / "src").mkdir()
+                (root / "src/guide.tsv").write_bytes(b"guide")
+                files["mod.wasm"] += b"guide"
+            else:
+                files["data/purtmarsarea/config.yml"] = b"Settings: {}"
+                files["data/purtmarsarea/starter_recipe.json"] = b'{"recipe":true}'
+                if embed_defaults:
+                    files["mod.wasm"] += b'Settings: {}{"recipe":true}'
             manifest += f'[wasm]\nsha512 = "{sha512(files["mod.wasm"]).hexdigest()}"\n'
         else:
             manifest += f'[native]\nhorizon = "{self.build}"\n'
@@ -58,11 +66,11 @@ class ServerBundle(unittest.TestCase):
         with zipfile.ZipFile(hmod, "w") as archive:
             for path, payload in files.items():
                 archive.writestr(path, payload)
-                if path == "mod.wasm" or (path == "horizon-mod.toml" and name == "slimefun"):
+                if path == "mod.wasm" or (path == "horizon-mod.toml" and not native):
                     continue
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
                 (root / path).write_bytes(payload)
-        if name != "slimefun":
+        if native:
             native = product / "native" / self.build[:12] / "server"
             native.mkdir(parents=True)
             library = native / "test.dylib"
@@ -74,8 +82,15 @@ class ServerBundle(unittest.TestCase):
             }))
             return library
 
-    def stage(self):
+    def stage(self, *, ancestor=True):
         calls = []
+
+        def sdk_run(args, **kwargs):
+            if args[:2] == ["git", "merge-base"]:
+                if not ancestor:
+                    raise subprocess.CalledProcessError(1, args)
+                return ""
+            return self.compiler
 
         def check_program(args, *, check, env, cwd=None):
             if args[0] == "rustc":
@@ -86,11 +101,15 @@ class ServerBundle(unittest.TestCase):
             self.assertEqual(Path(args[0]).stem, "pigeon_plugins_test")
             self.assertTrue((cwd / "horizon-mods/slimefun.hmod").is_file())
             self.assertEqual((self.output / "runtime/native-mods.json").exists(), args[1] == "--with-area")
-            self.assertEqual((cwd / "panel-plugins/purtmarsarea.toml").exists(), args[1] == "--with-area")
+            self.assertEqual((cwd / "panel-plugins/purtmarsarea.toml").exists(), args[1] != "--slimefun-only")
+            wasm_area = args[1] == "--with-wasm-area"
+            self.assertEqual((cwd / "horizon-mods/purtmarsarea.hmod").exists(), wasm_area)
+            expected = ["mod.slimefun:true"] + (["mod.purtmarsarea:true"] if wasm_area else [])
+            self.assertEqual((cwd / "horizon-mods.txt").read_text().splitlines(), expected)
             calls.append(args[1])
 
         with (patch.object(bundle.sdk, "check"), patch.object(bundle.sdk, "head", return_value=self.build),
-              patch.object(bundle.sdk, "run", return_value=self.compiler),
+              patch.object(bundle.sdk, "run", side_effect=sdk_run),
               patch.object(bundle.sdk, "extern_args", return_value=[]),
               patch.object(bundle, "runtime"), patch.object(bundle.subprocess, "run", check_program)):
             bundle.build(self.args, self.output)
@@ -142,11 +161,51 @@ class ServerBundle(unittest.TestCase):
         self.assertFalse(list(self.output.rglob(".pigeonauth-key")))
         self.assertTrue((self.output / "auth/pigeon-auth").stat().st_mode & 0o100)
         self.assertTrue((self.output / "run-service.sh").stat().st_mode & 0o100)
+        self.assertTrue((self.output / "preflight_area.py").is_file())
         self.assertIn("instance/server.toml", (self.output / "SHA256SUMS").read_text())
+
+    def test_two_wasm_plugins_share_std_and_leave_slimefun_enabled_by_default(self):
+        self.args.purtmarsarea = self.sdk.parent / "purtmarsarea"
+        self.plugin(self.args.purtmarsarea, pin="2" * 40)
+        calls, proof = self.stage()
+        self.assertEqual(calls, ["--with-wasm-area", "--slimefun-only"])
+        self.assertEqual(proof["enabled_by_default"], ["slimefun"])
+        self.assertEqual(proof["optional"], ["purtmarsarea"])
+        self.assertEqual([p["kind"] for p in proof["plugins"]], ["wasm", "wasm"])
+        self.assertEqual(proof["installed_package_probe"]["with_purtmarsarea"], "passed")
+        self.assertEqual(list(self.output.rglob("horizon-wasm-std.wasm")),
+                         [self.output / "runtime/horizon-wasm-std.wasm"])
+        overlay = self.output / "optional/purtmarsarea"
+        self.assertFalse((overlay / "runtime").exists())
+        self.assertFalse((overlay / "instance/horizon-mods.txt").exists())
+        self.assertTrue((overlay / "instance/panel-plugins/purtmarsarea.toml").is_file())
+        self.assertEqual((overlay / "horizon-mods.txt").read_text(), "mod.purtmarsarea:true\n")
+        area = overlay / "instance/horizon-mods/purtmarsarea.hmod"
+        self.assertEqual(bundle.sdk.sha256(area), proof["plugins"][1]["sha256"])
+        self.assertIn(area.relative_to(self.output).as_posix(), (self.output / "SHA256SUMS").read_text())
+
+    def test_different_wasm_std_is_refused(self):
+        self.args.purtmarsarea = self.sdk.parent / "purtmarsarea"
+        self.plugin(self.args.purtmarsarea)
+        (self.args.purtmarsarea / "target/horizon-mod/horizon-wasm-std.wasm").write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "share the same"):
+            self.stage()
+
+    def test_wasm_area_requires_defaults_in_the_module(self):
+        self.args.purtmarsarea = self.sdk.parent / "purtmarsarea"
+        self.plugin(self.args.purtmarsarea, embed_defaults=False)
+        with self.assertRaisesRegex(ValueError, "embedded purtmarsarea default"):
+            self.stage()
+
+    def test_unrelated_area_sdk_is_refused(self):
+        self.args.purtmarsarea = self.sdk.parent / "purtmarsarea"
+        self.plugin(self.args.purtmarsarea, pin="2" * 40)
+        with self.assertRaisesRegex(ValueError, "purtmarsarea SDK baseline"):
+            self.stage(ancestor=False)
 
     def test_native_overlay_moves_outside_both_discovery_roots(self):
         self.args.purtmarsarea = self.sdk.parent / "purtmarsarea"
-        self.plugin(self.args.purtmarsarea)
+        self.plugin(self.args.purtmarsarea, native=True)
         calls, proof = self.stage()
         self.assertEqual(calls, ["--with-area", "--slimefun-only"])
         self.assertEqual(proof["enabled_by_default"], ["slimefun"])
@@ -166,7 +225,7 @@ class ServerBundle(unittest.TestCase):
 
     def test_native_proof_does_not_cover_a_different_library(self):
         self.args.purtmarsarea = self.sdk.parent / "purtmarsarea"
-        library = self.plugin(self.args.purtmarsarea)
+        library = self.plugin(self.args.purtmarsarea, native=True)
         library.write_bytes(b"replaced")
         with self.assertRaisesRegex(ValueError, "one build"):
             self.stage()

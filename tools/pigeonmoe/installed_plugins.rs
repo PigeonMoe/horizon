@@ -33,12 +33,14 @@ fn main() {
         );
 
         let libraries = native_libraries::load(engine).expect("native library validation");
-        let area = match env::args().nth(1).as_deref() {
-            Some("--with-area") => true,
-            Some("--slimefun-only") => false,
+        let (native_area, wasm_area) = match env::args().nth(1).as_deref() {
+            Some("--with-area") => (true, false),
+            Some("--with-wasm-area") => (false, true),
+            Some("--slimefun-only") => (false, false),
             _ => panic!("expected an explicit server configuration"),
         };
-        let (native, mut mods) = if area {
+        let area = native_area || wasm_area;
+        let (native, mut mods) = if native_area {
             assert_eq!(libraries.len(), 1);
             let library = libraries[0];
             assert_eq!(library.built.len(), 1);
@@ -63,9 +65,14 @@ fn main() {
         mod_api::__private::initialize().unwrap();
         let (mut wasm, _) = horizon_mod_wasm::load_installed(&launch, &game);
         assert!(wasm.refused.is_empty(), "{:?}", wasm.refused);
-        assert_eq!(wasm.manifests.len(), 1);
-        assert_eq!(wasm.manifests[0].id, "slimefun");
-        assert_eq!(wasm.mods.len(), 1);
+        let mut ids: Vec<_> = wasm.manifests.iter().map(|m| m.id.as_str()).collect();
+        ids.sort_unstable();
+        if wasm_area {
+            assert_eq!(ids, ["purtmarsarea", "slimefun"]);
+        } else {
+            assert_eq!(ids, ["slimefun"]);
+        }
+        assert_eq!(wasm.mods.len(), ids.len());
         mods.append(&mut wasm.mods);
         let manifests: Vec<_> = native
             .packages()
@@ -100,7 +107,7 @@ fn main() {
         assert_eq!(mods.len(), if area { 2 } else { 1 });
         mod_api::__private::install(mods.into());
         wasm.initialize(&inventory)
-            .expect("Slimefun initialization");
+            .expect("WASM plugin initialization");
         for hook in [
             HookId::RegisterCommands,
             HookId::ServerStarted,

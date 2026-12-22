@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -49,36 +50,54 @@ def runtime(source: Path, identity: dict, destination: Path) -> None:
     copy(std, destination / std.name)
 
 
-def check_slimefun(files: zipfile.ZipFile, root: Path, manifest: dict, cargo: dict) -> None:
+def check_wasm(files: zipfile.ZipFile, root: Path, manifest: dict, cargo: dict, build: str) -> None:
     """A local rebuild may reuse the same version. Do not mix its source, data or lockfile with a stale module."""
+    name = manifest["id"]
     source = tomllib.loads((root / "horizon-mod.toml").read_text())
     if source != {k: v for k, v in manifest.items() if k != "wasm"}:
-        raise ValueError("Slimefun manifest changed since packaging")
-    # build.sh resolves the SDK against the enclosing checkout in its scratch project.
+        raise ValueError(f"{name} manifest changed since packaging")
+    # Both packers resolve the SDK against the enclosing checkout in their scratch projects.
     expected = (root / "Cargo.toml").read_text().replace(
         ".horizon/sdk/crates/horizon-mod-api", "../../crates/horizon-mod-api"
     )
     if cargo != tomllib.loads(expected) or files.read("Cargo.lock") != (root / "Cargo.lock").read_bytes():
-        raise ValueError("Slimefun dependency manifest changed since packaging")
+        raise ValueError(f"{name} dependency manifest changed since packaging")
+    # The pin is an API baseline. The installed probe still checks the actual guest/host layout.
+    pin = cargo["package"].get("metadata", {}).get("horizon", {}).get("sdk")
+    if not isinstance(pin, str) or not re.fullmatch("[0-9a-f]{40}", pin):
+        raise ValueError(f"Invalid {name} SDK pin")
+    if pin != build:
+        try:
+            sdk.run(["git", "merge-base", "--is-ancestor", pin, build], cwd=sdk.ROOT)
+        except subprocess.CalledProcessError as exc:
+            raise ValueError(f"The engine must contain the {name} SDK baseline {pin}") from exc
     module = files.read("mod.wasm")
     if not module.startswith(b"\0asm") or hashlib.sha512(module).hexdigest() != manifest["wasm"]["sha512"]:
-        raise ValueError("Slimefun WASM digest mismatch")
+        raise ValueError(f"{name} WASM digest mismatch")
     expected_files = {"Cargo.lock", "Cargo.toml", "horizon-mod.toml", "mod.wasm"}
     for path in sorted((root / "src").rglob("*")):
         if path.is_symlink():
-            raise ValueError(f"Unexpected Slimefun source link: {path}")
+            raise ValueError(f"Unexpected {name} source link: {path}")
         if not path.is_file():
             continue
         relative = path.relative_to(root).as_posix()
         if path.suffix == ".rs":
             expected_files.add(relative)
             if path.read_bytes() != files.read(relative):
-                raise ValueError(f"Slimefun source changed since packaging: {relative}")
+                raise ValueError(f"{name} source changed since packaging: {relative}")
         # The loader reads these from include_str! inside the module. They are not ZIP entries.
         elif path.suffix in {".txt", ".json", ".tsv"} and path.read_bytes() not in module:
-            raise ValueError(f"Missing embedded Slimefun data: {relative}")
+            raise ValueError(f"Missing embedded {name} data: {relative}")
+    if name == "purtmarsarea":
+        # The packaged defaults are also compiled into the module. Never include live claim files.
+        for relative in ("data/purtmarsarea/config.yml", "data/purtmarsarea/starter_recipe.json"):
+            path = root / relative
+            data = path.read_bytes()
+            if path.is_symlink() or not data or files.read(relative) != data or data not in module:
+                raise ValueError(f"Stale or missing embedded {name} default: {relative}")
+            expected_files.add(relative)
     if sorted(expected_files) != sorted(files.namelist()):
-        raise ValueError("Unexpected Slimefun package contents")
+        raise ValueError(f"Unexpected {name} package contents")
 
 
 def package(root: Path, name: str, build: str, rustc: str, output: Path, sdk_path: Path) -> dict:
@@ -94,13 +113,23 @@ def package(root: Path, name: str, build: str, rustc: str, output: Path, sdk_pat
         version = manifest["version"]
         if version != cargo["package"]["version"]:
             raise ValueError(f"Version mismatch in {archive}")
-        if name == "slimefun":
-            if cargo["package"]["metadata"]["horizon"]["sdk"] != build or "wasm" not in manifest:
-                raise ValueError("Slimefun and the server must be built from the same commit")
-            check_slimefun(files, root, manifest, cargo)
+        if ("wasm" in manifest) == ("native" in manifest) or (name == "slimefun" and "wasm" not in manifest):
+            raise ValueError(f"Unexpected plugin type in {archive}")
+        if "wasm" in manifest:
+            check_wasm(files, root, manifest, cargo, build)
+            std = product / "horizon-wasm-std.wasm"
+            if name == "slimefun":
+                copy(std, engine / std.name)
+                switches = instance / "horizon-mods.txt"
+            else:
+                if std.is_symlink() or sdk.sha256(std) != sdk.sha256(engine / std.name):
+                    raise ValueError("Both WASM plugins must share the same horizon-wasm-std.wasm")
+                optional = output / "optional" / name
+                instance = optional / "instance"
+                # Ship only the new line outside the overlay. Copying the overlay must not clobber other mods.
+                switches = optional / "horizon-mods.txt"
             copy(archive, instance / "horizon-mods" / archive.name)
-            copy(product / "horizon-wasm-std.wasm", engine / "horizon-wasm-std.wasm")
-            (instance / "horizon-mods.txt").write_text("mod.slimefun:true\n")
+            switches.write_text(f"mod.{name}:true\n")
         else:
             if manifest["native"]["horizon"] != build:
                 raise ValueError("PurtmarsArea and the server must be built from the same commit")
@@ -133,7 +162,8 @@ def package(root: Path, name: str, build: str, rustc: str, output: Path, sdk_pat
             (engine / "native-mods.json").write_text(json.dumps(record, indent=2) + "\n")
     card = Path("panel-plugins") / f"{name}.toml"
     copy(root / card, instance / card)
-    return {"id": name, "version": version, "sha256": sdk.sha256(archive)}
+    return {"id": name, "version": version, "kind": "wasm" if "wasm" in manifest else "native",
+            "sha256": sdk.sha256(archive)}
 
 
 def compile_probe(source: Path, identity: dict, root: Path) -> Path:
@@ -160,7 +190,7 @@ def compile_probe(source: Path, identity: dict, root: Path) -> Path:
     return program
 
 
-def probe(source: Path, identity: dict, output: Path, *, with_area: bool) -> None:
+def probe(source: Path, identity: dict, output: Path, *, area_kind: str | None) -> None:
     root = output / "runtime"
     program = compile_probe(source, identity, root)
     env = os.environ.copy()
@@ -174,14 +204,20 @@ def probe(source: Path, identity: dict, output: Path, *, with_area: bool) -> Non
                     "XDG_DATA_HOME", "XDG_CONFIG_HOME", "PURTMARSAREA_DATA_DIR"):
             env[key] = str(home / key)
         env.update(HORIZON_LAUNCHER_NO_SELF_UPDATE="1", HORIZON_NO_AUDIO="1")
-        if with_area:
+        if area_kind:
             game = home / "game"
             shutil.copytree(output / "instance", game)
+            optional = output / "optional/purtmarsarea"
+        if area_kind == "wasm":
+            shutil.copytree(optional / "instance", game, dirs_exist_ok=True)
+            with (game / "horizon-mods.txt").open("a") as switches:
+                switches.write((optional / "horizon-mods.txt").read_text())
+            subprocess.run([program, "--with-wasm-area"], check=True, cwd=game, env=env)
+        elif area_kind == "native":
             subprocess.run([program, "--with-area"], check=True, cwd=game, env=env)
 
             # Ship with Slimefun only. Keep the matching native files outside both
             # discovery roots and verify the resulting default in a fresh process.
-            optional = output / "optional/purtmarsarea"
             library, = json.loads((root / "native-mods.json").read_text())["libraries"]
             for item in ("runtime/native-mods.json", "runtime/horizon-native-mods",
                          f"runtime/{library['file']}", "instance/panel-plugins/purtmarsarea.toml"):
@@ -217,6 +253,7 @@ def services(args: argparse.Namespace, output: Path, build: str) -> dict:
     entries = {
         "tools/pigeonmoe/candidate-server.toml": "instance/server.toml",
         "tools/pigeonmoe/run-service.sh": "run-service.sh",
+        "tools/pigeonmoe/preflight_area.py": "preflight_area.py",
         "tools/pigeonmoe/prepare-resources.py": "prepare-resources.py",
         "docs/pigeonauth.md": "docs/pigeonauth.md",
         "docs/hosting.md": "docs/hosting.md",
@@ -264,7 +301,7 @@ def build(args: argparse.Namespace, output: Path) -> None:
     plugins = [package(args.slimefun, "slimefun", build, release, output, source)]
     if args.purtmarsarea:
         plugins.append(package(args.purtmarsarea, "purtmarsarea", build, release, output, source))
-    probe(source, identity, output, with_area=bool(args.purtmarsarea))
+    probe(source, identity, output, area_kind=plugins[1]["kind"] if args.purtmarsarea else None)
     results = {"slimefun_only": "passed"}
     if args.purtmarsarea:
         results["with_purtmarsarea"] = "passed"
@@ -284,7 +321,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sdk", type=Path, required=True, help="Local dedicated server SDK folder")
     parser.add_argument("--slimefun", type=Path, required=True, help="Slimefun horizon/ folder after build")
-    parser.add_argument("--purtmarsarea", type=Path, help="Optional trusted PurtmarsArea horizon/ after --server-sdk")
+    parser.add_argument("--purtmarsarea", type=Path, help="Optional PurtmarsArea horizon/ after WASM or native build")
     parser.add_argument("--supervisor", type=Path, help="Optional matching horizon-server binary")
     parser.add_argument("--prepare", type=Path, help="Optional matching horizon-prepare binary")
     parser.add_argument("--pigeonauth", type=Path, help="Matching local PigeonAuth source checkout")

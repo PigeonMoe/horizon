@@ -1,14 +1,35 @@
-//! Exercise the packaged server mod without opening a game or starting a listener.
+//! Exercise either or both packaged server mods without opening a game or starting a listener.
 use horizon_core::nbt::{Compound, Tag};
 use horizon_mod_package::{manifest::Side, mod_list, selection::LaunchArguments};
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf, process::Command};
+
+#[path = "support/bulk_files.rs"]
+mod bulk_files;
+
+#[path = "support/purtmarsarea.rs"]
+mod purtmarsarea;
 
 #[path = "support/slimefun_player.rs"]
 mod slimefun_player;
 
 #[path = "../src/test_stack.rs"]
 mod test_stack;
+
+// A trapped guest stops answering hooks. Report the original fault alongside
+// the failed observable assertion, including the failing guest call and stack.
+struct ProbeLog;
+impl log::Log for ProbeLog {
+    fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
+        meta.level() <= log::Level::Warn
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!("{} {}: {}", record.level(), record.target(), record.args());
+        }
+    }
+    fn flush(&self) {}
+}
 
 fn check_commands(host: &mut mod_api::testing::FakeHost) {
     use mod_api::{
@@ -99,9 +120,11 @@ fn main() {
     if let Some(code) = horizon_mod_wasm::compile_child(std::env::args_os().skip(1)) {
         std::process::exit(code);
     }
-    if std::env::var_os("HORIZON_SLIMEFUN_HMOD").is_none() {
+    let slimefun = std::env::var_os("HORIZON_SLIMEFUN_HMOD");
+    let area = std::env::var_os("HORIZON_PURTMARSAREA_HMOD");
+    if slimefun.is_none() && area.is_none() {
         eprintln!(
-            "skipping packaged Slimefun probe (set HORIZON_SLIMEFUN_HMOD and HORIZON_WASM_STD)"
+            "skipping packaged mod probe (set HORIZON_WASM_STD and HORIZON_SLIMEFUN_HMOD or HORIZON_PURTMARSAREA_HMOD)"
         );
         return;
     }
@@ -109,7 +132,6 @@ fn main() {
     // Relocate only this test harness so no real install or game needs to run.
     const CHILD_ROOT: &str = "HORIZON_SLIMEFUN_TEST_ROOT";
     let Some(root) = std::env::var_os(CHILD_ROOT) else {
-        let package = std::env::var_os("HORIZON_SLIMEFUN_HMOD").expect("HORIZON_SLIMEFUN_HMOD");
         let std = std::env::var_os("HORIZON_WASM_STD").expect("HORIZON_WASM_STD");
         let executable = std::env::current_exe().unwrap();
         let root = tempfile::tempdir_in(executable.parent().unwrap()).unwrap();
@@ -118,13 +140,28 @@ fn main() {
         fs::copy(std, root.path().join("horizon-wasm-std.wasm")).unwrap();
         let mods = root.path().join(mod_list::DIR);
         fs::create_dir(&mods).unwrap();
-        fs::copy(package, mods.join("slimefun.hmod")).unwrap();
-        fs::write(root.path().join(mod_list::FILE), "mod.slimefun:true\n").unwrap();
-        if let Some(native) = std::env::var_os("HORIZON_PURTMARSAREA_HMOD") {
-            let natives = root.path().join(mod_list::NATIVE_DIR);
-            fs::create_dir(&natives).unwrap();
-            fs::copy(native, natives.join("purtmarsarea.hmod")).unwrap();
+        let mut enabled = String::new();
+        if let Some(package) = slimefun {
+            fs::copy(package, mods.join("slimefun.hmod")).unwrap();
+            enabled.push_str("mod.slimefun:true\n");
         }
+        if let Some(package) = area {
+            let package = PathBuf::from(package);
+            let metadata = horizon_mod_package::Package::read(&package).unwrap();
+            assert_eq!(metadata.manifest.id, "purtmarsarea");
+            if metadata.is_native() {
+                // Preserve the existing Slimefun + historical native source package scan.
+                assert!(!enabled.is_empty(), "expected a PurtmarsArea WASM package");
+                let natives = root.path().join(mod_list::NATIVE_DIR);
+                fs::create_dir(&natives).unwrap();
+                fs::copy(package, natives.join("purtmarsarea.hmod")).unwrap();
+            } else {
+                assert!(metadata.manifest.wasm.is_some());
+                fs::copy(package, mods.join("purtmarsarea.hmod")).unwrap();
+                enabled.push_str("mod.purtmarsarea:true\n");
+            }
+        }
+        fs::write(root.path().join(mod_list::FILE), enabled).unwrap();
         let status = Command::new(harness)
             .env(CHILD_ROOT, root.path())
             .current_dir(root.path())
@@ -135,6 +172,8 @@ fn main() {
         return;
     };
     let root = PathBuf::from(root);
+    log::set_logger(&ProbeLog).unwrap();
+    log::set_max_level(log::LevelFilter::Warn);
     test_stack::on_guest_stack(|| {
         mod_api::__private::initialize().unwrap();
         let launch =
@@ -142,7 +181,8 @@ fn main() {
                 .unwrap();
         assert_eq!(launch.installation_side(), Side::Server);
         let (loaded, reads) = horizon_mod_wasm::load_installed(&launch, &root);
-        if std::env::var_os("HORIZON_PURTMARSAREA_HMOD").is_some() {
+        let area_wasm = root.join(mod_list::DIR).join("purtmarsarea.hmod").is_file();
+        if area.is_some() && !area_wasm {
             let path = root.join(mod_list::NATIVE_DIR).join("purtmarsarea.hmod");
             let package = reads
                 .get(&path)
@@ -158,22 +198,39 @@ fn main() {
             }
         }
         assert!(loaded.refused.is_empty(), "{:?}", loaded.refused);
-        assert_eq!(loaded.mods.len(), 1);
-        assert_eq!(loaded.manifests.len(), 1);
-        let manifest = &loaded.manifests[0];
-        assert_eq!(manifest.id, "slimefun");
-        assert_eq!(manifest.side, Side::Server);
-        let info = mod_api::PackageInfo::new(
-            manifest.id.clone(),
-            manifest.version.clone(),
-            mod_api::PackageKind::Code,
-            mod_api::Side::Server,
-            vec![manifest.id.clone()],
-            Vec::new(),
-        );
-        loaded.initialize(&[info]).expect("guest initialization");
+        let count = usize::from(slimefun.is_some()) + usize::from(area_wasm);
+        assert_eq!(loaded.mods.len(), count);
+        assert_eq!(loaded.manifests.len(), count);
+        let mut inventory = Vec::new();
+        for (id, enabled) in [
+            ("slimefun", slimefun.is_some()),
+            ("purtmarsarea", area_wasm),
+        ] {
+            if !enabled {
+                continue;
+            }
+            let manifest = loaded.manifests.iter().find(|m| m.id == id).expect(id);
+            assert_eq!(manifest.side, Side::Server);
+            assert!(manifest.wasm.is_some());
+            inventory.push(mod_api::PackageInfo::new(
+                id.to_owned(),
+                manifest.version.clone(),
+                mod_api::PackageKind::Code,
+                mod_api::Side::Server,
+                vec![id.to_owned()],
+                Vec::new(),
+            ));
+        }
+        loaded.initialize(&inventory).expect("guest initialization");
         mod_api::testing::with_mods(loaded.mods.into(), || {
             use mod_api::HookId;
+            let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+            if area_wasm {
+                purtmarsarea::check();
+            }
+            if slimefun.is_none() {
+                return;
+            }
             for (hook, name) in [
                 (HookId::PlayerLogin, "player_login"),
                 (HookId::RunModCommand, "run_mod_command"),
@@ -189,7 +246,6 @@ fn main() {
             ] {
                 assert!(mod_api::__private::listened(hook), "missing {name}");
             }
-            let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
             let mut host = mod_api::testing::FakeHost::new();
             check_commands(&mut host);
             let owner = 0x8c0e7dd0005e48a59d4928afb237bc91_u128;
@@ -290,5 +346,7 @@ fn main() {
         });
     });
     fs::write(root.join("roundtrip-ok"), b"ok").unwrap();
-    println!("Slimefun passed installed package, listener and player profile checks");
+    if slimefun.is_some() {
+        println!("Slimefun passed installed package, listener and player profile checks");
+    }
 }

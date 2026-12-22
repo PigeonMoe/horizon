@@ -24,6 +24,21 @@ read_secret() {
     cat "$file"
 }
 
+check_area() {
+    # Slimefun-only instances keep the ordinary supervisor launch path.
+    [ -f horizon-mods.txt ] || return 0
+    grep -Eq '^[[:space:]]*mod\.purtmarsarea[[:space:]]*:[[:space:]]*true[[:space:]]*$' horizon-mods.txt ||
+        { [ "$?" = 1 ] && return 0; return 1; }
+    for py in python3 python3.12 python3.13 python3.14 python3.11; do
+        if "$py" -IB -c 'import tomllib' 2>/dev/null; then
+            "$py" -IB "$root/preflight_area.py" "$instance"
+            return
+        fi
+    done
+    echo "PurtmarsArea preflight requires Python 3.11 or newer" >&2
+    return 1
+}
+
 if [ -z "${HORIZON_PIGEONAUTH_KEY:-}" ] && { [ -e .pigeonauth-key ] || [ -L .pigeonauth-key ]; }; then
     HORIZON_PIGEONAUTH_KEY=$(read_secret .pigeonauth-key)
     export HORIZON_PIGEONAUTH_KEY
@@ -37,6 +52,7 @@ case "${1:-}" in
         exec "$root/auth/pigeon-auth"
         ;;
     server|preflight)
+        check_area
         if [ -n "${HORIZON_PIGEONAUTH_KEY:-}" ]; then
             export HORIZON_PIGEONAUTH_URL="${HORIZON_PIGEONAUTH_URL:-http://${PIGEONAUTH_BIND:-127.0.0.1:38721}}"
         fi
