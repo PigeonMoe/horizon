@@ -299,6 +299,8 @@ pub struct CircuitBreakerConfig {
     pub enabled: bool,
     pub window_ms: f64,
     pub max_distinct_players: u8,
+    /// The volume limit counts a burst across players. Set either limit
+    /// to one to allow a single report to downgrade a check.
     pub max_flags_in_window: u16,
     pub cooldown_ms: f64,
     pub downgrade_to: CheckMode,
@@ -447,7 +449,12 @@ impl CircuitBreaker {
             }
         }
         let distinct_u8 = distinct_len.min(usize::from(u8::MAX)) as u8;
-        if distinct_u8 >= cfg.max_distinct_players || total >= cfg.max_flags_in_window {
+        // A restriction is per player, but this downgrade applies to the
+        // whole server. Repeated flags for one player alone do not show a
+        // shared problem unless a single report was explicitly requested.
+        let shared_burst =
+            total >= cfg.max_flags_in_window && (distinct_len > 1 || cfg.max_flags_in_window == 1);
+        if distinct_u8 >= cfg.max_distinct_players || shared_burst {
             self.tripped_until[i] = now_ms + cfg.cooldown_ms;
             self.ring[i] = [BreakerSample::default(); BREAKER_RING_CAP];
             return Some(BreakerTrip {
@@ -498,6 +505,46 @@ mod tests {
         let (conf2, sev2) = cap_by_signals(0.95, Severity::Critical, 2);
         assert_eq!(conf2, 0.95);
         assert_eq!(sev2, Severity::Critical);
+    }
+
+    #[test]
+    fn a_global_downgrade_requires_more_than_one_players_repeated_flags() {
+        let cfg = CircuitBreakerConfig::default();
+        let mut breaker = CircuitBreaker::default();
+        let mode = CheckMode::FlagAndTemporaryRestriction;
+        for i in 1..=64 {
+            let now = 50.0 * f64::from(i);
+            assert!(breaker.record_flag(Check::Ground, 7, now, &cfg).is_none());
+            assert_eq!(breaker.effective_mode(Check::Ground, mode, &cfg, now), mode);
+        }
+        // A burst affecting multiple players can still reach the volume
+        // limit before reaching the distinct-player limit.
+        let trip = breaker
+            .record_flag(Check::Ground, 8, 3_250.0, &cfg)
+            .unwrap();
+        assert_eq!(trip.distinct_players, 2);
+        assert_eq!(
+            breaker.effective_mode(Check::Ground, mode, &cfg, 3_300.0),
+            CheckMode::LogOnly
+        );
+        assert_eq!(
+            breaker.effective_mode(Check::Combat, mode, &cfg, 3_300.0),
+            mode
+        );
+        assert_eq!(
+            breaker.effective_mode(Check::Ground, mode, &cfg, 3_250.0 + cfg.cooldown_ms),
+            mode
+        );
+    }
+
+    #[test]
+    fn an_explicit_single_flag_limit_still_trips_immediately() {
+        let cfg = CircuitBreakerConfig {
+            max_flags_in_window: 1,
+            ..CircuitBreakerConfig::default()
+        };
+        let mut breaker = CircuitBreaker::default();
+        assert!(breaker.record_flag(Check::Combat, 7, 50.0, &cfg).is_some());
     }
 
     #[test]
