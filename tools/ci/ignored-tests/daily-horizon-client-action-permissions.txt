@@ -1,0 +1,3 @@
+horizon-client game::creatures::mob_pearl_hook_tests::farmland_permissions_are_scoped_to_one_guest_landing_and_refresh_before_the_next lib daily resources
+horizon-client game::native_damage_tests::target_permissions_follow_the_verified_hit_owner_and_refresh_between_hits lib daily resources
+horizon-client game::native_permission_game_tests::shared_and_block_reads_follow_the_selected_policy_without_leaking_a_previous_grant lib daily resources
