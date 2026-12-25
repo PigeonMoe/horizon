@@ -369,6 +369,9 @@ fn a_lingering_cloud_skips_a_player_no_effect_can_affect() {
     .into();
     // The first dose falls at age 10, the end of the cloud's wait.
     mod_platform::testing::with_mods(mods, || {
+        // A bare player_game skips content loading. Resolve effects for this
+        // mod snapshot so the cloud can dispatch MobEffectApplicable.
+        crate::game::api_values::register_game_keys([]);
         for _ in 0..LINGERING_WAIT {
             game.tick_potion_clouds();
         }
