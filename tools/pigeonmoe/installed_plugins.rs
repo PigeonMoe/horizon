@@ -129,13 +129,37 @@ fn main() {
             listening_mods(HookId::PlayerTransferProfileStage),
             ["slimefun"]
         );
-        for hook in [HookId::PlayerTeleportPre, HookId::ContainerOpened] {
-            if area {
-                assert_eq!(listening_mods(hook), ["purtmarsarea"]);
-            } else {
-                assert!(listening_mods(hook).is_empty());
-            }
+        let sf_version = &manifests
+            .iter()
+            .find(|m| m.id == "slimefun")
+            .unwrap()
+            .version;
+        let dev = sf_version
+            .strip_prefix("0.1.0-dev.")
+            .and_then(|n| n.parse::<u32>().ok());
+        // Older 26.4.1 packages predate the inventory guards. dev.65
+        // guarded ordinary clicks; dev.66 widened that guard to all menus.
+        let guarded = dev.is_none_or(|n| n >= 65);
+        let mut opened = Vec::new();
+        if area {
+            opened.push("purtmarsarea");
+            assert_eq!(listening_mods(HookId::PlayerTeleportPre), ["purtmarsarea"]);
+        } else {
+            assert!(listening_mods(HookId::PlayerTeleportPre).is_empty());
         }
+        if guarded {
+            opened.push("slimefun");
+            assert_eq!(listening_mods(HookId::CreativeSlot), ["slimefun"]);
+            let hook = if dev == Some(65) {
+                HookId::ContainerClick
+            } else {
+                HookId::MenuInputPre
+            };
+            assert_eq!(listening_mods(hook), ["slimefun"]);
+        }
+        let mut listeners = listening_mods(HookId::ContainerOpened);
+        listeners.sort_unstable();
+        assert_eq!(listeners, opened);
         for manifest in manifests {
             println!(
                 "Verified server plugin {} {}",
