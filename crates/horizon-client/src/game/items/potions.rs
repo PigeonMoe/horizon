@@ -1175,10 +1175,15 @@ impl Game<'_> {
             self.throw_from_eyes(rest, eye, false, false);
         }
     }
+    pub(super) fn drinks_potion(stack: &ItemStack) -> bool {
+        matches!(
+            &*stack.item,
+            "minecraft:potion" | "minecraft:ominous_bottle"
+        )
+    }
     /// Drinking a potion while right-click is held; true when handled.
     pub(super) fn tick_drinking(&mut self, slot: usize, ticks: u32, stack: &ItemStack) -> bool {
-        let ominous = &*stack.item == "minecraft:ominous_bottle";
-        if &*stack.item != "minecraft:potion" && !ominous {
+        if !Self::drinks_potion(stack) {
             return false;
         }
         // the duration the use started with (32, as a mod's Start or Tick left it).
@@ -1200,6 +1205,9 @@ impl Game<'_> {
             self.using = Some((slot, ticks));
             return true;
         }
+        if self.stop_refused_consumption(stack) {
+            return true;
+        }
         self.finish_drinking(slot, stack);
         self.use_start = Default::default();
         self.use_item_finished(stack);
@@ -1209,8 +1217,7 @@ impl Game<'_> {
     /// `PotionItem.finishUsingItem` (and `OminousBottleItem`'s) of `stack` in
     /// `slot`, the use complete: false for anything else.
     pub(super) fn finish_drinking(&mut self, slot: usize, stack: &ItemStack) -> bool {
-        let ominous = &*stack.item == "minecraft:ominous_bottle";
-        if &*stack.item != "minecraft:potion" && !ominous {
+        if !Self::drinks_potion(stack) {
             return false;
         }
         let eye = self.eye_position().unwrap_or_default();
@@ -1221,7 +1228,7 @@ impl Game<'_> {
         self.award_stat("used", &stack.item, 1);
         self.trigger_item("minecraft:consume_item", stack);
         self.post_entity_event("minecraft:drink", horizon_client::mobs::Who::Player);
-        if ominous {
+        if &*stack.item == "minecraft:ominous_bottle" {
             self.drink_ominous_bottle(slot, stack);
             return true;
         }
@@ -1244,7 +1251,15 @@ impl Game<'_> {
                     *self.stack_in_mut(slot) = None;
                 }
             }
-            let bottle = ItemStack::new("minecraft:glass_bottle", 1);
+            // A patched potion can remove or replace its bottle. Resolve the
+            // remainder before splitting it off a stack into the inventory.
+            let Some(remainder) = horizon_client::item_sync::use_remainder(
+                stack,
+                Some("minecraft:glass_bottle".into()),
+            ) else {
+                return true;
+            };
+            let bottle = ItemStack::new(&remainder, 1);
             if self.stack_in(slot).is_none() {
                 *self.stack_in_mut(slot) = Some(bottle);
             } else if let Some(rest) = self.add_stack_to_inventory(bottle) {

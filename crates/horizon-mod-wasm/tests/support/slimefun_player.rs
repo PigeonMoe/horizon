@@ -1,5 +1,7 @@
 //! Simulate only the player services exercised by the packaged guest. The recipe,
 //! permission check, inventory transaction and research logic all run in WASM.
+#[path = "slimefun_player/consumption.rs"]
+mod consumption;
 use mod_api::{
     __private::{
         built,
@@ -26,6 +28,8 @@ pub(super) const GUIDE_ITEMS: &[&str] = &[
     "raw_iron",
     "furnace",
     "blast_furnace",
+    "cookie",
+    "potion",
 ];
 
 struct PlayerHost {
@@ -33,6 +37,7 @@ struct PlayerHost {
     level: i32,
     before: Vec<i32>,
     guide_allowed: bool,
+    consume_allowed: Result<bool, PermissionError>,
     paid_unlocks: Vec<i32>,
     window: i32,
     menu_items: Vec<Option<ItemStack>>,
@@ -75,6 +80,9 @@ impl ConfigHost for PlayerHost {
 impl ServicesServerHost for PlayerHost {
     fn commands(&mut self) -> &mut dyn Commands {
         &mut self.game.commands
+    }
+    fn players(&self) -> &dyn Players {
+        &self.game.players
     }
 }
 
@@ -172,8 +180,16 @@ impl PlayersServerHost for PlayerHost {
         &self,
         node: &PermissionNode,
         owner: u128,
-        _: &[PermissionContext],
+        contexts: &[PermissionContext],
     ) -> Result<PermissionRead, PermissionError> {
+        if node.name == "slimefun.test.consume" {
+            assert_eq!(self.game.players.acting, Some(owner));
+            assert!(contexts.is_empty());
+            return Ok(PermissionRead {
+                value: PermissionValue::Boolean(self.consume_allowed?),
+                builtin: false,
+            });
+        }
         assert!(matches!(
             node.name.as_str(),
             "slimefun.command.guide" | "slimefun.command.search"
@@ -337,6 +353,7 @@ pub(super) fn check(owner: u128, version: &str) -> FakeHost {
         level: 2,
         before: vec![],
         guide_allowed: true,
+        consume_allowed: Ok(true),
         paid_unlocks: vec![],
         window: 0,
         menu_items: Vec::new(),
@@ -441,5 +458,13 @@ pub(super) fn check(owner: u128, version: &str) -> FakeHost {
     assert_eq!(host.level, 5, "no double charge");
     assert_eq!(host.paid_unlocks, [5]);
     println!("Slimefun issued one permitted survival guide and charged research exactly once");
+    // Historical guests do not subscribe to the pre-consumption hook.
+    if version
+        .strip_prefix("0.1.0-dev.")
+        .and_then(|n| n.parse::<u32>().ok())
+        .is_none_or(|n| n >= 68)
+    {
+        consumption::check(&mut host, player);
+    }
     host.game
 }

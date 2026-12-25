@@ -1,0 +1,3 @@
+horizon-client game::lan_actions::consumption_sync_tests::a_veto_lowers_only_the_eaters_hand_without_completing_the_use lib daily resources
+horizon-client game::lan_actions::consumption_sync_tests::an_instant_veto_corrects_the_offhand_food_and_predicted_cooldown lib daily resources
+horizon-client game::lan_actions::consumption_sync_tests::refusing_a_meal_at_start_clears_the_predicted_use lib daily resources

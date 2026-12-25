@@ -4016,6 +4016,10 @@ mod bundle_slot_tests;
 mod container_opener_tests;
 
 #[cfg(test)]
+#[path = "tests/consumption_sync_tests.rs"]
+mod consumption_sync_tests;
+
+#[cfg(test)]
 #[path = "tests/crack_feedback_tests.rs"]
 mod crack_feedback_tests;
 

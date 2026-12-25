@@ -217,6 +217,73 @@ impl Game<'_> {
         });
     }
 
+    /// The tracker sends the hand state to other players, not its owner.
+    /// Stop the owner's predicted use without event 9, which would make the
+    /// client eat the item. Keep any Riptide spin or new use a listener began.
+    pub(in crate::game) fn sync_cancelled_consumption(&mut self) {
+        use horizon_protocol::entity_data::{Value, serializer};
+
+        let (Some(_), Some(entity)) = (self.lan_acting, self.lan_acting_entity) else {
+            return;
+        };
+        if self.lan_acting_fake {
+            return;
+        }
+        let spinning = self
+            .player
+            .as_ref()
+            .is_some_and(|p| p.auto_spin_attack_ticks > 0);
+        let flags = crate::game::lan::living_flags(self.using, spinning);
+        self.guest_packets
+            .push(C::SetEntityData(play::SetEntityData {
+                id: entity as i32,
+                values: vec![(8, serializer::BYTE, Value::Byte(flags))],
+            }));
+    }
+
+    /// A zero-duration Consumable.startConsuming calls onConsume immediately
+    /// on a vanilla client. Correct the slot it used, even if a listener
+    /// selected a different one. No hand was raised and no use completed.
+    pub(in crate::game) fn sync_cancelled_instant_consumption(
+        &mut self,
+        slot: usize,
+        stack: &ItemStack,
+    ) {
+        if self.lan_acting.is_none() || self.lan_acting_fake {
+            return;
+        }
+        let current = self.stack_in(slot).cloned();
+        if (!self.creative || current.as_ref() != Some(stack))
+            && let Some(host) = self.lan.as_mut()
+        {
+            let item = host.hub.stack(&current);
+            self.guest_packets
+                .push(C::SetPlayerInventory(play::SetPlayerInventory {
+                    slot: slot as i32,
+                    item,
+                }));
+        }
+        let info = self.items().get(&stack.item);
+        let cooldown =
+            horizon_client::cooldowns::component(stack, info.and_then(|i| i.use_cooldown.as_ref()));
+        if horizon_client::item_sync::food(stack, info.and_then(|i| i.food)).is_some()
+            && let Some(player) = &self.player
+        {
+            self.guest_packets.push(C::SetHealth(play::SetHealth {
+                health: player.health.health(),
+                food: player.health.food.food,
+                saturation: player.health.food.saturation,
+            }));
+        }
+        // Do not clear a cooldown that a listener actually put on this group.
+        if let Some(cooldown) = cooldown.filter(|c| c.ticks() > 0) {
+            let group = cooldown.group.unwrap_or_else(|| stack.item.clone());
+            if !self.cooldowns.is_on_cooldown(&group) {
+                self.guest_cooldowns.push((group, 0));
+            }
+        }
+    }
+
     /// A use the server ran swung the guest's hand: their own client is told
     /// too (`swing(hand, true)` for a SwingSource.SERVER result). Horizon's
     /// client does not run uses itself, so it does not predict the swing; a

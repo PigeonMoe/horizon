@@ -127,6 +127,9 @@ impl Game<'_> {
         let hand = self.hand;
         self.native_living_entity_use_item_start(&stack, None, hand, &mut duration, &mut canceled);
         let Some(ticks_set) = start_of(own, duration, canceled) else {
+            if Self::drinks_potion(&stack) || self.consumable(&stack).is_some() {
+                self.sync_cancelled_consumption();
+            }
             return false;
         };
         self.using = Some((self.held_slot(), 0));
@@ -222,12 +225,32 @@ impl Game<'_> {
         };
         self.complete_using_item(slot, stack, &info);
     }
+    /// End a vetoed meal like a stopped use. A listener that released or
+    /// replaced the use already handled the old one. Event 9 would instruct
+    /// the client to consume the stack even though the server refused it.
+    pub(super) fn stop_refused_consumption(&mut self, stack: &ItemStack) -> bool {
+        let using = self.using;
+        if !self.consumption_refused(stack) {
+            return false;
+        }
+        if using.is_some() && self.using == using {
+            self.finish_stop_using_item(stack, self.hand, 0);
+        }
+        self.sync_cancelled_consumption();
+        true
+    }
     /// `ServerPlayer.completeUsingItem` of `stack` in `slot`: the client is
     /// told, `ItemStack.finishUsingItem` (a consumable is eaten, a potion
     /// drunk, a spyglass lowered, anything else given back) with its use
     /// cooldown, then `LivingEntityUseItemEvent.Finish`.
     pub(super) fn complete_using_item(&mut self, slot: usize, stack: &ItemStack, info: &ItemInfo) {
         let hand = self.hand;
+        let consumable = self.consumable(stack);
+        if (consumable.is_some() || Self::drinks_potion(stack))
+            && self.stop_refused_consumption(stack)
+        {
+            return;
+        }
         // a potion is drunk (no last tick of its own: a mod's tick ran it out).
         if self.finish_drinking(slot, stack) {
             self.use_start = Default::default();
@@ -240,7 +263,7 @@ impl Game<'_> {
         self.use_start = Default::default();
         self.send_use_item_complete();
         self.apply_use_cooldown(stack);
-        if let Some(consumable) = self.consumable(stack) {
+        if let Some(consumable) = consumable {
             self.finish_consuming(info, &consumable, stack);
         } else if &*stack.item == "minecraft:spyglass" {
             self.stop_spyglass();

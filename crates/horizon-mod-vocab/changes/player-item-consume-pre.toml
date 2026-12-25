@@ -1,0 +1,3 @@
+ids = ["hook:player_item_consume_pre"]
+why = "A server policy may change while a player eats or drinks. Check the current stack before committing consumption, including instant uses."
+migrate = "Additive. Return Flow::Cancel in player_item_consume_pre to stop consumption. The existing use tick can still shorten a use and the finish notification still observes a completed use."

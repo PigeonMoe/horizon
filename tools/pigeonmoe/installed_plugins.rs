@@ -157,6 +157,9 @@ fn main() {
             };
             assert_eq!(listening_mods(hook), ["slimefun"]);
         }
+        if dev.is_none_or(|n| n >= 68) {
+            assert_eq!(listening_mods(HookId::PlayerItemConsumePre), ["slimefun"]);
+        }
         let mut listeners = listening_mods(HookId::ContainerOpened);
         listeners.sort_unstable();
         assert_eq!(listeners, opened);

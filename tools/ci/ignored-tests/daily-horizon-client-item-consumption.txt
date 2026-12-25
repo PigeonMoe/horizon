@@ -1,0 +1,4 @@
+horizon-client game::consume_pre_tests::a_drink_honours_removed_and_replaced_remainders_before_giving_extra_bottles lib daily resources
+horizon-client game::consume_pre_tests::a_listener_can_replace_the_active_stack_without_consuming_its_replacement lib daily resources
+horizon-client game::consume_pre_tests::instant_consumption_can_be_refused_and_then_allowed_without_starting_a_use lib daily resources
+horizon-client game::consume_pre_tests::revocation_at_the_last_tick_preserves_food_and_drink_in_either_hand lib daily resources

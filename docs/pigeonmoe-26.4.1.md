@@ -6,9 +6,9 @@ PigeonMoe 的 `Horizon` 分支基于 [Horizon 26.4.1](https://github.com/horizon
 
 | 项目 | 旧版对照 | 26.4.1 候选版 | 部署方式 |
 | --- | --- | --- | --- |
-| Horizon | `50888ff47` | 使用本分支，须包含插件要求的 SDK 基线 `915252627` | 使用同一次构建的服务端程序和动态库 |
-| Slimefun | `76ae29ad8` | [`0.1.0-dev.65`](https://github.com/PigeonMoe/Slimefun/commit/396d90cb7a2e9bb125f918644f5a9ddbf44d49f2) | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
-| PurtmarsArea | `7bd2be0` | [`2.1.1-horizon.35`](https://github.com/PigeonMoe/PurtmarsArea/releases/tag/v2.1.1-horizon.35) | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
+| Horizon | `50888ff47` | 使用本分支，须包含两个插件清单中的 SDK 提交 | 使用同一次构建的服务端程序和动态库 |
+| Slimefun | `76ae29ad8` | [`0.1.0-dev.68`](https://github.com/PigeonMoe/Slimefun/tree/codex/horizon-26.4.1/horizon) | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
+| PurtmarsArea | `7bd2be0` | [`2.1.1-horizon.36`](https://github.com/PigeonMoe/PurtmarsArea/releases/tag/v2.1.1-horizon.36) | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
 
 [PigeonAuth 与面板 HTTPS](pigeonauth.md) 已接入服务端。认证进程采用 `PigeonMoe/PigeonAuth` 的 `5147389`（0.1.5），独立保存账号。HTTPS 由同机反向代理终止，面板只监听回环地址。未配置时沿用普通正版入口和私有面板。下文的两个游戏插件均不负责登录鉴权。
 
@@ -16,7 +16,11 @@ PigeonMoe 的 `Horizon` 分支基于 [Horizon 26.4.1](https://github.com/horizon
 
 两个插件均可在接口与标准库兼容时单独换包，重启生效。两个包的 `horizon-wasm-std.wasm` 需要一致。PurtmarsArea 从原生版升级须先停服、备份并迁移数据，再停用原生库及对应清单条目。
 
-### 菜单操作与 SDK 兼容性
+### 消费、菜单操作与 SDK 兼容性
+
+从 Slimefun dev.68 起，需要包含 `player_item_consume_pre` 的服务端。进食或饮用结束时，插件可以根据玩家此时的档案、权限和研究拒绝消费。拒绝后不会扣减物品、发放容器或添加食物与药水效果。瞬间食用也会触发检查。原有的 `living_entity_use_item_tick` 仍可提前完成使用，`living_entity_use_item_finish` 仍用于完成后的处理。
+
+升级时先备份程序和数据，按插件清单更新引擎和动态库。单独更换标准库无法为旧引擎增加该事件。检查双插件实例时，分别用主手和副手食用带研究的物品，进食中途撤销授权，再恢复授权复试。确认另一名玩家正常使用且没有收到错误的动作或背包更新。
 
 从 Slimefun dev.66 起，需要包含 `menu_input_pre` 的引擎。升级时检查插件 `Cargo.toml` 中的 `package.metadata.horizon.sdk`，并同时更新服务端程序与配套动态库。仅使用起始提交 `915252627` 或 dev.65 交付包中的引擎无法提供该事件。旧插件仍可使用原来的 `container_click`。
 
