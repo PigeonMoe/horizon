@@ -515,7 +515,6 @@ pub enum Ruling {
 /// The sending half given to the game thread.
 #[derive(Clone)]
 pub struct PlayerSender {
-    pub(super) pigeon_auth_prompt: bool,
     profile_return: Option<Arc<ReturnAuthorization>>,
     payload_transport: Arc<Transport>,
     /// This guest has not matched the content registry that declares this optional type.
@@ -662,7 +661,6 @@ impl PlayerSender {
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
             packet_counts: Arc::default(),
-            pigeon_auth_prompt: false,
             profile_return: None,
             connect: None,
             older_client: None,
@@ -711,7 +709,6 @@ impl PlayerSender {
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
             packet_counts: Arc::default(),
-            pigeon_auth_prompt: false,
             profile_return: None,
             connect: None,
             older_client: None,
@@ -754,7 +751,6 @@ impl PlayerSender {
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
             packet_counts: Arc::default(),
-            pigeon_auth_prompt: false,
             profile_return: None,
             connect: None,
             older_client: None,
@@ -2015,7 +2011,7 @@ fn serve_login(
     let auth = shared
         .config
         .pigeon_auth
-        .as_deref()
+        .as_ref()
         .filter(|_| online.is_some());
     let offline = auth.filter(|config| {
         typed
@@ -3351,7 +3347,6 @@ fn play(
         viewed_levels: parts.channels.viewed_levels.answer(),
         menu_extra_rev: parts.channels.menu_extra_rev.revision(),
         packet_counts: packet_counts.clone(),
-        pigeon_auth_prompt: premium_setup.can_set_password(),
         profile_return,
         connect: typed,
         older_client: c.older_client(),
@@ -6794,7 +6789,6 @@ mod outgoing_budget_tests {
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
             packet_counts: Arc::default(),
-            pigeon_auth_prompt: false,
             profile_return: None,
             connect: None,
             older_client: None,

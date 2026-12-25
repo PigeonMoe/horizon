@@ -8,12 +8,17 @@ use serde::Deserialize;
 use std::{
     collections::VecDeque,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
 pub const MOD_ID: &str = "pigeonauth";
 pub(super) const LOGIN_LIMIT: Duration = Duration::from_secs(60);
+const ATTEMPTS_PER_FORM: usize = 5;
 const LOGIN_KEEP_ALIVE: Duration = Duration::from_secs(15);
 const STATUS_INTERVAL: Duration = Duration::from_secs(15);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(1);
@@ -77,6 +82,7 @@ pub struct Config {
     agent: ureq::Agent,
     version: Mutex<Option<String>>,
     login_keep_alive: Duration,
+    observers: AtomicUsize,
 }
 
 impl Config {
@@ -99,6 +105,7 @@ impl Config {
                 .build(),
             version: Mutex::new(None),
             login_keep_alive: LOGIN_KEEP_ALIVE,
+            observers: AtomicUsize::new(0),
         });
         Self::watch_sidecar_version(&config);
         Ok(Some(config))
@@ -204,29 +211,62 @@ impl Config {
 
 const PREMIUM_OBSERVE_RETRIES: u8 = 4;
 const PREMIUM_OBSERVE_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_OBSERVERS: usize = 4;
+type Observation = mpsc::Receiver<Result<Decision, Message>>;
 
-/// Setup is authorized only after the service confirms the verified profile has no password.
+/// Limit concurrent sidecar work even when many players load at the same time.
+/// Dropping the closure also releases the slot if spawning its worker fails.
+struct Observer(Arc<Config>);
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        self.0.observers.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Observer {
+    fn start(config: &Arc<Config>, name: &str, uuid: u128, ip: IpAddr) -> Option<Observation> {
+        config
+            .observers
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < MAX_OBSERVERS).then_some(count + 1)
+            })
+            .ok()?;
+        let observer = Self(Arc::clone(config));
+        let name = name.to_owned();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("pigeonauth-observe".into())
+            .spawn(move || {
+                let result = observer.0.request("observe", &name, uuid, ip, None);
+                drop(observer);
+                let _ = sender.send(result);
+            })
+            .ok()?;
+        Some(receiver)
+    }
+}
+
+/// A verified connection owns its own reply channel. A late response after
+/// disconnect can never authorize a new session, even for the same UUID.
 #[derive(Default)]
 pub(super) enum PremiumSetup {
     #[default]
     Inactive,
     Prompt,
-    AwaitingPlay,
+    AwaitingPlay(Option<Observation>),
     Retry {
         remaining: u8,
         next: Instant,
-        response: Option<mpsc::Receiver<Result<Decision, Message>>>,
+        response: Option<Observation>,
     },
 }
 
 impl PremiumSetup {
-    /// The caller has already verified the profile with the session service.
-    pub(super) fn observe(config: &Config, name: &str, uuid: u128, ip: IpAddr) -> Self {
-        match config.request("observe", name, uuid, ip, None) {
-            Ok(Decision::Prompt) => Self::Prompt,
-            Ok(_) => Self::Inactive,
-            Err(_) => Self::AwaitingPlay,
-        }
+    /// Start recording the verified name now, without delaying login or
+    /// showing a password dialog before the client has loaded the world.
+    pub(super) fn observe(config: &Arc<Config>, name: &str, uuid: u128, ip: IpAddr) -> Self {
+        Self::AwaitingPlay(Observer::start(config, name, uuid, ip))
     }
 
     pub(super) fn can_set_password(&self) -> bool {
@@ -234,11 +274,11 @@ impl PremiumSetup {
     }
 
     pub(super) fn player_loaded(&mut self, now: Instant) {
-        if matches!(self, Self::AwaitingPlay) {
+        if let Self::AwaitingPlay(response) = self {
             *self = Self::Retry {
                 remaining: PREMIUM_OBSERVE_RETRIES,
                 next: now + PREMIUM_OBSERVE_INTERVAL,
-                response: None,
+                response: response.take(),
             };
         }
     }
@@ -266,6 +306,7 @@ impl PremiumSetup {
                     *self = Self::Prompt;
                     return true;
                 }
+                Ok(Ok(Decision::Busy | Decision::Retry)) => *response = None,
                 Ok(Ok(_)) => {
                     *self = Self::Inactive;
                     return false;
@@ -274,26 +315,19 @@ impl PremiumSetup {
                 Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => *response = None,
             }
         }
-        if *remaining == 0 {
-            *self = Self::Inactive;
-            return false;
-        }
         let Some(config) = config.filter(|_| now >= *next) else {
             return false;
         };
-        *remaining -= 1;
-        *next = now + PREMIUM_OBSERVE_INTERVAL;
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let (config, name) = (Arc::clone(config), name.to_owned());
-        if std::thread::Builder::new()
-            .name("pigeonauth-observe".into())
-            .spawn(move || {
-                let _ = sender.send(config.request("observe", &name, uuid, ip, None));
-            })
-            .is_ok()
-        {
-            *response = Some(receiver);
-        }
+        *remaining = remaining.saturating_sub(1);
+        // Allow quick restarts, then spread longer outages across 30 seconds.
+        // Do not depend on /v1/status, which older sidecars do not expose.
+        let delay = if *remaining == 0 {
+            Duration::from_secs(60 + (uuid % 30) as u64)
+        } else {
+            PREMIUM_OBSERVE_INTERVAL
+        };
+        *next = now + delay;
+        *response = Observer::start(config, name, uuid, ip);
         false
     }
 }
@@ -458,7 +492,9 @@ impl Pending<'_> {
         let mut next_ping = Instant::now() + interval;
         let mut sequence = 0;
         let mut pending_ping = None;
-        for _ in 0..5 {
+        let mut attempts = 0;
+        while attempts < ATTEMPTS_PER_FORM {
+            attempts += 1;
             c.send(
                 &cfg::Clientbound::ShowDialog(cfg::ShowDialog {
                     dialog: form(self.form, error),
@@ -544,7 +580,10 @@ impl Pending<'_> {
                     if matches!(self.form, Form::Register)
                         && u128::from_str_radix(&account, 16) == Ok(uuid) =>
                 {
+                    // Registration does not prove the separate login. Only a
+                    // confirmed transition gets fresh attempts, never more time.
                     self.form = Form::Login;
+                    attempts = 0;
                     error = Some(REGISTERED);
                 }
                 Decision::BadPassword => error = Some(WRONG),
@@ -671,6 +710,7 @@ mod tests {
                 .build(),
             version: Mutex::new(None),
             login_keep_alive: LOGIN_KEEP_ALIVE,
+            observers: AtomicUsize::new(0),
         };
         let (request_seen, first_request) = mpsc::channel();
         let (send_version, allow_reply) = mpsc::channel();
@@ -799,6 +839,7 @@ mod tests {
                 agent: ureq::AgentBuilder::new().build(),
                 version: Mutex::new(None),
                 login_keep_alive: LOGIN_KEEP_ALIVE,
+                observers: AtomicUsize::new(0),
             });
             let (retry_seen, retry_received) = mpsc::channel();
             let (reply, released) = mpsc::channel();
@@ -821,7 +862,7 @@ mod tests {
                 });
 
                 let mut setup = PremiumSetup::observe(&config, name, uuid, ip);
-                assert!(matches!(setup, PremiumSetup::AwaitingPlay));
+                assert!(matches!(setup, PremiumSetup::AwaitingPlay(Some(_))));
                 let now = Instant::now();
                 let due = now + PREMIUM_OBSERVE_INTERVAL;
                 let mut offline = PremiumSetup::default();
@@ -832,8 +873,18 @@ mod tests {
                 assert!(!setup.can_set_password());
                 setup.player_loaded(now);
                 assert!(!setup.tick(now, Some(&config), name, uuid, ip));
-                assert!(!setup.tick(due, Some(&config), name, uuid, ip));
-                retry_received.recv_timeout(Duration::from_secs(3)).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    assert!(!setup.tick(due, Some(&config), name, uuid, ip));
+                    if retry_received.try_recv().is_ok() {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "the first request did not time out"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 setup.player_loaded(due);
                 assert!(!setup.tick(
                     due + PREMIUM_OBSERVE_INTERVAL,
@@ -874,6 +925,132 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_late_prompt_for_a_disconnected_profile_cannot_reach_its_new_session() {
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        backend.set_nonblocking(true).unwrap();
+        let config = Arc::new(fixture_auth(&backend));
+        let ip = std::net::Ipv4Addr::LOCALHOST.into();
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(4);
+        // Both observe calls return before the sidecar has replied.
+        let old = PremiumSetup::observe(&config, "OldName", 7, ip);
+        let (mut former, body) = service_request(&backend, deadline);
+        assert_eq!(body["name"], "OldName");
+        drop(old);
+        let mut session = PremiumSetup::observe(&config, "NewName", 7, ip);
+        let (mut current, body) = service_request(&backend, deadline);
+        assert_eq!(body["name"], "NewName");
+        service_reply(&mut former, serde_json::json!({"status":"prompt"}));
+        service_reply(&mut current, serde_json::json!({"status":"ready"}));
+        session.player_loaded(now);
+        loop {
+            assert!(!session.tick(now, Some(&config), "NewName", 7, ip));
+            assert!(!session.can_set_password());
+            if matches!(session, PremiumSetup::Inactive) {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_busy_observer_pool_defers_the_dialog_until_a_slot_and_world_are_ready() {
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        backend.set_nonblocking(true).unwrap();
+        let config = Arc::new(fixture_auth(&backend));
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(4);
+        let ip = std::net::Ipv4Addr::LOCALHOST.into();
+        let mut held = Vec::new();
+        for uuid in 1..=4 {
+            let session = PremiumSetup::observe(&config, "Verified", uuid, ip);
+            held.push((uuid, session, service_request(&backend, deadline).0));
+        }
+        let mut waiting = PremiumSetup::observe(&config, "Waiting", 42, ip);
+        assert!(matches!(waiting, PremiumSetup::AwaitingPlay(None)));
+        assert!(!waiting.tick(now, Some(&config), "Waiting", 42, ip));
+        assert!(!waiting.can_set_password());
+        for (uuid, mut session, mut stream) in held {
+            service_reply(&mut stream, serde_json::json!({"status":"prompt"}));
+            assert!(!session.tick(now, Some(&config), "Verified", uuid, ip));
+            assert!(!session.can_set_password());
+            session.player_loaded(now);
+            while !session.tick(now, Some(&config), "Verified", uuid, ip) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(session.can_set_password());
+        }
+        waiting.player_loaded(now);
+        let due = now + Duration::from_secs(5);
+        assert!(!waiting.tick(due, Some(&config), "Waiting", 42, ip));
+        let (mut request, body) = service_request(&backend, deadline);
+        assert_eq!(body["name"], "Waiting");
+        service_reply(&mut request, serde_json::json!({"status":"prompt"}));
+        while !waiting.tick(due, Some(&config), "Waiting", 42, ip) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(waiting.can_set_password());
+        assert!(matches!(backend.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn premium_setup_recovers_after_a_long_outage_without_rejoining() {
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        backend.set_nonblocking(true).unwrap();
+        let config = Arc::new(fixture_auth(&backend));
+        let now = Instant::now();
+        let ip = std::net::Ipv4Addr::LOCALHOST.into();
+        let tick = |setup: &mut PremiumSetup, seconds| {
+            setup.tick(
+                now + Duration::from_secs(seconds),
+                Some(&config),
+                "NewName",
+                42,
+                ip,
+            )
+        };
+        let deadline = now + Duration::from_secs(5);
+        let mut setup = PremiumSetup::AwaitingPlay(None);
+        setup.player_loaded(now);
+        for seconds in [5, 10, 15, 20] {
+            assert!(!tick(&mut setup, seconds));
+            let (mut request, body) = service_request(&backend, deadline);
+            assert_eq!(body["action"], "observe");
+            assert_eq!(body["name"], "NewName");
+            assert_eq!(body["uuid"], format!("{:032x}", 42));
+            request.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            while matches!(
+                setup,
+                PremiumSetup::Retry {
+                    response: Some(_),
+                    ..
+                }
+            ) {
+                assert!(Instant::now() < deadline);
+                assert!(!tick(&mut setup, seconds));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(!tick(&mut setup, 79));
+        assert!(matches!(setup, PremiumSetup::Retry { response: None, .. }));
+        assert!(!setup.can_set_password());
+        assert!(!tick(&mut setup, 110));
+        let (mut request, body) = service_request(&backend, deadline);
+        assert_eq!(body["action"], "observe");
+        service_reply(&mut request, serde_json::json!({"status": "prompt"}));
+        while !tick(&mut setup, 110) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(setup.can_set_password());
+        assert!(!tick(&mut setup, 300));
+        assert!(matches!(backend.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
     fn fixture_auth(backend: &TcpListener) -> Config {
         Config {
             host: "offline.example.com".into(),
@@ -886,6 +1063,7 @@ mod tests {
                 .build(),
             version: Mutex::new(None),
             login_keep_alive: LOGIN_KEEP_ALIVE,
+            observers: AtomicUsize::new(0),
         }
     }
 
@@ -1178,6 +1356,66 @@ mod tests {
     }
 
     #[test]
+    fn neither_five_failed_submissions_nor_a_service_limit_allows_world_entry() {
+        for (form, action, status, attempts) in [
+            ("register", "register", "bad_format", 5),
+            ("login", "verify", "bad_password", 5),
+            ("login", "verify", "busy", 1),
+        ] {
+            let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+            backend.set_nonblocking(true).unwrap();
+            let auth = fixture_auth(&backend);
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(6);
+                    let (mut stream, request) = service_request(&backend, deadline);
+                    service_reply(
+                        &mut stream,
+                        serde_json::json!({"status":form, "uuid":request["uuid"]}),
+                    );
+                    for _ in 0..attempts {
+                        let (mut stream, request) = service_request(&backend, deadline);
+                        assert_eq!(request["action"], action);
+                        service_reply(&mut stream, serde_json::json!({"status":status}));
+                    }
+                });
+                let (lan, mut client) = connect(auth, None, LOGIN_LIMIT);
+                for _ in 0..attempts {
+                    let (id, raw) = client.recv().unwrap();
+                    assert!(matches!(
+                        cfg::Clientbound::decode(id, &raw).unwrap(),
+                        cfg::Clientbound::ShowDialog(_)
+                    ));
+                    client
+                        .send(
+                            &cfg::Serverbound::CustomClickAction(cfg::CustomClickAction {
+                                id: SUBMIT.into(),
+                                payload: Some(Tag::compound([(
+                                    "password",
+                                    string("test-password"),
+                                )])),
+                            })
+                            .encode(),
+                        )
+                        .unwrap();
+                }
+                let (id, raw) = client.recv().unwrap();
+                let cfg::Clientbound::Disconnect(disconnect) =
+                    cfg::Clientbound::decode(id, &raw).unwrap()
+                else {
+                    panic!("submission limit must end configuration");
+                };
+                assert_eq!(
+                    disconnect.reason.get("translate"),
+                    Some(&string("pigeonauth.busy"))
+                );
+                assert_eq!(lan.shared.online(), 0);
+                assert!(lan.poll().is_empty());
+            });
+        }
+    }
+
+    #[test]
     fn offline_player_stays_out_of_the_world_until_register_then_login() {
         let backend = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut auth = fixture_auth(&backend);
@@ -1186,7 +1424,9 @@ mod tests {
             scope.spawn(move || {
                 backend.set_nonblocking(true).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(10);
-                for i in 0..6 {
+                // Registration succeeds on the last attempt. The player must
+                // still see the login dialog and authenticate separately.
+                for i in 0..9 {
                     let (mut stream, request) = service_request(&backend, deadline);
                     let result = match i {
                         0 => {
@@ -1198,11 +1438,16 @@ mod tests {
                             stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                             continue;
                         }
-                        2 => {
+                        2..=4 => {
+                            assert_eq!(request["action"], "register");
+                            assert_eq!(request["password"], "short");
+                            serde_json::json!({"status":"bad_format"})
+                        }
+                        5 => {
                             assert_eq!(request["action"], "register");
                             serde_json::json!({"status":"login", "uuid":request["uuid"]})
                         }
-                        3 => {
+                        6 => {
                             assert_eq!(request["action"], "verify");
                             stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                             continue;
@@ -1236,10 +1481,13 @@ mod tests {
                     "pigeonauth.register",
                     "pigeonauth.password_format",
                 ),
+                ("short", "pigeonauth.register", "pigeonauth.unavailable"),
+                ("short", "pigeonauth.register", "pigeonauth.password_format"),
+                ("short", "pigeonauth.register", "pigeonauth.password_format"),
                 (
                     "my-test-password",
                     "pigeonauth.register",
-                    "pigeonauth.unavailable",
+                    "pigeonauth.password_format",
                 ),
                 (
                     "my-test-password",

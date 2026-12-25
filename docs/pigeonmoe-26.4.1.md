@@ -1,14 +1,14 @@
 # PigeonMoe Horizon 26.4.1 迁移与离线验证
 
-PigeonMoe 的 `Horizon` 分支 基于 [Horizon 26.4.1](https://github.com/horizon-rust/horizon/commit/7081b952ab7a5e61549e7848367a1191cd4bde29)，协议号 779，存档版本 5141。旧服对照版本为 [PigeonMoe 26.3](https://github.com/PigeonMoe/horizon/commit/50888ff4785835889760a3e904dacd22310e9121)。上游与旧分支改动较大，按插件所需的行为分批移植。候选版只做后台验证，保留生产配置和存档。
+PigeonMoe 的 `Horizon` 分支基于 [Horizon 26.4.1](https://github.com/horizon-rust/horizon/commit/7081b952ab7a5e61549e7848367a1191cd4bde29)，协议号 779，存档版本 5141。旧服对照版本为 [PigeonMoe 26.3](https://github.com/PigeonMoe/horizon/commit/50888ff4785835889760a3e904dacd22310e9121)。上游与旧分支改动较大，按插件所需的行为分批移植。候选版只做后台验证，保留生产配置和存档。
 
 ## 版本选择
 
 | 项目 | 旧版对照 | 26.4.1 候选版 | 部署方式 |
 | --- | --- | --- | --- |
-| Horizon | `50888ff47` | 以插件锁定的本分支提交为准 | 使用同一次构建的服务端程序和动态库 |
-| Slimefun | `76ae29ad8` | `0.1.0-dev.59` | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
-| PurtmarsArea | `7bd2be0` | `2.1.1-horizon.33` | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
+| Horizon | `50888ff47` | 使用本分支，须包含插件要求的 SDK 基线 `915252627` | 使用同一次构建的服务端程序和动态库 |
+| Slimefun | `76ae29ad8` | [`0.1.0-dev.63`](https://github.com/PigeonMoe/Slimefun/commit/5395a1b41f49828a1fa8038e1533b500cf1e1429) | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
+| PurtmarsArea | `7bd2be0` | [`2.1.1-horizon.34`](https://github.com/PigeonMoe/PurtmarsArea/releases/tag/v2.1.1-horizon.34) | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
 
 [PigeonAuth 与面板 HTTPS](pigeonauth.md) 已接入服务端。认证进程采用 `PigeonMoe/PigeonAuth` 的 `5147389`（0.1.5），独立保存账号。HTTPS 由同机反向代理终止，面板只监听回环地址。未配置时沿用普通正版入口和私有面板。下文的两个游戏插件均不负责登录鉴权。
 
@@ -46,6 +46,7 @@ Slimefun dev.59 的配方页按内容显示 3、4 或 6 行。拖拽分堆和窗
 
 ```sh
 export RUSTUP_TOOLCHAIN="$(cat "$HORIZON/tools/ci/rust-version")"
+export PATH="$(rustup run "$RUSTUP_TOOLCHAIN" rustc --print sysroot)/bin:$PATH"
 (cd "$SLIMEFUN" && ./horizon/build.sh "$HORIZON" test)
 (cd "$PURTMARSAREA" && python3 scripts/check_horizon_sdk.py "$HORIZON" --locked --test)
 (cd "$SLIMEFUN" && ./horizon/build.sh "$HORIZON" build)
@@ -85,7 +86,7 @@ python3 tools/pigeonmoe_bundle.py --sdk "$WORK/server-sdk" \
 cd "$HORIZON"
 cargo build --release --locked --manifest-path "$PIGEONAUTH/Cargo.toml" --target-dir "$WORK/auth-target"
 python3 tools/pigeonmoe_bundle.py --sdk "$WORK/server-sdk" \
-  --slimefun "$SLIMEFUN/horizon" \
+  --slimefun "$SLIMEFUN/horizon" --purtmarsarea "$PURTMARSAREA/horizon" \
   --supervisor "${CARGO_TARGET_DIR:-$HORIZON/target}/release/horizon-server" \
   --prepare "${CARGO_TARGET_DIR:-$HORIZON/target}/release/horizon-prepare" \
   --pigeonauth "$PIGEONAUTH" --pigeonauth-bin "$WORK/auth-target/release/pigeon-auth" \
