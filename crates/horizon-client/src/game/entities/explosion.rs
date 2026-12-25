@@ -332,7 +332,7 @@ struct ExplosionHookContext<'a> {
     held_item: Option<Text>,
     credit: bool,
     entity_sourced: bool,
-    responsible: Option<mod_api::DamagePlayer>,
+    responsible: Option<horizon_client::health::DamageActor>,
     /// The calculator's `shouldDamageEntity`, and its knockback multiplier for
     /// a player that isn't flying and for one that is.
     hurts: bool,
@@ -1991,7 +1991,7 @@ impl Game<'_> {
         center: [f64; 3],
         diameter: f64,
         interaction: BlockInteraction,
-        admission: Option<Option<&mod_api::DamagePlayer>>,
+        admission: Option<Option<&horizon_client::health::DamageActor>>,
         attribution: super::nonliving_hurt::DamageAttribution,
         direct_cart: Option<u32>,
     ) {
@@ -2071,7 +2071,7 @@ impl Game<'_> {
         &mut self,
         center: [f64; 3],
         diameter: f64,
-        admission: Option<Option<&mod_api::DamagePlayer>>,
+        admission: Option<Option<&horizon_client::health::DamageActor>>,
         attribution: super::nonliving_hurt::DamageAttribution,
     ) {
         let mut i = 0;

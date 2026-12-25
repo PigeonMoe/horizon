@@ -169,6 +169,34 @@ impl PermissionService {
         self.handler.is_some()
     }
 
+    /// Only this policy can be evaluated from a level's operator list without
+    /// borrowing the game or dispatching a permission provider.
+    pub fn uses_builtin_levels(&self) -> bool {
+        self.handler
+            .as_ref()
+            .is_some_and(|h| h.id() == DEFAULT_HANDLER_ID)
+    }
+
+    /// An action has already fixed the actor's identity and operator level.
+    /// Keep the same declaration, type and refusal checks as a shared query.
+    pub fn read_builtin_level(
+        &self,
+        node: &PermissionNode,
+        level: PermissionLevel,
+    ) -> Result<mod_api::PermissionRead, PermissionError> {
+        if !self.uses_builtin_levels() {
+            return Err(PermissionError::HandlerFailed);
+        }
+        let (_, default) = self
+            .nodes
+            .get(&(node.name.clone(), node.value_type))
+            .ok_or(PermissionError::Unregistered)?;
+        Ok(mod_api::PermissionRead {
+            value: default_answer(default, || level)?,
+            builtin: true,
+        })
+    }
+
     /// The operator level source the built-in handler reads. Set it before `finish_gathering`.
     pub fn set_level_source(&mut self, levels: LevelSource) {
         self.levels = Some(levels);
@@ -489,20 +517,25 @@ impl PermissionHandler for DefaultHandler {
             .defaults
             .get(&(node.name.clone(), node.value_type))
             .ok_or(PermissionError::Unregistered)?;
-        Ok(match default {
-            NodeDefault::Level(required) => {
-                let level = self
-                    .levels
-                    .as_ref()
-                    .map_or(PermissionLevel::All, |levels| levels(online, uuid));
-                PermissionValue::Boolean(level >= *required)
-            }
-            NodeDefault::Nobody => PermissionValue::Boolean(false),
-            NodeDefault::Value(value) => value.clone(),
-            // `check_default` refuses a default this build does not know at registration.
-            _ => return Err(PermissionError::InvalidInput),
+        default_answer(default, || {
+            self.levels
+                .as_ref()
+                .map_or(PermissionLevel::All, |levels| levels(online, uuid))
         })
     }
+}
+
+fn default_answer(
+    default: &NodeDefault,
+    level: impl FnOnce() -> PermissionLevel,
+) -> Result<PermissionValue, PermissionError> {
+    Ok(match default {
+        NodeDefault::Level(required) => PermissionValue::Boolean(level() >= *required),
+        NodeDefault::Nobody => PermissionValue::Boolean(false),
+        NodeDefault::Value(value) => value.clone(),
+        // Unknown defaults are already refused at registration.
+        _ => return Err(PermissionError::InvalidInput),
+    })
 }
 
 #[cfg(test)]

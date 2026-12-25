@@ -61,6 +61,7 @@ impl GameLevel<'_> {
                 (source.uuid, source.name, source.permission_level)
             });
         let mut cancel = false;
+        let _actor = self.permission_actor(player);
         self.native_block_trigger_entity_pre(mod_api::__private::BlockTriggerEntityPreCall {
             dimension: self.dimension,
             pos,

@@ -61,7 +61,34 @@ macro_rules! acting_footwear {
     };
 }
 macro_rules! acting_landing_equipment {
-    ($game:ident, $stopped_gliding:expr) => {
+    ($game:ident, $stopped_gliding:expr) => {{
+        // Capture for this movement only, before lending the body and armor
+        // to MotionWorld. Even two landings in one tick can see different grants.
+        let farmland_player = match (
+            $game.lan_acting_uuid,
+            $game.lan_acting_name.as_deref(),
+            $game.lan_acting_permission,
+        ) {
+            (Some(uuid), Some(name), Some(permission_level))
+                if $game.player.is_some()
+                    && mod_api::__private::listened(mod_api::HookId::FarmlandTramplePre) =>
+            {
+                Some((
+                    $game.dim.id(),
+                    horizon_client::landing::FarmlandTramplePlayer {
+                        uuid,
+                        name,
+                        permission_level,
+                        permissions: if $game.lan_acting_fake {
+                            Default::default()
+                        } else {
+                            $game.capture_level_permissions(uuid)
+                        },
+                    },
+                ))
+            }
+            _ => None,
+        };
         horizon_client::landing::LandingEquipment::new(
             $game.lan_acting_uuid.or_else(|| {
                 $game
@@ -74,27 +101,9 @@ macro_rules! acting_landing_equipment {
             $game.level.player_extra.as_ref(),
             $stopped_gliding,
             mod_api::__private::listened(mod_api::HookId::PlayerEnvironmentDamagePre),
-            match (
-                $game.lan_acting_uuid,
-                $game.lan_acting_name.as_deref(),
-                $game.lan_acting_permission,
-            ) {
-                (Some(uuid), Some(name), Some(permission_level))
-                    if mod_api::__private::listened(mod_api::HookId::FarmlandTramplePre) =>
-                {
-                    Some((
-                        $game.dim.id(),
-                        horizon_client::landing::FarmlandTramplePlayer {
-                            uuid,
-                            name,
-                            permission_level,
-                        },
-                    ))
-                }
-                _ => None,
-            },
+            farmland_player,
         )
-    };
+    }};
 }
 macro_rules! world_recipes {
     ($s:ident) => {
@@ -519,6 +528,8 @@ struct GameLevel<'w> {
     enabled_features: &'w std::sync::Arc<[String]>,
     player_box: Option<([f64; 3], [f64; 3])>,
     block_trigger_player: Option<BlockTriggerPlayer<'w>>,
+    block_permissions: native_permissions::BlockPermissions<'w>,
+    permission_actor: std::cell::Cell<Option<u128>>,
     lan_hub: Option<&'w horizon_client::lan::hub::Hub>,
     /// The LAN guests in this level who trigger blocks (not spectators).
     guest_boxes: Vec<([f64; 3], [f64; 3])>,
@@ -3364,7 +3375,7 @@ impl Game<'_> {
         &mut self,
         f: impl FnOnce(&Behaviours, &mut GameLevel<'_>, &mut Ticks) -> R,
     ) -> R {
-        self.with_level_players(true, f)
+        self.with_level_players(native_permissions::BlockActors::Triggers, f)
     }
     /// [`with_level`](Self::with_level) for a question about the level alone (the weather, a biome, the
     /// blocks) that reads no entity and writes nothing: the guests of the level are not listed (their boxes,
@@ -3374,7 +3385,7 @@ impl Game<'_> {
         &mut self,
         f: impl FnOnce(&Behaviours, &mut GameLevel<'_>, &mut Ticks) -> R,
     ) -> R {
-        self.with_level_players(false, f)
+        self.with_level_players(native_permissions::BlockActors::NoPlayers, f)
     }
     /// Read-only `GameLevel` view for dry-run queries (such as `LevelRef::state_for_placement`):
     /// shares `GameLevel` construction with [`with_level`](Self::with_level), but skips entity/trigger/
@@ -3387,6 +3398,7 @@ impl Game<'_> {
         let open_containers: Vec<(i32, i32, i32)> = Vec::new();
         let golem_chests: Vec<(i32, i32, i32)> = Vec::new();
         self.with_level_inner(
+            native_permissions::BlockActors::NoPlayers,
             LevelViewSnapshots {
                 player_box: None,
                 guest_boxes: Default::default(),
@@ -3406,9 +3418,10 @@ impl Game<'_> {
     }
     fn with_level_players<R>(
         &mut self,
-        players: bool,
+        actors: native_permissions::BlockActors,
         f: impl FnOnce(&Behaviours, &mut GameLevel<'_>, &mut Ticks) -> R,
     ) -> R {
+        let players = !matches!(actors, native_permissions::BlockActors::NoPlayers);
         self.ensure_stateful_entity_table();
         // Spectators ignore block triggers (Entity.isIgnoringBlockTriggers).
         let spectator = self.spectator();
@@ -3509,6 +3522,7 @@ impl Game<'_> {
             golem_chests.extend(self.chest_other_half(key));
         }
         let (result, client_block_changes) = self.with_level_inner(
+            actors,
             LevelViewSnapshots {
                 player_box,
                 guest_boxes,
@@ -3536,6 +3550,7 @@ impl Game<'_> {
     }
     fn with_level_inner<R>(
         &mut self,
+        actors: native_permissions::BlockActors,
         snapshots: LevelViewSnapshots<'_>,
         f: impl FnOnce(&Behaviours, &mut GameLevel<'_>, &mut Ticks) -> R,
     ) -> (R, Vec<(BlockPos, BlockStateId, BlockStateId)>) {
@@ -3591,10 +3606,11 @@ impl Game<'_> {
         }
         let other_entities = entity::entity_lists_of!(self, without_carts);
         let state_transforms = self.state_transforms();
-        let block_trigger_player = if native_authoritative
+        let player_hooks = native_authoritative
             && (mod_api::__private::listened(mod_api::HookId::BlockTriggerEntityPre)
-                || mod_api::__private::listened(mod_api::HookId::PlayerBlockIgnitePre))
-        {
+                || mod_api::__private::listened(mod_api::HookId::PlayerBlockIgnitePre)
+                || mod_api::__private::listened(mod_api::HookId::BlockGrowthCandidatePre));
+        let block_trigger_player = if player_hooks {
             self.player.as_ref().map(|player| {
                 let uuid = if self.lan_acting_fake {
                     None
@@ -3617,6 +3633,18 @@ impl Game<'_> {
         } else {
             None
         };
+        let block_permissions =
+            if player_hooks && !matches!(actors, native_permissions::BlockActors::NoPlayers) {
+                self.permission_query_state
+                    .block_permissions(&self.permission_service, || {
+                        self.capture_block_permissions(
+                            actors,
+                            block_trigger_player.and_then(|p| p.uuid),
+                        )
+                    })
+            } else {
+                native_permissions::BlockPermissions::None
+            };
         let mut level = GameLevel {
             provenance_mint: provenance_mint::MintHost::new(self.lan.as_ref(), self.dim),
             cake_probe: false,
@@ -3716,6 +3744,8 @@ impl Game<'_> {
             client_block_changes: Vec::new(),
             native_authoritative,
             block_trigger_player,
+            block_permissions,
+            permission_actor: std::cell::Cell::new(None),
             lan_hub: self.lan.as_ref().map(|host| &host.hub),
             native_player: self.lan_acting_uuid,
             native_player_entity: self.lan_acting_entity.map(|id| id as i32),

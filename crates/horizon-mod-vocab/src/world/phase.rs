@@ -982,6 +982,17 @@ impl DataLoadContext for OwningLoad<'_> {
 /// }
 /// ```
 pub trait LoopContext {
+    /// A context-free answer requested through `permission_gather_level_nodes`
+    /// for the player whose landing is running. Other loops have no answers.
+    fn permission_query_snapshot(
+        &self,
+        node: &crate::PermissionNode,
+        uuid: u128,
+    ) -> Result<crate::PermissionRead, crate::PermissionError> {
+        let _ = (node, uuid);
+        Err(crate::PermissionError::NotInitialized)
+    }
+
     /// Whether a mod-created recipe property set accepts an item ID. Unknown
     /// sets/items and vanilla set keys return false. Use this in
     /// `menu_slot_rules` for the same filter on server and client prediction.
@@ -1063,7 +1074,12 @@ pub struct OwningLoop<'a> {
     source: &'a dyn LoopReader,
     side: LoopSide,
     mods: LoadedMods,
+    permission_reader: Option<&'a PermissionReader<'a>>,
 }
+
+type PermissionReader<'a> = dyn Fn(&crate::PermissionNode, u128) -> Result<crate::PermissionRead, crate::PermissionError>
+    + Sync
+    + 'a;
 
 impl<'a> OwningLoop<'a> {
     /// Borrow a loop's immutable reader at its owning boundary.
@@ -1072,11 +1088,30 @@ impl<'a> OwningLoop<'a> {
             source,
             side,
             mods: LoadedMods::new(),
+            permission_reader: None,
         }
+    }
+
+    /// Lend only this action's captured answers, never the game or a mutable handler.
+    #[doc(hidden)]
+    pub fn with_permission_reader(mut self, read: &'a PermissionReader<'a>) -> Self {
+        if self.side == LoopSide::Server {
+            self.permission_reader = Some(read);
+        }
+        self
     }
 }
 
 impl LoopContext for OwningLoop<'_> {
+    fn permission_query_snapshot(
+        &self,
+        node: &crate::PermissionNode,
+        uuid: u128,
+    ) -> Result<crate::PermissionRead, crate::PermissionError> {
+        self.permission_reader
+            .ok_or(crate::PermissionError::NotInitialized)?(node, uuid)
+    }
+
     fn mod_recipe_property_contains(&self, set: &str, item: crate::ItemKey) -> bool {
         self.source.mod_recipe_property_contains(set, item)
     }

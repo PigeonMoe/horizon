@@ -24,6 +24,22 @@ pub trait PlayersHost {
     #[access(WorldOnly)]
     #[game_method(native_acting_player)]
     fn acting_player(&self) -> Option<PlayerRef>;
+
+    /// Side: server. Query the selected read-only permission policy from a shared
+    /// game hook. Accepts offline UUIDs too. A client or an unavailable policy
+    /// refuses the query. Only a successful built-in answer permits local defaults.
+    /// The server-specific `permission_query_read` remains a separate wire call.
+    #[access(WorldOnly)]
+    #[game_method(permission_query_read)]
+    fn permission_query_shared(
+        &self,
+        node: &PermissionNode,
+        uuid: u128,
+        contexts: &[PermissionContext],
+    ) -> Result<PermissionRead, PermissionError> {
+        let _ = (node, uuid, contexts);
+        Err(PermissionError::NotInitialized)
+    }
 }
 /// The server host's methods of the `players` area, implemented by the game and reached through [`ServerHost`].
 #[horizon_mod_api_macros::host_area]

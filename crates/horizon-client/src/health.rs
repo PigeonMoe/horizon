@@ -30,9 +30,11 @@ pub use crate::world::HealthRules;
 mod accepted_hit;
 mod attack;
 mod hit_attempt;
+mod level_permissions;
 mod living_body;
 pub use accepted_hit::AcceptedHit;
 pub use attack::{damage_type, melee, mob_source, source_damage_type};
+pub use level_permissions::LevelPermissions;
 pub use living_body::{LivingBody, PlayerBody, PlayerHitExtra, SimpleBody};
 /// What `LivingEntity.hurtServer` is about to hurt, for [`DamageHooks::incoming`], or
 /// `LivingEntity.knockback` to push, for [`DamageHooks::knockback`]: the entity and the
@@ -159,7 +161,7 @@ pub struct DamageLevel<'a> {
 
 #[derive(Clone, Copy)]
 struct ExplosionTarget<'a> {
-    responsible: Option<&'a mod_api::DamagePlayer>,
+    responsible: Option<&'a DamageActor>,
     canceled: &'a Cell<bool>,
 }
 
@@ -454,7 +456,7 @@ impl<'a> DamageLevel<'a> {
     /// can suppress blast knockback without treating a cooldown miss as a veto.
     pub fn with_explosion_target(
         mut self,
-        responsible: Option<&'a mod_api::DamagePlayer>,
+        responsible: Option<&'a DamageActor>,
         canceled: &'a Cell<bool>,
     ) -> Self {
         self.explosion_target = Some(ExplosionTarget {
@@ -465,7 +467,7 @@ impl<'a> DamageLevel<'a> {
     }
 
     /// `Some(None)` is an entity-sourced blast without a responsible player.
-    pub fn explosion_target_player(&self) -> Option<Option<&'a mod_api::DamagePlayer>> {
+    pub fn explosion_target_player(&self) -> Option<Option<&'a DamageActor>> {
         self.explosion_target.map(|target| target.responsible)
     }
 
@@ -831,6 +833,15 @@ pub fn no_block(damage: f32) -> ShieldBlock {
 /// What an attacker holds: the main hand and the off hand.
 pub type Held = [Option<crate::items::ItemStack>; 2];
 
+/// Keep the verified cause and its permission answers together across nested hits,
+/// including an explosion whose responsible player differs from its damage credit.
+/// Only the player descriptor crosses the damage hook's existing wire boundary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DamageActor {
+    pub player: mod_api::DamagePlayer,
+    pub permissions: LevelPermissions,
+}
+
 /// Who attacks in a hit and what they hold, as `living_knockback` and the weapon of
 /// `living_incoming_damage` name them. The site that starts the attack builds it (the game's
 /// `attack_of`) and lends it with the level the hit lands in ([`DamageLevel::attacked_by`]), so
@@ -860,7 +871,7 @@ pub struct Attack {
     /// The verified causing player's UUID, when the attacker is a player.
     pub player_uuid: Option<[i32; 4]>,
     /// Verified player responsible for this hit, only when its policy is subscribed.
-    pub policy_player: Option<mod_api::DamagePlayer>,
+    pub policy_player: Option<DamageActor>,
     /// What it holds, or none when it is not known (no native mod listens: the game only
     /// records it then).
     pub held: Held,

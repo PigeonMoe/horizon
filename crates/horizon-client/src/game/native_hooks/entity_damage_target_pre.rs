@@ -1,5 +1,6 @@
 use super::*;
 use crate::game::commands::Target;
+use horizon_client::health::DamageActor;
 
 impl HitLevel<'_> {
     pub(in crate::game) fn native_entity_damage_target_pre(
@@ -23,6 +24,22 @@ impl HitLevel<'_> {
 }
 
 impl Game<'_> {
+    /// Capture before the hit borrows the level. A vehicle or hanging-break
+    /// lookup can resolve the same player without requesting a damage policy.
+    pub(in crate::game) fn damage_actor(&self, player: mod_api::DamagePlayer) -> DamageActor {
+        let permissions = if self.native_authoritative()
+            && mod_api::__private::listened(mod_api::HookId::EntityDamageTargetPre)
+        {
+            self.capture_level_permissions(player.uuid)
+        } else {
+            Default::default()
+        };
+        DamageActor {
+            player,
+            permissions,
+        }
+    }
+
     /// Snapshot the current online player's world and permissions. A guest
     /// swapped in for a tick must be read from the active player body.
     pub(in crate::game) fn damage_player_by_uuid(
@@ -65,10 +82,7 @@ impl Game<'_> {
         })
     }
 
-    pub(in crate::game) fn damage_player_by_entity(
-        &self,
-        id: i32,
-    ) -> Option<mod_api::DamagePlayer> {
+    pub(in crate::game) fn damage_player_by_entity(&self, id: i32) -> Option<DamageActor> {
         if id == 0
             || !self.native_authoritative()
             || !mod_api::__private::listened(mod_api::HookId::EntityDamageTargetPre)
@@ -76,6 +90,7 @@ impl Game<'_> {
             return None;
         }
         self.damage_player_from_attacker(id)
+            .map(|player| self.damage_actor(player))
     }
 
     pub(super) fn damage_player_from_attacker(&self, id: i32) -> Option<mod_api::DamagePlayer> {
@@ -123,24 +138,21 @@ impl Game<'_> {
         kind: &str,
         position: [f64; 3],
         living: bool,
-        player: Option<&mod_api::DamagePlayer>,
+        actor: Option<&DamageActor>,
     ) -> bool {
         if !self.native_authoritative()
             || !mod_api::__private::listened(mod_api::HookId::EntityDamageTargetPre)
         {
             return true;
         }
-        let dimension = self.dim.id();
-        let mut cancel = false;
         let level = crate::game::entity::damage_level_of!(self);
-        HitLevel::new(level.reborrow()).native_entity_damage_target_pre(
-            dimension,
+        !HitLevel::target_veto(
+            level.reborrow(),
+            self.dim.id(),
             kind,
             position,
             living,
-            player,
-            &mut cancel,
-        );
-        !cancel
+            actor,
+        )
     }
 }

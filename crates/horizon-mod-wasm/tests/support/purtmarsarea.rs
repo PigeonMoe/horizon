@@ -1,8 +1,13 @@
 //! Run a real packaged guest against the same in-memory file service as the
 //! bulk-file fixture. The harness child owns the files for its entire lifetime.
 use super::bulk_files;
+#[path = "purtmarsarea/level_permissions.rs"]
+mod level_permissions;
 use mod_api::{
-    __private::{ExplosionBlocksCall, RiddenVehicleMovePreCall, parts_installation},
+    __private::{
+        DeviceBreakPreCall, DevicePlacementPreCall, EntityItemPlacePreCall, ExplosionBlocksCall,
+        RiddenVehicleMovePreCall, parts_installation,
+    },
     prelude::*,
     testing::FakeHost,
     *,
@@ -17,7 +22,7 @@ areas:
     owner-name: Owner
     volumes:
     - {x: -16, y: 64, z: 0, rx: 8, ry: 8, rz: 8, core: '0'}
-    flags: {build: false, explosion: false, move: false, item-drop: false}
+    flags: {build: false, explosion: false, move: false, item-drop: false, leash: false, damage-animals: false, pvp: false, redstone: false}
 ";
 
 #[derive(Default)]
@@ -26,6 +31,7 @@ struct AreaHost {
     files: bulk_files::World,
     admin: bool,
     bypass: bool,
+    policy_failed: bool,
     transitions: Vec<Vec<(String, serde_json::Value)>>,
     titles: Vec<String>,
 }
@@ -174,10 +180,24 @@ impl PlayersHost for AreaHost {
     fn player(&self, uuid: u128) -> Option<PlayerRef> {
         self.game.player(uuid)
     }
+    fn permission_query_shared(
+        &self,
+        node: &PermissionNode,
+        uuid: u128,
+        contexts: &[PermissionContext],
+    ) -> Result<PermissionRead, PermissionError> {
+        assert_eq!(node.name, "purtmarsarea.bypass");
+        assert!(contexts.is_empty());
+        self.permission_query_read(node, uuid, contexts)
+    }
 }
 impl EntitiesBackend for AreaHost {
     fn entity_position(&self, _: EntityRef) -> Option<[f64; 3]> {
         Some([-16.0, 64.0, 0.0])
+    }
+    fn entity_block_position(&self, entity: EntityRef) -> Option<[i32; 3]> {
+        self.entity_position(entity)
+            .map(|pos| pos.map(|v| v.floor() as i32))
     }
 }
 impl PlayersBackend for AreaHost {
@@ -217,6 +237,9 @@ impl PlayersServerHost for AreaHost {
         assert_eq!(player, PLAYER);
         let granted = match node.name.as_str() {
             "purtmarsarea.command.admin" => self.admin,
+            "purtmarsarea.bypass" if self.policy_failed => {
+                return Err(PermissionError::HandlerFailed);
+            }
             "purtmarsarea.bypass" => self.bypass,
             name => panic!("unexpected permission {name}"),
         };
@@ -228,6 +251,121 @@ impl PlayersServerHost for AreaHost {
 }
 
 impl AreaHost {
+    fn shared_permissions(&mut self) {
+        const DIM: &str = "minecraft:overworld";
+        const INSIDE: [f64; 3] = [-9.5, 65., 0.5];
+        const BLOCK: [i32; 3] = [-10, 65, 0];
+        let attacker = mod_api::entity::health::DamagePlayer {
+            uuid: PLAYER,
+            name: "Visitor".into(),
+            permission: 4,
+            dimension: DIM.into(),
+            position: INSIDE,
+        };
+        // No ticks or player reloads between policy changes. An explicit denial
+        // or an unavailable policy must beat both operator and admin status.
+        for (grant, failed, denied) in [
+            (false, false, true),
+            (true, false, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            self.bypass = grant;
+            self.policy_failed = failed;
+            let check = |label: &str, dispatch: &dyn Fn(&mut bool)| {
+                let mut cancel = false;
+                dispatch(&mut cancel);
+                assert_eq!(cancel, denied, "{label}, bypass={grant}, failed={failed}");
+            };
+            check("entity placement", &|cancel| {
+                mod_api::dispatch_entity_item_place_pre(
+                    self,
+                    EntityItemPlacePreCall {
+                        dimension: DIM,
+                        kind: "minecraft:armor_stand",
+                        position: INSIDE,
+                        player: PLAYER,
+                        cancel,
+                    },
+                )
+            });
+            check("leash removal", &|cancel| {
+                mod_api::dispatch_player_leash_change_pre(
+                    self, PLAYER, 81, DIM, INSIDE, false, cancel,
+                )
+            });
+            check("harmful potion on animal", &|cancel| {
+                mod_api::dispatch_player_harmful_potion_target(
+                    self,
+                    PLAYER,
+                    DIM,
+                    81,
+                    "minecraft:cow",
+                    INSIDE,
+                    cancel,
+                )
+            });
+            check("vehicle damage", &|cancel| {
+                mod_api::dispatch_vehicle_damage_pre(
+                    self,
+                    82,
+                    "minecraft:minecart",
+                    DIM,
+                    INSIDE,
+                    Some(&attacker),
+                    cancel,
+                )
+            });
+
+            let mut pvp = false;
+            mod_api::dispatch_player_harmful_potion_target(
+                self,
+                PLAYER,
+                DIM,
+                83,
+                "minecraft:player",
+                INSIDE,
+                &mut pvp,
+            );
+            assert!(pvp, "area PvP applies even with bypass");
+
+            // A device may run after its owner disconnects. The saved UUID
+            // must still reach the provider even without an online handle.
+            let online = std::mem::take(&mut self.game.players);
+            assert!(self.player(PLAYER).is_none());
+            check("offline device placement", &|cancel| {
+                mod_api::dispatch_device_placement_pre(
+                    self,
+                    DevicePlacementPreCall {
+                        owner: PLAYER,
+                        operator: true,
+                        dimension: DIM,
+                        pos: BLOCK,
+                        cancel,
+                    },
+                )
+            });
+            check("offline device break", &|cancel| {
+                mod_api::dispatch_device_break_pre(
+                    self,
+                    DeviceBreakPreCall {
+                        owner: PLAYER,
+                        operator: true,
+                        dimension: DIM,
+                        pos: BLOCK,
+                        cancel,
+                    },
+                )
+            });
+            self.game.players = online;
+        }
+        self.bypass = false;
+        self.policy_failed = false;
+        println!(
+            "PurtmarsArea passed shared permission checks for six hooks, grant, revocation, provider failure and PvP"
+        );
+    }
+
     fn drop_denied(&mut self, x: f64) -> bool {
         let mut cancel = false;
         mod_api::dispatch_player_drop_pre(
@@ -304,17 +442,38 @@ impl AreaHost {
     }
 }
 
+// The shared and level permission imports first ship with .36. Keep the
+// original checks usable with older packaged guests on the same engine.
+fn supports_permission_reads() -> bool {
+    let root = std::path::PathBuf::from(std::env::var_os("HORIZON_SLIMEFUN_TEST_ROOT").unwrap());
+    let path = root
+        .join(horizon_mod_package::mod_list::DIR)
+        .join("purtmarsarea.hmod");
+    let version = horizon_mod_package::Package::read(&path)
+        .unwrap()
+        .manifest
+        .version;
+    version
+        .strip_prefix("2.1.1-horizon.")
+        .and_then(|n| n.parse::<u32>().ok())
+        .is_none_or(|n| n >= 36)
+}
+
 pub(super) fn check() {
     let mut host = AreaHost::default();
+    let permission_reads = supports_permission_reads();
     // Block state arguments sent back by a guest are validated against the
-    // installed registry. The starter core uses one property-free glass state.
-    mod_api::__private::resolve_block_keys(["minecraft:white_stained_glass"], |_| {
-        horizon_mod_runtime::block_definitions::BlockDefinition::new(
-            &[&std::collections::BTreeMap::new()],
-            0,
-        )
-        .map_err(|error| format!("{error:?}"))
-    })
+    // installed registry. Only one state per test block is needed.
+    mod_api::__private::resolve_block_keys(
+        ["minecraft:white_stained_glass", level_permissions::PLATE],
+        |_| {
+            horizon_mod_runtime::block_definitions::BlockDefinition::new(
+                &[&std::collections::BTreeMap::new()],
+                0,
+            )
+            .map_err(|error| format!("{error:?}"))
+        },
+    )
     .unwrap();
     let mut registered = vec![];
     mod_api::dispatch_register_commands(&mut host, &mut registered);
@@ -361,6 +520,17 @@ pub(super) fn check() {
             "{key}"
         );
     }
+    if permission_reads {
+        let mut level_nodes = vec![];
+        mod_api::dispatch_permission_gather_level_nodes(&host, &mut level_nodes);
+        assert_eq!(
+            level_nodes,
+            [PermissionNode::new(
+                "purtmarsarea.bypass",
+                PermissionValueType::Boolean
+            )]
+        );
+    }
     mod_api::dispatch_server_started(&mut host, true);
     assert!(!files.read(&config).unwrap().is_empty());
     host.game.join(PLAYER, 3).name = "Visitor".into();
@@ -382,6 +552,11 @@ pub(super) fn check() {
     assert_eq!(host.ride_into_claim(), (true, true));
 
     println!("PurtmarsArea PASSED manual drop boundary and bypass checks");
+
+    if permission_reads {
+        host.shared_permissions();
+        level_permissions::check(host.block_state_id(level_permissions::PLATE).unwrap());
+    }
 
     // Inclusive Paper radius. A single hit vetoes the whole batch, including
     // the separate fire pass, but protection must stop at the exact boundary.

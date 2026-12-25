@@ -6743,7 +6743,10 @@ impl Game<'_> {
         }
     }
 
-    fn arrow_decoration_actor(&self, arrow: &Projectile) -> Option<mod_api::DamagePlayer> {
+    fn arrow_decoration_actor(
+        &self,
+        arrow: &Projectile,
+    ) -> Option<horizon_client::health::DamageActor> {
         let heard = mod_api::__private::listened(mod_api::HookId::EntityDamageTargetPre)
             || mod_api::__private::listened(mod_api::HookId::HangingBreak);
         if !heard {
@@ -6751,6 +6754,7 @@ impl Game<'_> {
         }
         let uuid = arrow.owner_uuid?;
         self.damage_player_by_uuid(horizon_client::lan::playerdata::ints_uuid(uuid))
+            .map(|player| self.damage_actor(player))
     }
 
     /// A projectile's hit, landed in the attack of its owner.

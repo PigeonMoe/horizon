@@ -1171,12 +1171,13 @@ impl Game<'_> {
     /// exempt, and the statistic, the sounds and the damage records wait in the
     /// player's events for its next tick, as a landing of its own leaves them.
     pub(super) fn rider_fall_damage(&mut self, distance: f64, modifier: f32) {
+        let landing_equipment = acting_landing_equipment!(self, false);
         let Some(player) = self.player.as_mut() else {
             return;
         };
         let events_before = player.events.len();
         let mut motion = MotionWorld {
-            landing_equipment: acting_landing_equipment!(self, false),
+            landing_equipment,
             entities: &[],
             player,
             scene: &mut self.world,

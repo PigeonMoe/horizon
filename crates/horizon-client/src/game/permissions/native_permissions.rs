@@ -19,6 +19,64 @@ use std::{
 /// world's operators). The built-in handler reads it before its own operator list.
 type LiveLevels = Arc<Mutex<HashMap<u128, u8>>>;
 
+/// A fire check already names its source. An ordinary block action may
+/// instead trigger a plate under any of the level's simulated players.
+#[derive(Clone, Copy)]
+pub(super) enum BlockActors {
+    NoPlayers,
+    Triggers,
+    Ignition(Option<u128>),
+}
+
+impl super::GameLevel<'_> {
+    /// Limit a level callback to the actor the game actually passed to it.
+    /// Restore the outer actor on nested dispatch and panic alike.
+    pub(in crate::game) fn permission_actor(&self, actor: Option<u128>) -> impl Drop + '_ {
+        struct Restore<'a>(&'a std::cell::Cell<Option<u128>>, Option<u128>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        Restore(&self.permission_actor, self.permission_actor.replace(actor))
+    }
+}
+
+/// The level borrows the world mutably. A custom handler must run before that
+/// borrow, while it can still see the real server and its recursion guard.
+/// The built-in policy only needs the level's existing player records.
+#[derive(Default)]
+pub(super) enum BlockPermissions<'a> {
+    #[default]
+    None,
+    Builtin(&'a PermissionService, &'a [PermissionNode]),
+    Captured(HashMap<u128, horizon_client::health::LevelPermissions>),
+}
+
+impl BlockPermissions<'_> {
+    pub(super) fn read(
+        &self,
+        node: &PermissionNode,
+        uuid: u128,
+        level: impl FnOnce() -> Option<u8>,
+    ) -> Result<mod_api::PermissionRead, PermissionError> {
+        match self {
+            Self::None => Err(PermissionError::NotInitialized),
+            Self::Builtin(service, nodes) => {
+                if nodes.binary_search(node).is_err() {
+                    return Err(PermissionError::Unregistered);
+                }
+                let level = level().ok_or(PermissionError::NotInitialized)?;
+                service.read_builtin_level(node, PermissionLevel::from_level(level.into()))
+            }
+            Self::Captured(actors) => actors
+                .get(&uuid)
+                .ok_or(PermissionError::NotInitialized)?
+                .read(node, uuid),
+        }
+    }
+}
+
 /// Whether a query is being answered, so one asked again meanwhile is refused as recursive.
 /// Side: server.
 #[derive(Default)]
@@ -26,9 +84,26 @@ pub(crate) struct QueryState {
     active: std::cell::Cell<bool>,
     tripped: std::cell::Cell<bool>,
     live_levels: LiveLevels,
+    // Copy declarations to regions. A player's answers belong only to a hit,
+    // landing or block action and never enter the server-wide registry.
+    level_nodes: Vec<PermissionNode>,
 }
 
 impl QueryState {
+    pub(super) fn block_permissions<'a>(
+        &'a self,
+        service: &'a PermissionService,
+        capture: impl FnOnce() -> HashMap<u128, horizon_client::health::LevelPermissions>,
+    ) -> BlockPermissions<'a> {
+        if self.level_nodes.is_empty() || !service.is_initialized() || self.is_active() {
+            BlockPermissions::None
+        } else if service.uses_builtin_levels() {
+            BlockPermissions::Builtin(service, &self.level_nodes)
+        } else {
+            BlockPermissions::Captured(capture())
+        }
+    }
+
     /// Starts a query. Refused with `Recursive` while another is being answered, and the
     /// enclosing query is then refused too when it ends (`leave`).
     fn enter(&self) -> Result<(), PermissionError> {
@@ -273,8 +348,7 @@ impl PermissionHost for Game<'_> {
         let guest = host
             .hub
             .guests
-            .iter()
-            .find(|guest| guest.uuid == uuid && guest.receives_packets())
+            .find_by_uuid(uuid, |guest| guest.receives_packets())
             .map(|guest| guest.permission);
         guest
             .or_else(|| host.hub.far_player(uuid).map(|far| far.permission))
@@ -301,12 +375,56 @@ impl PermissionHost for Game<'_> {
 }
 
 impl Game<'_> {
+    pub(super) fn capture_block_permissions(
+        &self,
+        actors: BlockActors,
+        acting: Option<u128>,
+    ) -> HashMap<u128, horizon_client::health::LevelPermissions> {
+        let mut answers = HashMap::new();
+        let mut capture = |uuid| {
+            answers
+                .entry(uuid)
+                .or_insert_with(|| self.capture_level_permissions(uuid));
+        };
+        if let BlockActors::Ignition(source) = actors {
+            if let Some(uuid) = source {
+                capture(uuid);
+            }
+            return answers;
+        }
+        if let Some(uuid) = acting {
+            capture(uuid);
+        }
+        if let Some(host) = &self.lan {
+            for guest in host.hub.guests.simulation_iter() {
+                if host.hub.here(guest) && guest.loaded && !guest.is_fake() {
+                    capture(guest.uuid);
+                }
+            }
+        }
+        answers
+    }
+
+    pub(in crate::game) fn capture_level_permissions(
+        &self,
+        uuid: u128,
+    ) -> horizon_client::health::LevelPermissions {
+        horizon_client::health::LevelPermissions::capture(
+            uuid,
+            &self.permission_query_state.level_nodes,
+            |node| self.permission_query_read(node, uuid, &[]),
+        )
+    }
+
     pub(super) fn copy_region_permissions(&mut self, from: &Game<'_>) {
         let lists = from.server_lists.clone();
         let levels = self
             .permission_query_state
             .level_source(move |uuid| listed_level(lists.as_ref(), uuid));
         self.permission_service = from.permission_service.for_region(levels);
+        self.permission_query_state
+            .level_nodes
+            .clone_from(&from.permission_query_state.level_nodes);
     }
 
     /// Gathers this server's permission nodes and handlers and selects the handler
@@ -315,6 +433,8 @@ impl Game<'_> {
     /// built-in handler reads an online player's live operator level, else the operator list by
     /// UUID. Side: server.
     pub(super) fn gather_permission_nodes(&mut self, configured_handler: &str) {
+        self.permission_query_state.level_nodes.clear();
+        let mut level_nodes = Vec::new();
         let lists = self.server_lists.clone();
         let levels = self
             .permission_query_state
@@ -333,6 +453,7 @@ impl Game<'_> {
                     break;
                 }
             }
+            self.native_permission_gather_level_nodes(&mut level_nodes);
         })
         .and_then(|service| invalid_declaration.map_or(Ok(service), Err))
         {
@@ -372,6 +493,11 @@ impl Game<'_> {
                 "permission handlers were not gathered ({error}): no permission query is answered and command usages with a permission node are refused"
             );
         }
+        if service.is_initialized() {
+            level_nodes.sort_unstable();
+            level_nodes.dedup();
+            self.permission_query_state.level_nodes = level_nodes;
+        }
         self.permission_service = service;
     }
 
@@ -398,8 +524,13 @@ impl Game<'_> {
         if !self.is_logical_server() {
             return Err(PermissionError::NotInitialized);
         }
-        let online = self.online_level(uuid).map(|_| uuid);
-        let level = PermissionLevel::from_level(self.operator_level_of(uuid).unwrap_or(0).into());
+        let live = self.online_level(uuid);
+        let online = live.map(|_| uuid);
+        let level = PermissionLevel::from_level(
+            live.or_else(|| self.operator_level_of(uuid))
+                .unwrap_or(0)
+                .into(),
+        );
         let state = &self.permission_query_state;
         state.enter()?;
         let answer = self.permission_service.query_read(

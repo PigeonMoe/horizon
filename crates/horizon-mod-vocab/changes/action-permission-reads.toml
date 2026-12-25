@@ -1,0 +1,8 @@
+ids = [
+    "hook:permission_gather_level_nodes",
+    "method:prelude::PlayersHost::permission_query_shared",
+    "method:LevelHost::permission_query_snapshot",
+    "method:LoopContext::permission_query_snapshot",
+]
+why = "A server mod can resolve its selected permission policy in a shared game hook and read the responsible player's answer during a hit, landing or block action while the world is lent out."
+migrate = "Additive. Keep permission_query_read on ServerHost. Request already declared, context-free nodes in permission_gather_level_nodes for action-scoped reads. Treat a missing or failed answer as a refusal."

@@ -22,6 +22,18 @@ use crate::*;
 /// }
 /// ```
 pub trait LevelHost {
+    /// A context-free answer requested through `permission_gather_level_nodes`
+    /// for this server action. Only the captured UUID and typed node can match.
+    /// Never interpret an unavailable snapshot or a policy error as a grant.
+    fn permission_query_snapshot(
+        &self,
+        node: &crate::PermissionNode,
+        uuid: u128,
+    ) -> Result<crate::PermissionRead, crate::PermissionError> {
+        let _ = (node, uuid);
+        Err(crate::PermissionError::NotInitialized)
+    }
+
     /// Resolve an item name in a read-only level callback. Malformed or unregistered
     /// identifiers and hosts without a registry return None.
     fn item_key_by_name(&self, _id: &str) -> Option<crate::ItemKey> {

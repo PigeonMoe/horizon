@@ -1,5 +1,6 @@
 use super::*;
 use crate::game::commands::Target;
+use crate::game::native_permissions::BlockActors;
 
 impl Game<'_> {
     fn checks_block_ignition(&self) -> bool {
@@ -19,7 +20,7 @@ impl Game<'_> {
             .then(|| self.player_uuid_of(self.lan_acting))
             .flatten()
             .map(horizon_client::lan::playerdata::ints_uuid);
-        self.with_level(|_, level, _| {
+        self.with_level_players(BlockActors::Ignition(player), |_, level, _| {
             level.block_ignite_allowed_by(BlockPos::new(pos[0], pos[1], pos[2]), cause, player)
         })
     }
@@ -66,7 +67,9 @@ impl Game<'_> {
         } else {
             "flint_and_steel"
         };
-        self.with_level(|_, level, _| level.block_ignite_allowed_by(pos, cause, player))
+        self.with_level_players(BlockActors::Ignition(player), |_, level, _| {
+            level.block_ignite_allowed_by(pos, cause, player)
+        })
     }
 
     /// Replace a checked air block with fire, after reporting the actual ignition source.
@@ -76,11 +79,12 @@ impl Game<'_> {
         cause: &'static str,
         player: Option<u128>,
     ) -> horizon_client::Result<()> {
-        let state = self.with_level(|behaviour, level, ticks| {
-            level
-                .block_ignite_allowed_by(pos, cause, player)
-                .then(|| behaviour.fire_state_for(level, ticks, pos))
-        });
+        let state =
+            self.with_level_players(BlockActors::Ignition(player), |behaviour, level, ticks| {
+                level
+                    .block_ignite_allowed_by(pos, cause, player)
+                    .then(|| behaviour.fire_state_for(level, ticks, pos))
+            });
         if let Some(state) = state {
             self.level_set([pos.x, pos.y, pos.z], state)?;
         }
@@ -122,6 +126,7 @@ impl GameLevel<'_> {
                         Some((guest.name.as_str(), guest.permission))
                     })
             {
+                let _actor = self.permission_actor(Some(player));
                 self.native_player_block_ignite_pre(mod_api::__private::PlayerBlockIgnitePreCall {
                     dimension: self.dimension,
                     pos,

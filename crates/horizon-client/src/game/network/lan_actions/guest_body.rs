@@ -127,9 +127,10 @@ impl Game<'_> {
         &mut self,
         just_stopped_gliding: bool,
     ) -> Option<MotionWorld<'_, '_, '_>> {
+        let landing_equipment = acting_landing_equipment!(self, just_stopped_gliding);
         let player = self.player.as_mut()?;
         Some(MotionWorld {
-            landing_equipment: acting_landing_equipment!(self, just_stopped_gliding),
+            landing_equipment,
             entities: &[],
             player,
             scene: &mut self.world,
@@ -598,13 +599,14 @@ impl Game<'_> {
             soul = game.tick_soul_speed(force_location_effects);
             game.handle_shoulder_entities();
             game.guest_food_tick();
+            let landing_equipment = acting_landing_equipment!(game, just_stopped_gliding);
             let Some(player) = game.player.as_mut() else {
                 return (Vec::new(), None);
             };
             events.append(&mut player.events);
             player.carry_client_movement(tick_movement);
             let _ = MotionWorld {
-                landing_equipment: acting_landing_equipment!(game, just_stopped_gliding),
+                landing_equipment,
                 entities: &[],
                 player,
                 scene: &mut game.world,

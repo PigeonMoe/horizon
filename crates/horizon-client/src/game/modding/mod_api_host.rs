@@ -557,6 +557,26 @@ pub(super) fn level_side(level: &impl SidedLevel) -> mod_api::LevelSide<'_> {
 }
 
 impl mod_api::LevelHost for super::GameLevel<'_> {
+    fn permission_query_snapshot(
+        &self,
+        node: &mod_api::PermissionNode,
+        uuid: u128,
+    ) -> Result<mod_api::PermissionRead, mod_api::PermissionError> {
+        if self.permission_actor.get() != Some(uuid) {
+            return Err(mod_api::PermissionError::NotInitialized);
+        }
+        self.block_permissions.read(node, uuid, || {
+            if let Some(player) = self.block_trigger_player.filter(|p| p.uuid == Some(uuid)) {
+                return Some(player.permission_level);
+            }
+            let hub = self.lan_hub?;
+            let guest = hub
+                .guests
+                .find_by_uuid(uuid, |g| g.participates_in_player_simulation())?;
+            Some(guest.permission)
+        })
+    }
+
     fn item_key_by_name(&self, id: &str) -> Option<mod_api::ItemKey> {
         let id = mod_api::Identifier::parse(id).ok()?;
         mod_api::__private::item_key_by_identifier(&id)
@@ -837,6 +857,16 @@ impl mod_api::LevelRandomHost for super::GameLevel<'_> {
 }
 
 impl mod_api::LevelHost for super::native_hooks::HitLevel<'_> {
+    fn permission_query_snapshot(
+        &self,
+        node: &mod_api::PermissionNode,
+        uuid: u128,
+    ) -> Result<mod_api::PermissionRead, mod_api::PermissionError> {
+        self.4
+            .ok_or(mod_api::PermissionError::NotInitialized)?
+            .read(node, uuid)
+    }
+
     fn block_state_id(&self, name: &str) -> Option<mod_api::BlockState> {
         super::native_block_states::parse(self.0.block_registries()?, self.0.registry(), name)?
             .try_into_api()

@@ -511,6 +511,141 @@ fn damage_admission_checks_the_player_responsible_for_the_actual_hit() {
 
 #[test]
 #[ignore = "daily"]
+fn target_permissions_follow_the_verified_hit_owner_and_refresh_between_hits() {
+    use horizon_client::health::Hurting;
+    use mod_api::{Flow, PermissionError, PermissionNode, PermissionValue, ServerHost};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const OWNER: u128 = 225026;
+    const PET: u32 = 225027;
+    fn node() -> PermissionNode {
+        PermissionNode::new("test.hit", mod_api::PermissionValueType::Boolean)
+    }
+
+    struct Policy(Arc<AtomicBool>);
+    #[mod_api::__subscriptions]
+    impl Hooks for Policy {
+        fn permission_gather_nodes(&self, event: &mut mod_api::PermissionGatherNodesEvent<'_>) {
+            event
+                .nodes
+                .add(node(), mod_api::NodeDefault::Nobody)
+                .unwrap();
+        }
+
+        fn permission_gather_level_nodes(
+            &self,
+            _: &dyn ServerHost,
+            event: &mut mod_api::PermissionGatherLevelNodesEvent<'_>,
+        ) {
+            event.nodes.push(node());
+        }
+
+        fn permission_gather_handler(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut mod_api::PermissionGatherHandlerEvent<'_>,
+        ) {
+            event.handlers.push("test.hit_policy".to_owned());
+        }
+
+        fn permission_handler_query_read(
+            &self,
+            _: &dyn ServerHost,
+            event: &mut mod_api::PermissionHandlerQueryReadEvent<'_>,
+        ) -> Option<Result<PermissionValue, PermissionError>> {
+            assert_eq!(event.uuid, OWNER);
+            assert_eq!(event.node.name, "test.hit");
+            Some(Ok(PermissionValue::Boolean(self.0.load(Ordering::SeqCst))))
+        }
+
+        fn entity_damage_target_pre(
+            &self,
+            level: &mut dyn LevelRandomHost,
+            event: &mut mod_api::EntityDamageTargetPreEvent<'_>,
+        ) -> Flow {
+            assert!(level.permission_query_snapshot(&node(), OWNER + 1).is_err());
+            let answer = level.permission_query_snapshot(&node(), OWNER);
+            let Some(player) = event.player else {
+                assert_eq!(answer, Err(PermissionError::NotInitialized));
+                return Flow::Continue;
+            };
+            assert_eq!(player.uuid, OWNER);
+            let answer = answer.unwrap();
+            assert!(!answer.builtin);
+            if answer.value == PermissionValue::Boolean(true) {
+                Flow::Continue
+            } else {
+                Flow::Cancel
+            }
+        }
+    }
+
+    let granted = Arc::new(AtomicBool::new(true));
+    let mods = vec![mod_api::ModEntry::new(
+        "test",
+        Box::new(Policy(granted.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            game.build_registries();
+            survival_player(game, OWNER as u32);
+            game.gather_permission_nodes("test.hit_policy");
+            let first = game.attack_of(OWNER as i32);
+            let damage = || Damage::mob(OWNER as u32, [2.0, 0.0, 2.0]);
+            let mut pig = mob(game, 225028, "minecraft:pig");
+            assert!(pig.damage(damage_level_of!(game, &first), 3.0, damage()));
+
+            // No tick or command tree refresh between the two hits.
+            granted.store(false, Ordering::SeqCst);
+            let second = game.attack_of(OWNER as i32);
+            let mut pig = mob(game, 225029, "minecraft:pig");
+            assert!(!pig.damage(damage_level_of!(game, &second), 3.0, damage()));
+            assert_eq!(pig.health, 10.0);
+            let mut wolf = mob(game, PET, "minecraft:wolf");
+            wolf.extra.tame = true;
+            wolf.extra.owner = Some(horizon_client::lan::playerdata::uuid_ints(OWNER));
+            game.mobs.push(wolf);
+            let pet = game.attack_of(PET as i32);
+            assert!(!game.entity_target_damage_allowed(
+                "minecraft:item_frame",
+                [0.0; 3],
+                false,
+                pet.policy_player.as_ref(),
+            ));
+
+            // A projectile carries its shooter's policy only if the source agrees.
+            let shot = |causing| {
+                Hurting::Player(
+                    225030,
+                    HurtSource {
+                        damage_type: "minecraft:arrow",
+                        causing,
+                        direct: 225031,
+                        position: None,
+                    },
+                )
+            };
+            let level = damage_level_of!(game, &second);
+            assert!(level.target_damage_canceled(shot(OWNER as i32), [0.0; 3]));
+            assert!(!level.target_damage_canceled(shot(225032), [0.0; 3]));
+
+            // The blast's own responsibility wins even with an outer attack.
+            let canceled = std::cell::Cell::new(false);
+            let level = damage_level_of!(game, &first);
+            let mut blast = level
+                .reborrow()
+                .with_explosion_target(pet.policy_player.as_ref(), &canceled);
+            assert!(blast.target_damage_canceled(shot(225032), [0.0; 3]));
+            assert!(canceled.get());
+            let mut ownerless = level.reborrow().with_explosion_target(None, &canceled);
+            assert!(!ownerless.target_damage_canceled(shot(OWNER as i32), [0.0; 3]));
+        })
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn mob_protection_observes_only_hits_that_pass_the_damage_cooldown() {
     struct ProtectClaim(Arc<Mutex<Vec<(u128, bool)>>>);
 

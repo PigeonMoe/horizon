@@ -259,6 +259,146 @@ fn mob_pearls_use_the_hook_and_recheck_listener_writes_without_player_side_effec
     });
 }
 
+#[test]
+#[ignore = "daily"]
+fn farmland_permissions_are_scoped_to_one_guest_landing_and_refresh_before_the_next() {
+    use horizon_client::motion::{MotionWorld, PlayerMotion};
+    use horizon_world::fall_damage::FallDamageWorld;
+    use mod_api::{PermissionError, PermissionNode, PermissionValue, PermissionValueType};
+    use std::sync::atomic::AtomicBool;
+
+    const PLAYER: u128 = 7;
+    fn node() -> PermissionNode {
+        PermissionNode::new("test.farmland", PermissionValueType::Boolean)
+    }
+
+    struct Policy {
+        grant: Arc<AtomicBool>,
+        answers: Arc<Mutex<Vec<bool>>>,
+    }
+
+    #[mod_api::__subscriptions]
+    impl Hooks for Policy {
+        fn permission_gather_nodes(&self, event: &mut mod_api::PermissionGatherNodesEvent<'_>) {
+            event
+                .nodes
+                .add(node(), mod_api::NodeDefault::Nobody)
+                .unwrap();
+        }
+
+        fn permission_gather_level_nodes(
+            &self,
+            _: &dyn ServerHost,
+            event: &mut mod_api::PermissionGatherLevelNodesEvent<'_>,
+        ) {
+            event.nodes.push(node());
+        }
+
+        fn permission_gather_handler(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut mod_api::PermissionGatherHandlerEvent<'_>,
+        ) {
+            event.handlers.push("test.farm_policy".to_owned());
+        }
+
+        fn permission_handler_query_read(
+            &self,
+            _: &dyn ServerHost,
+            event: &mut mod_api::PermissionHandlerQueryReadEvent<'_>,
+        ) -> Option<std::result::Result<PermissionValue, PermissionError>> {
+            assert_eq!(event.uuid, PLAYER);
+            assert_eq!(event.node, &node());
+            Some(Ok(PermissionValue::Boolean(
+                self.grant.load(Ordering::SeqCst),
+            )))
+        }
+
+        fn farmland_trample_pre(
+            &self,
+            context: &dyn mod_api::LoopContext,
+            event: &mut mod_api::FarmlandTramplePreEvent<'_>,
+        ) -> Flow {
+            assert_eq!((event.player, event.pos), (Some(PLAYER), [6, 64, 6]));
+            assert_eq!(event.name, "FarmTest");
+            assert!(
+                context
+                    .permission_query_snapshot(&node(), PLAYER + 1)
+                    .is_err()
+            );
+            let answer = context.permission_query_snapshot(&node(), PLAYER).unwrap();
+            assert!(!answer.builtin);
+            let granted = answer.value == PermissionValue::Boolean(true);
+            self.answers.lock().unwrap().push(granted);
+            if granted {
+                Flow::Continue
+            } else {
+                Flow::Cancel
+            }
+        }
+    }
+
+    let grant = Arc::new(AtomicBool::new(false));
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let mods = vec![ModEntry::new(
+        "test",
+        Box::new(Policy {
+            grant: grant.clone(),
+            answers: answers.clone(),
+        }),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        crate::entry::install_client_hooks();
+        with_game(|game| {
+            game.build_registries();
+            let from = Vec3::new(6.5, 65., 6.5);
+            game.player = Some(PlayerMotion::new(game.motion, from).unwrap());
+            game.lan_acting = Some(12);
+            game.mode = mod_api::GameMode::Survival;
+            game.lan_acting_uuid = Some(PLAYER);
+            crate::game::native_entity_refs::tests::bind_local_player(game, 2, PLAYER);
+            game.lan_acting_name = Some("FarmTest".into());
+            game.lan_acting_permission = Some(4);
+            game.lan_acting_entity = Some(2);
+            crate::game::native_entity_refs::tests::bind_acting_guest(game);
+            game.gather_permission_nodes("test.farm_policy");
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            let registry = game.pack.assets.registry;
+            let farmland = registry.default_state("minecraft:farmland").unwrap();
+            let dirt = registry.default_state("minecraft:dirt").unwrap();
+            for allowed in [false, true, false] {
+                grant.store(allowed, Ordering::SeqCst);
+                game.world.set(6, 64, 6, farmland).unwrap();
+                let mut world = MotionWorld {
+                    landing_equipment: acting_landing_equipment!(game, false),
+                    entities: &[],
+                    player: game.player.as_mut().unwrap(),
+                    scene: &mut game.world,
+                    assets: &game.pack.assets,
+                    collision_binding: game.collision,
+                    resources: game.motion,
+                    health: &game.health_resources,
+                    tag_items: Some(world_items!(game)),
+                    loop_context: &game.loop_context,
+                    damage_hooks: &game.damage_hooks,
+                    block_registries: Some(&game.pack.block_registries),
+                };
+                world
+                    .fall_on(farmland, BlockPos::new(6, 64, 6), 2.)
+                    .unwrap();
+                assert_eq!(
+                    world.scene.block(6, 64, 6),
+                    if allowed { dirt } else { farmland }
+                );
+            }
+        })
+    });
+    assert_eq!(*answers.lock().unwrap(), [false, true, false]);
+}
+
 struct FootwearProbe(Arc<Mutex<Vec<String>>>);
 
 #[mod_api::__subscriptions]

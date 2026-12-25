@@ -340,6 +340,7 @@ impl Game<'_> {
         let kind = self.entity_kind(entity)?.id(self);
         let position = self.target_position(target)?;
         let living = self.living(entity).is_some();
+        let actor = self.damage_actor(actor);
         Some(self.entity_target_damage_allowed(&kind, position, living, Some(&actor)))
     }
 

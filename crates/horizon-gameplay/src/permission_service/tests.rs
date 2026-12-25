@@ -115,7 +115,12 @@ fn read_only_permission_preserves_registration_levels_and_handler_refusals() {
         let answer = ask(&service, level, &[]).unwrap();
         assert!(answer.builtin);
         assert_eq!(answer.value, PermissionValue::Boolean(expected));
+        assert_eq!(service.read_builtin_level(&node, level), Ok(answer));
     }
+    assert_eq!(
+        service.read_builtin_level(&boolean("test.unknown"), PermissionLevel::Owners),
+        Err(PermissionError::Unregistered)
+    );
     let invalid = [PermissionContext::new("", PermissionValue::Integer(1))];
     assert_eq!(
         ask(&service, PermissionLevel::Owners, &invalid),
@@ -133,6 +138,11 @@ fn read_only_permission_preserves_registration_levels_and_handler_refusals() {
         )
         .unwrap();
     unavailable.finish_gathering(Some("not_shared"));
+    assert!(!unavailable.uses_builtin_levels());
+    assert_eq!(
+        unavailable.read_builtin_level(&node, PermissionLevel::Owners),
+        Err(PermissionError::HandlerFailed)
+    );
     assert_eq!(
         ask(&unavailable, PermissionLevel::Owners, &[]),
         Err(PermissionError::HandlerFailed)

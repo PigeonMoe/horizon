@@ -4648,7 +4648,7 @@ impl Game<'_> {
         blocks: &[[i32; 3]],
         damage_type: &str,
         entity_sourced: bool,
-        responsible: Option<&mod_api::DamagePlayer>,
+        responsible: Option<&horizon_client::health::DamageActor>,
     ) {
         let diameter = f64::from(radius * 2.0);
         let in_reach = |p: Vec3| {

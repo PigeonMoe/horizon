@@ -231,3 +231,137 @@ fn showing_a_node_hide_again_leaves_a_plain_level_hide_alone() {
         assert_eq!(game.player_sees(viewer, hidden), Ok(false));
     });
 }
+
+#[test]
+#[ignore = "daily"]
+fn shared_and_block_reads_follow_the_selected_policy_without_leaking_a_previous_grant() {
+    use mod_api::{Flow, PermissionError, PermissionValue, ServerHost};
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    fn node() -> PermissionNode {
+        PermissionNode::new("test.trigger", PermissionValueType::Boolean)
+    }
+    struct Guard {
+        policy: Arc<AtomicU8>,
+        queries: Arc<AtomicUsize>,
+    }
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Guard {
+        fn permission_gather_nodes(&self, event: &mut mod_api::PermissionGatherNodesEvent<'_>) {
+            event
+                .nodes
+                .add(node(), NodeDefault::Level(PermissionLevel::Admins))
+                .unwrap();
+        }
+
+        fn permission_gather_level_nodes(
+            &self,
+            _: &dyn ServerHost,
+            event: &mut mod_api::PermissionGatherLevelNodesEvent<'_>,
+        ) {
+            event.nodes.extend([node(), node()]);
+        }
+
+        fn permission_gather_handler(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut mod_api::PermissionGatherHandlerEvent<'_>,
+        ) {
+            event.handlers.push("test.block_policy".into());
+        }
+
+        fn permission_handler_query_read(
+            &self,
+            _: &dyn ServerHost,
+            event: &mut mod_api::PermissionHandlerQueryReadEvent<'_>,
+        ) -> Option<Result<PermissionValue, PermissionError>> {
+            if event.node != &node() {
+                return None;
+            }
+            self.queries.fetch_add(1, Ordering::Relaxed);
+            Some(match self.policy.load(Ordering::Relaxed) {
+                0 => Ok(PermissionValue::Boolean(false)),
+                1 => Ok(PermissionValue::Boolean(event.uuid == 13)),
+                _ => Err(PermissionError::HandlerFailed),
+            })
+        }
+
+        fn block_trigger_entity_pre(
+            &self,
+            host: &dyn mod_api::LevelHost,
+            event: &mut mod_api::BlockTriggerEntityPreEvent<'_>,
+        ) -> Flow {
+            let uuid = event.player.unwrap();
+            assert!(host.permission_query_snapshot(&node(), 99).is_err());
+            let other = if uuid == 13 { 12 } else { 13 };
+            assert!(host.permission_query_snapshot(&node(), other).is_err());
+            let unknown = PermissionNode::new("test.unknown", PermissionValueType::Boolean);
+            assert!(host.permission_query_snapshot(&unknown, uuid).is_err());
+            match host.permission_query_snapshot(&node(), uuid) {
+                Ok(read) if read.value == PermissionValue::Boolean(true) => Flow::Continue,
+                _ => Flow::Cancel,
+            }
+        }
+    }
+
+    let policy = Arc::new(AtomicU8::new(0));
+    let queries = Arc::new(AtomicUsize::new(0));
+    let guard = Guard {
+        policy: policy.clone(),
+        queries: queries.clone(),
+    };
+    mod_platform::testing::with_mods(
+        vec![mod_api::ModEntry::new("test", Box::new(guard))].into(),
+        || {
+            with_guests(|game| {
+                for conn in [12, 13] {
+                    game.lan
+                        .as_mut()
+                        .unwrap()
+                        .hub
+                        .update_guest(conn, |g| g.loaded = true)
+                        .unwrap();
+                }
+                let at = horizon_core::position::BlockPos::new(1, 64, 1);
+                let trigger = |game: &mut super::Game<'_>, id| {
+                    game.with_level(|_, level, _| level.allow_known_block_trigger(at, id))
+                };
+                let shared =
+                    |game: &dyn mod_api::Host| game.permission_query_shared(&node(), 13, &[]);
+                game.gather_permission_nodes("");
+                for level in [0, 4, 0] {
+                    set_level(game, 13, level);
+                    let read = shared(game).unwrap();
+                    assert!(read.builtin);
+                    assert_eq!(read.value, PermissionValue::Boolean(level == 4));
+                    assert_eq!(trigger(game, 13), level == 4);
+                }
+                set_level(game, 13, 4);
+                game.gather_permission_nodes("test.block_policy");
+                for decision in [1, 0, 1, 2] {
+                    policy.store(decision, Ordering::Relaxed);
+                    let live = shared(game);
+                    if decision == 2 {
+                        assert!(live.is_err());
+                    } else {
+                        let read = live.unwrap();
+                        assert!(!read.builtin);
+                        assert_eq!(read.value, PermissionValue::Boolean(decision == 1));
+                    }
+                    let before = queries.load(Ordering::Relaxed);
+                    game.with_level_dry(|_, level, _| {
+                        use mod_api::LevelHost;
+                        assert!(level.permission_query_snapshot(&node(), 13).is_err());
+                    });
+                    assert_eq!(queries.load(Ordering::Relaxed), before);
+                    assert_eq!(trigger(game, 13), decision == 1);
+                    assert_eq!(queries.load(Ordering::Relaxed) - before, 2);
+                    assert!(!trigger(game, 12));
+                }
+                game.reset_permission_service();
+                assert!(shared(game).is_err());
+                assert!(!trigger(game, 13));
+            })
+        },
+    );
+}

@@ -1925,11 +1925,35 @@ pub(super) struct HitLevel<'a>(
     pub(super) Option<&'a mod_api::SweptEntity>,
     pub(super) Option<horizon_client::health::LivingBody<'a>>,
     pub(super) Option<horizon_client::health::LivingBody<'a>>,
+    pub(super) Option<&'a horizon_client::health::LevelPermissions>,
 );
 
 impl<'a> HitLevel<'a> {
     pub(in crate::game) fn new(level: DamageLevel<'a>) -> Self {
-        Self(level, None, None, None)
+        Self(level, None, None, None, None)
+    }
+    /// Expose answers only for the verified source of this target check.
+    /// An unrelated hit sharing the outer attack must not see its grants.
+    fn target_veto(
+        level: DamageLevel<'a>,
+        dimension: &str,
+        kind: &str,
+        position: [f64; 3],
+        living: bool,
+        actor: Option<&'a horizon_client::health::DamageActor>,
+    ) -> bool {
+        let mut hit = Self::new(level);
+        hit.4 = actor.map(|actor| &actor.permissions);
+        let mut veto = false;
+        hit.native_entity_damage_target_pre(
+            dimension,
+            kind,
+            position,
+            living,
+            actor.map(|actor| &actor.player),
+            &mut veto,
+        );
+        veto
     }
     pub(super) fn for_hit(
         level: DamageLevel<'a>,
@@ -1950,7 +1974,7 @@ impl<'a> HitLevel<'a> {
         } else {
             None
         };
-        Self(level, None, victim, causing)
+        Self(level, None, victim, causing, None)
     }
     pub(in crate::game) fn living_party(
         &self,
@@ -2009,16 +2033,14 @@ fn target_damage_canceled(
             .then_some(attack.policy_player.as_ref())
             .flatten()
     };
-    let mut veto = false;
-    HitLevel::new(level.reborrow()).native_entity_damage_target_pre(
+    HitLevel::target_veto(
+        level.reborrow(),
         dimension,
         kind,
         position,
         true,
         responsible,
-        &mut veto,
-    );
-    veto
+    )
 }
 
 /// `native_living_incoming_damage` for the damage code: whether it
@@ -2294,7 +2316,7 @@ pub(super) const BLOCK_CONTACT_HOOKS: horizon_client::block_contact::Hooks =
             // keeps the caller's collector and write list as they were (arismoko/horizon#2247's
             // rule: a mod's panic never breaks the model).
             let fired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                HitLevel(level.reborrow(), Some(swept), None, None).native_entity_inside(
+                HitLevel(level.reborrow(), Some(swept), None, None, None).native_entity_inside(
                     crate::game::native_hooks::fire::EntityInsideCall {
                         dimension,
                         entity: contact.entity,

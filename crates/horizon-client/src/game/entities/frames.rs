@@ -619,7 +619,9 @@ impl Game<'_> {
         if self.saved_refuses_damage(id, damage_type, creative) {
             return false;
         }
-        let player = source.and_then(|by| self.damage_player_from_target(by));
+        let player = source
+            .and_then(|by| self.damage_player_from_target(by))
+            .map(|player| self.damage_actor(player));
         let frame = &self.item_frames[i];
         let at = frame.pos.map(|coordinate| f64::from(coordinate) + 0.5);
         if !self.entity_target_damage_allowed(frame.kind(), at, false, player.as_ref()) {
@@ -850,7 +852,7 @@ impl Game<'_> {
         blast: [f64; 3],
         diameter: f64,
         interaction: super::explosion::BlockInteraction,
-        admission: Option<Option<&mod_api::DamagePlayer>>,
+        admission: Option<Option<&horizon_client::health::DamageActor>>,
         attribution: super::nonliving_hurt::DamageAttribution,
     ) {
         if self.blast_spares_decorations(interaction) {

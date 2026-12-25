@@ -40,22 +40,25 @@ pub fn native_farmland_trample(
     crate::native_client_hooks::farmland_trample(context, entity, pos, state, distance, cancel);
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct FarmlandTramplePlayer<'a> {
     pub uuid: u128,
     pub name: &'a str,
     pub permission_level: u8,
+    pub permissions: crate::health::LevelPermissions,
 }
 
-/// The policy dispatch shares the actual landing, after the original hook.
-#[inline(never)]
-pub fn native_farmland_trample_pre(
+// The hook's phase parameter remains a LoopContext. Only this action's
+// borrowed context has a permission reader, never the shared resource loop.
+mod farmland {
+    pub use mod_api::OwningLoop as LoopContext;
+}
+
+pub(crate) fn check_farmland_trample(
     context: &LoopContext,
     dimension: &str,
     pos: [i32; 3],
-    player: Option<u128>,
-    name: &str,
-    permission_level: u8,
+    player: Option<&FarmlandTramplePlayer<'_>>,
     cancel: &mut bool,
 ) {
     if *cancel
@@ -65,8 +68,35 @@ pub fn native_farmland_trample_pre(
         return;
     }
     let reader = horizon_client_render::api_context::LoopReader(context);
+    let context = reader.context();
+    if let Some(player) = player {
+        native_farmland_trample_pre(
+            &context.with_permission_reader(&|node, uuid| player.permissions.read(node, uuid)),
+            dimension,
+            pos,
+            Some(player.uuid),
+            player.name,
+            player.permission_level,
+            cancel,
+        );
+    } else {
+        native_farmland_trample_pre(&context, dimension, pos, None, "", 0, cancel);
+    }
+}
+
+/// The policy dispatch shares the actual landing, after the original hook.
+#[inline(never)]
+pub fn native_farmland_trample_pre(
+    context: &farmland::LoopContext<'_>,
+    dimension: &str,
+    pos: [i32; 3],
+    player: Option<u128>,
+    name: &str,
+    permission_level: u8,
+    cancel: &mut bool,
+) {
     mod_api::dispatch_farmland_trample_pre(
-        &reader.context(),
+        context,
         dimension,
         pos,
         player,
@@ -985,15 +1015,13 @@ impl BlockLandingWorld for MotionWorld<'_, '_, '_> {
         if let Some((dimension, player)) = self
             .landing_equipment
             .as_ref()
-            .and_then(|equipment| equipment.farmland_player)
+            .and_then(|equipment| equipment.farmland_player.as_ref())
         {
-            native_farmland_trample_pre(
+            check_farmland_trample(
                 self.loop_context,
                 dimension,
                 [position.x, position.y, position.z],
-                Some(player.uuid),
-                player.name,
-                player.permission_level,
+                Some(player),
                 &mut cancel,
             );
         }

@@ -258,6 +258,7 @@ impl LevelAccess for GameLevel<'_> {
             (Some(player.uuid), player.name, player.permission_level)
         });
         let mut cancel = false;
+        let _actor = self.permission_actor(id);
         self.native_block_growth_candidate_pre(mod_api::__private::BlockGrowthCandidatePreCall {
             dimension: self.dimension,
             origin,

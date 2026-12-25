@@ -897,9 +897,10 @@ impl Game<'_> {
     fn shulker_push_player(&mut self, mover: MoverType, movement: Vec3) {
         let entities = self.player_entity_collisions();
         self.with_local_player_section_observer(|game| {
+            let landing_equipment = acting_landing_equipment!(game, false);
             if let Some(player) = game.player.as_mut() {
                 let mut motion = MotionWorld {
-                    landing_equipment: acting_landing_equipment!(game, false),
+                    landing_equipment,
                     entities: &entities,
                     player,
                     scene: &mut game.world,
