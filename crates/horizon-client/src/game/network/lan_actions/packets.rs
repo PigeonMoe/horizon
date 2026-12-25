@@ -205,17 +205,21 @@ impl Game<'_> {
                 }
             }
         }
-        if matches!(
-            packet,
-            S::ContainerClick(_)
-                | S::ContainerButtonClick(_)
-                | S::ContainerSlotStateChanged(_)
-                | S::RenameItem(_)
-                | S::SetBeacon(_)
-                | S::SelectTrade(_)
-                | S::SelectBundleItem(_)
-                | S::PlaceRecipe(_)
-        ) {
+        let menu_input = match &packet {
+            S::ContainerClick(p) => Some((
+                Some(p.container),
+                if p.input == 5 { "drag" } else { "click" },
+            )),
+            S::ContainerButtonClick(p) => Some((Some(p.container), "button")),
+            S::ContainerSlotStateChanged(p) => Some((Some(p.container), "slot_state")),
+            S::RenameItem(_) => Some((None, "rename")),
+            S::SetBeacon(_) => Some((None, "set_beacon")),
+            S::SelectTrade(_) => Some((None, "select_trade")),
+            S::SelectBundleItem(_) => Some((None, "select_bundle_item")),
+            S::PlaceRecipe(p) => Some((Some(p.container), "place_recipe")),
+            _ => None,
+        };
+        if let Some((window, action)) = menu_input {
             // Vanilla compares the window id with the current menu before
             // `stillValid`: a window-0 click or placement sent behind another
             // window is ignored, even when that window is the stale one the
@@ -225,7 +229,7 @@ impl Game<'_> {
                 || matches!(&packet, S::PlaceRecipe(p) if p.container == 0))
                 && self.guest_window_open(conn);
             self.guest_validate_menu(conn);
-            if behind {
+            if behind || self.lan_menu_input_vetoed(conn, gi, window, action) {
                 return;
             }
         }
@@ -1431,7 +1435,7 @@ impl Game<'_> {
                 .unwrap_or(0)
         };
         if container == current {
-            self.resync_quarantine_click(conn, gi, container);
+            self.resync_guest_menu(conn, gi, container);
         }
     }
 

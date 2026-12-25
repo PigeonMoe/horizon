@@ -1118,8 +1118,9 @@ impl Game<'_> {
         // The 2x2 grid is the current menu only while no other window is open.
         let blocked = container == 0 && (window_open || g.creative());
         // A mod menu's part moves the ingredients itself; without one the grid transfer runs.
-        let answered = self.guest_menu_transfer(gi, container, &id, all, false);
-        let result = if let Some(answer) = answered {
+        let result = if self.lan_menu_input_vetoed(conn, gi, Some(container), "recipe_transfer") {
+            Err(TransferError::Unavailable)
+        } else if let Some(answer) = self.guest_menu_transfer(gi, container, &id, all, false) {
             recipes::transfer_outcome(answer)
         } else if blocked {
             Err(TransferError::Unavailable)
@@ -1134,8 +1135,8 @@ impl Game<'_> {
         let mut reply = Writer::new();
         reply.varint(container);
         reply.u8(recipes::result_byte(recipes::transfer_result(result)));
-        if let Some(host) = self.lan.as_ref() {
-            host.hub.guests[gi].send(&C::CustomPayload(
+        if let Some(guest) = self.lan.as_ref().and_then(|host| host.hub.guest(conn)) {
+            guest.send(&C::CustomPayload(
                 horizon_protocol::packets::configuration::CustomPayload {
                     channel: recipes::TRANSFER_CHANNEL.into(),
                     data: reply.data,

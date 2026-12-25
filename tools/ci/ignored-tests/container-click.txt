@@ -1,2 +1,5 @@
 # A guest's menu click needs prepared resources.
 horizon-client game::native_hooks::container_click::container_click_tests::a_canceled_container_click_changes_nothing_and_resends_the_menu lib daily resources
+horizon-client game::native_hooks::menu_input_tests::menu_veto_discards_a_partial_drag_and_preserves_click_dispatch lib daily resources
+horizon-client game::native_hooks::menu_input_tests::menu_veto_blocks_table_clicks_and_recipe_placement lib daily resources
+horizon-client game::native_hooks::menu_input_tests::menu_veto_restores_predicted_crafter_slot_state lib daily resources

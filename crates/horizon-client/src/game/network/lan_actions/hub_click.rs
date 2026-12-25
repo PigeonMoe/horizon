@@ -48,7 +48,7 @@ impl Game<'_> {
             .and_then(|host| host.hub.guests.connection_index(conn))
             == Some(gi)
         {
-            self.resync_quarantine_click(conn, gi, p.container);
+            self.resync_guest_menu(conn, gi, p.container);
         }
         true
     }
@@ -69,6 +69,79 @@ impl Game<'_> {
             Ok(result) => Some(result),
             Err(payload) => std::panic::resume_unwind(payload),
         }
+    }
+
+    /// Ask before routing an input to the selected menu. Some packets, such as
+    /// renaming an item, implicitly address the currently open window.
+    pub(in crate::game) fn lan_menu_input_vetoed(
+        &mut self,
+        conn: u32,
+        gi: usize,
+        window: Option<i32>,
+        action: &str,
+    ) -> bool {
+        if !mod_api::__private::listened(mod_api::HookId::MenuInputPre) {
+            return false;
+        }
+        let Some(guest) = self.lan.as_ref().and_then(|host| host.hub.guests.get(gi)) else {
+            return true;
+        };
+        if guest.conn != conn || guest.disconnect_pending {
+            return true;
+        }
+        if guest.spectator() {
+            return false;
+        }
+        let player = guest.uuid;
+        let placed_at = guest.placed_at;
+        let generation = guest.menu_generation;
+        let window = match window {
+            // Leave stale window replies to the original handlers.
+            Some(id) if !self.guest_window_is_current(conn, id) => return false,
+            Some(id) => id,
+            None => self.guest_open_windows(conn).first().copied().unwrap_or(0),
+        };
+        let mut cancel = false;
+        let dispatched = self.as_guest_here(conn, |game| {
+            game.native_menu_input_pre(mod_api::__private::MenuInputPreCall {
+                player,
+                window,
+                action,
+                cancel: &mut cancel,
+            });
+        });
+        // A listener may disconnect the player or reopen a different menu
+        // with the same numeric window id.
+        let Some(guest) = self.lan.as_ref().and_then(|host| host.hub.guests.get(gi)) else {
+            return true;
+        };
+        if guest.conn != conn
+            || guest.uuid != player
+            || guest.placed_at != placed_at
+            || guest.disconnect_pending
+            || guest.spectator()
+            || guest.menu_generation != generation
+            || !self.guest_window_is_current(conn, window)
+        {
+            return true;
+        }
+        if dispatched.is_some() && !cancel {
+            return false;
+        }
+        // The client predicts a crafter toggle. Contents do not include
+        // these flags, so resend the unchanged data on the next menu sync.
+        if action == "slot_state"
+            && let Some(host) = self.lan.as_mut()
+        {
+            host.hub.guests.update(gi, |guest| {
+                if let Some(menu) = guest.menu.as_mut().filter(|m| m.window == window) {
+                    menu.sent_data.clear();
+                }
+            });
+        }
+        self.clear_guest_drag(conn, gi, window);
+        self.resync_guest_menu(conn, gi, window);
+        true
     }
 
     /// The mods' `container_click` for a click in the guest's inventory menu (window 0) or open
@@ -360,26 +433,31 @@ impl Game<'_> {
                             .and_then(|m| m.slot_places.as_ref())
                             .into_iter()
                             .flat_map(|m| m.drag_slots(p.container));
-                        hosted.iter().chain(engine).copied().chain(backed).any(|slot| {
-                            if !external {
-                                return guest
-                                    .menu_slot_ref(slot)
+                        hosted
+                            .iter()
+                            .chain(engine)
+                            .copied()
+                            .chain(backed)
+                            .any(|slot| {
+                                if !external {
+                                    return guest
+                                        .menu_slot_ref(slot)
+                                        .is_some_and(|stack| standing.holds(stack));
+                                }
+                                if external_is_personal(external_slots, equipment, slot) {
+                                    return external_personal_stack(
+                                        &guest.inventory,
+                                        &guest.armor,
+                                        &guest.offhand,
+                                        external_slots,
+                                        equipment,
+                                        slot,
+                                    )
                                     .is_some_and(|stack| standing.holds(stack));
-                            }
-                            if external_is_personal(external_slots, equipment, slot) {
-                                return external_personal_stack(
-                                    &guest.inventory,
-                                    &guest.armor,
-                                    &guest.offhand,
-                                    external_slots,
-                                    equipment,
-                                    slot,
-                                )
-                                .is_some_and(|stack| standing.holds(stack));
-                            }
-                            self.quarantine_external_slot(conn, gi, p.container, slot)
-                                .is_some_and(|stack| standing.holds(&stack))
-                        })
+                                }
+                                self.quarantine_external_slot(conn, gi, p.container, slot)
+                                    .is_some_and(|stack| standing.holds(&stack))
+                            })
                     }
             }
             // A double-click collects any matching stack in the active window.
@@ -421,22 +499,26 @@ impl Game<'_> {
             return false;
         }
         drop(standing);
-        if p.input == 5
-            && let Some(host) = self.lan.as_mut()
-        {
+        if p.input == 5 {
+            self.clear_guest_drag(conn, gi, p.container);
+        }
+        self.resync_guest_menu(conn, gi, p.container);
+        true
+    }
+
+    fn clear_guest_drag(&mut self, conn: u32, gi: usize, window: i32) {
+        if let Some(host) = self.lan.as_mut() {
             host.hub.guests.update(gi, |guest| {
-                if p.container == 0 {
+                if window == 0 {
                     guest.drag = None;
-                } else if let Some(menu) = guest.menu.as_mut().filter(|m| m.window == p.container) {
+                } else if let Some(menu) = guest.menu.as_mut().filter(|m| m.window == window) {
                     menu.drag = None;
                 }
             });
             if let Some(menus) = host.menus.get_mut(&conn) {
-                menus.reset_quick_craft(p.container);
+                menus.reset_quick_craft(window);
             }
         }
-        self.resync_quarantine_click(conn, gi, p.container);
-        true
     }
 
     fn quarantine_external_slot(
@@ -490,7 +572,7 @@ impl Game<'_> {
             .flatten()
     }
 
-    pub(super) fn resync_quarantine_click(&mut self, conn: u32, gi: usize, window: i32) {
+    pub(super) fn resync_guest_menu(&mut self, conn: u32, gi: usize, window: i32) {
         let Some(host) = self.lan.as_mut() else {
             return;
         };
