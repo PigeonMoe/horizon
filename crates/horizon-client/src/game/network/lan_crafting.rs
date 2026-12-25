@@ -2740,17 +2740,36 @@ mod empty_ingredient_placement_tests {
                     .unwrap();
                     game.world_root = dir.clone();
                     let resources = game.options.resources.clone();
-                    let stack = crate::game::functions::pack_stack(
-                        &dir,
-                        &resources,
-                        &horizon_assets::resource_source::ResourceSource::directory(
-                            resources.clone(),
-                        ),
-                        &Default::default(),
-                        false,
-                        &[],
-                        &[],
+                    let stack = || {
+                        crate::game::functions::pack_stack(
+                            &dir,
+                            &resources,
+                            &horizon_assets::resource_source::ResourceSource::directory(
+                                resources.clone(),
+                            ),
+                            &Default::default(),
+                            false,
+                            &[],
+                            &[],
+                        )
+                    };
+                    // A literal [] fails the whole registry load. A tag or
+                    // predicate with no candidates can still be registered.
+                    let error = game
+                        .stage_world_tables(&stack(), false, &resources)
+                        .err()
+                        .expect("a literal empty item list must refuse the pack")
+                        .to_string();
+                    assert!(
+                        error
+                            .lines()
+                            .any(|line| line.contains("direct.json")
+                                && line.contains("nonempty list")),
+                        "{error}"
                     );
+                    std::fs::remove_file(pack.join("data/empty_fixture/recipe/direct.json"))
+                        .unwrap();
+                    let stack = stack();
                     game.world_tables = game
                         .stage_world_tables(&stack, false, &resources)
                         .unwrap()
