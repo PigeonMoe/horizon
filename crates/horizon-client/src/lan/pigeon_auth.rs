@@ -318,6 +318,13 @@ impl PremiumSetup {
         let Some(config) = config.filter(|_| now >= *next) else {
             return false;
         };
+        let Some(receiver) = Observer::start(config, name, uuid, ip) else {
+            // The service has not been contacted. Spread waiting connections
+            // out without spending their quick retries on local contention.
+            *next = now + Duration::from_millis(1_000 + (uuid % 4_000) as u64);
+            return false;
+        };
+        *response = Some(receiver);
         *remaining = remaining.saturating_sub(1);
         // Allow quick restarts, then spread longer outages across 30 seconds.
         // Do not depend on /v1/status, which older sidecars do not expose.
@@ -327,7 +334,6 @@ impl PremiumSetup {
             PREMIUM_OBSERVE_INTERVAL
         };
         *next = now + delay;
-        *response = Observer::start(config, name, uuid, ip);
         false
     }
 }
@@ -972,6 +978,12 @@ mod tests {
         assert!(matches!(waiting, PremiumSetup::AwaitingPlay(None)));
         assert!(!waiting.tick(now, Some(&config), "Waiting", 42, ip));
         assert!(!waiting.can_set_password());
+        waiting.player_loaded(now);
+        for seconds in [5, 10, 15, 20] {
+            let at = now + Duration::from_secs(seconds);
+            assert!(!waiting.tick(at, Some(&config), "Waiting", 42, ip));
+            assert!(!waiting.can_set_password());
+        }
         for (uuid, mut session, mut stream) in held {
             service_reply(&mut stream, serde_json::json!({"status":"prompt"}));
             assert!(!session.tick(now, Some(&config), "Verified", uuid, ip));
@@ -983,8 +995,7 @@ mod tests {
             }
             assert!(session.can_set_password());
         }
-        waiting.player_loaded(now);
-        let due = now + Duration::from_secs(5);
+        let due = now + Duration::from_secs(25);
         assert!(!waiting.tick(due, Some(&config), "Waiting", 42, ip));
         let (mut request, body) = service_request(&backend, deadline);
         assert_eq!(body["name"], "Waiting");
