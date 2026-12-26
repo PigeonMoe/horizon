@@ -1,0 +1,1 @@
+horizon-client-lib lan::pigeon_auth::tests::a_client_with_prepared_registries_leaves_the_login_scene_before_joining lib daily resources

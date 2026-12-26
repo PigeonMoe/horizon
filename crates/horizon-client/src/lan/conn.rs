@@ -2430,7 +2430,8 @@ fn configure(
     if compress && !legacy {
         c.set_compression(threshold);
     }
-    let mut buffered = std::collections::VecDeque::new();
+    let mut initial_brand = None;
+    let mut info = ClientInformation::new(10);
     if let Some(mut password) = password_login {
         let disconnect = |c: &mut Connection, reason| {
             c.send(&cfg::Clientbound::Disconnect(cfg::Disconnect { reason }).encode())
@@ -2441,10 +2442,14 @@ fn configure(
         let limit = limits.prompt.min(pigeon_auth::LOGIN_LIMIT);
         let deadline = Instant::now() + limit;
         watch.pause(Some(limit));
-        match password.auth.authenticate(c, name, uuid, deadline) {
-            Ok(packets) => buffered = packets,
-            Err(message) => return disconnect(c, message.tag()),
-        }
+        let Some(metadata) = password
+            .auth
+            .authenticate(c, &shared.sync(), name, uuid, deadline)
+        else {
+            return Ok(None);
+        };
+        initial_brand = metadata.brand;
+        info = metadata.info.unwrap_or(info);
         // A late response must never displace an already authenticated connection.
         if Instant::now() >= deadline || !watch.set(None) {
             return Ok(None);
@@ -2538,11 +2543,10 @@ fn configure(
             packs: vec![core.clone()],
         }),
     )?;
-    let mut info = ClientInformation::new(10);
     // Empty until the client names itself, as `PlayerRef::client_brand` says.
     let mut brand = String::new();
     let known_pack = loop {
-        let (id, payload) = match buffered.pop_front() {
+        let (id, payload) = match initial_brand.take() {
             Some(packet) => packet,
             None => recv_within(c, &mut automatic)?,
         };

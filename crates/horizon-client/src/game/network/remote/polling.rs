@@ -75,10 +75,17 @@ impl Game<'_> {
     pub(super) fn poll_stationary_client_body(&mut self) -> Result<()> {
         self.poll_remote()?;
         let loaded = self.player.as_ref().is_some_and(|p| {
-            self.streaming.is_lit(
-                (p.position.x.floor() as i32) >> 4,
-                (p.position.z.floor() as i32) >> 4,
-            )
+            // Match the graphical client's readiness rule. An empty login
+            // scene places the camera outside every section and sends no chunks.
+            let y = (p.position.y + f64::from(self.eye)).floor() as i32;
+            let shape = self.world.shape;
+            y < shape.min_y
+                || y >= shape.min_y + shape.height
+                || p.spectator
+                || self.streaming.is_lit(
+                    (p.position.x.floor() as i32) >> 4,
+                    (p.position.z.floor() as i32) >> 4,
+                )
         });
         if loaded && self.remote.as_ref().is_some_and(|r| !r.loaded_sent) {
             self.send(S::PlayerLoaded(Empty));

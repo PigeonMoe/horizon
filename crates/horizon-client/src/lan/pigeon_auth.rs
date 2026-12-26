@@ -1,12 +1,13 @@
 //! PigeonAuth's local service and the admission screen before any player state exists.
+mod room;
+
 use horizon_core::nbt::Tag;
 use horizon_protocol::{
     connection::Connection,
-    packets::{Empty, configuration as cfg, play},
+    packets::{configuration as cfg, play},
 };
 use serde::Deserialize;
 use std::{
-    collections::VecDeque,
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex,
@@ -472,7 +473,11 @@ pub(super) fn begin_set(
     Some(password)
 }
 
-type BufferedPackets = VecDeque<(i32, Vec<u8>)>;
+#[derive(Default)]
+pub(super) struct LoginMetadata {
+    pub info: Option<cfg::ClientInformation>,
+    pub brand: Option<(i32, Vec<u8>)>,
+}
 
 pub(super) struct Pending<'a> {
     pub config: &'a Config,
@@ -481,16 +486,43 @@ pub(super) struct Pending<'a> {
 }
 
 impl Pending<'_> {
-    /// Hold the client in configuration. Only PigeonAuth can advance the connection;
-    /// ordinary client metadata waits here and mod callbacks cannot run yet.
+    /// Only the encrypted password route enters the private scene. Admission
+    /// waits for the second configuration, after a separate successful login.
     pub fn authenticate(
         &mut self,
         c: &mut Connection,
+        sync: &super::data::SyncData,
         name: &str,
         uuid: u128,
         deadline: Instant,
-    ) -> Result<BufferedPackets, Message> {
-        let mut packets = VecDeque::new();
+    ) -> Option<LoginMetadata> {
+        let mut room = room::Room::default();
+        let result = (|| {
+            room.enter(c, sync, deadline)?;
+            self.prompt(c, &mut room, name, uuid, deadline)?;
+            room.leave(c, deadline)?;
+            c.reader
+                .set_deadline(None, self.config.login_keep_alive)
+                .map_err(|_| TIMEOUT)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => Some(room.metadata),
+            Err(reason) => {
+                room.disconnect(c, reason);
+                None
+            }
+        }
+    }
+
+    fn prompt(
+        &mut self,
+        c: &mut Connection,
+        room: &mut room::Room,
+        name: &str,
+        uuid: u128,
+        deadline: Instant,
+    ) -> Result<(), Message> {
         let mut error = None;
         // The ordinary configuration keep-alive loop starts only after admission.
         // Wait for human input without letting a silent server time out the client.
@@ -502,8 +534,8 @@ impl Pending<'_> {
         while attempts < ATTEMPTS_PER_FORM {
             attempts += 1;
             c.send(
-                &cfg::Clientbound::ShowDialog(cfg::ShowDialog {
-                    dialog: form(self.form, error),
+                &play::Clientbound::ShowDialog(play::ShowDialog {
+                    dialog: play::DialogHolder::Direct(form(self.form, error)),
                 })
                 .encode(),
             )
@@ -518,7 +550,7 @@ impl Pending<'_> {
                         return Err(TIMEOUT);
                     }
                     sequence += 1;
-                    c.send(&cfg::Clientbound::KeepAlive(cfg::KeepAlive { id: sequence }).encode())
+                    c.send(&play::Clientbound::KeepAlive(cfg::KeepAlive { id: sequence }).encode())
                         .map_err(|_| TIMEOUT)?;
                     pending_ping = Some(sequence);
                     next_ping = now + interval;
@@ -533,23 +565,8 @@ impl Pending<'_> {
                     Err(e) if e.is_timed_out() => continue,
                     _ => return Err(TIMEOUT),
                 };
-                if bytes.len() > 8192 {
-                    return Err(RETRY);
-                }
-                let packet = cfg::Serverbound::decode(id, &bytes).map_err(|_| RETRY)?;
-                match packet {
-                    cfg::Serverbound::KeepAlive(reply) if pending_ping == Some(reply.id) => {
-                        pending_ping = None;
-                    }
-                    cfg::Serverbound::CustomClickAction(click) if click.id == SUBMIT => {
-                        break password(&click);
-                    }
-                    cfg::Serverbound::ClientInformation(_) | cfg::Serverbound::CustomPayload(_)
-                        if packets.len() < 16 =>
-                    {
-                        packets.push_back((id, bytes))
-                    }
-                    _ => return Err(RETRY),
+                if let Some(click) = room.input(c, id, &bytes, &mut pending_ping)? {
+                    break password(&click);
                 }
             };
             let Some(password) = password else {
@@ -576,11 +593,7 @@ impl Pending<'_> {
             };
             match decision {
                 Decision::Ready if matches!(self.form, Form::Login) => {
-                    // configure() restores the standard read timeout after admission.
-                    c.reader.set_deadline(None, interval).map_err(|_| TIMEOUT)?;
-                    c.send(&cfg::Clientbound::ClearDialog(Empty).encode())
-                        .map_err(|_| TIMEOUT)?;
-                    return Ok(packets);
+                    return Ok(());
                 }
                 Decision::Login { uuid: account }
                     if matches!(self.form, Form::Register)
@@ -641,7 +654,7 @@ mod tests {
             public_key_from_der,
         },
         login_client::apply_connection_options,
-        packets::{handshake, login},
+        packets::{Empty, handshake, login},
     };
     use std::{
         io::{BufRead, BufReader, Read, Write},
@@ -1085,7 +1098,24 @@ mod tests {
             listen: false,
             ..NetConfig::loopback(0, "PigeonAuth".into(), 8)
         };
-        let mut lan = Lan::start_with(Arc::new(SyncData::empty()), config).unwrap();
+        // Nonzero, distinct indexes catch hardcoded or interchanged registry ids.
+        let mut sync = SyncData::empty();
+        sync.dynamic.registries.insert(
+            "minecraft:dimension_type".into(),
+            vec![
+                ("minecraft:the_nether".into(), None),
+                ("minecraft:overworld".into(), None),
+            ],
+        );
+        sync.dynamic.registries.insert(
+            "minecraft:mob_effect".into(),
+            vec![
+                ("minecraft:speed".into(), None),
+                ("minecraft:slowness".into(), None),
+                ("minecraft:blindness".into(), None),
+            ],
+        );
+        let mut lan = Lan::start_with(Arc::new(sync), config).unwrap();
         lan.shared.configuration_limits.lock().unwrap().prompt = prompt;
         if let Some(uuid) = online {
             assert!(
@@ -1193,7 +1223,128 @@ mod tests {
                 packet => panic!("unexpected packet {packet:?}"),
             }
         }
+        waiting_room(&mut client, online.is_none());
+        assert_eq!(lan.shared.online(), usize::from(online.is_some()));
+        assert!(lan.poll().is_empty());
         (lan, client)
+    }
+
+    fn read_configuration(client: &mut Connection) -> cfg::Clientbound {
+        let (id, raw) = client.recv().unwrap();
+        cfg::Clientbound::decode(id, &raw).unwrap()
+    }
+
+    fn read_play(client: &mut Connection) -> play::Clientbound {
+        let (id, raw) = client.recv().unwrap();
+        play::Clientbound::decode(id, &raw).unwrap()
+    }
+
+    fn accept_waiting_position(client: &mut Connection, teleport: i32) {
+        let play::Clientbound::PlayerPosition(position) = read_play(client) else {
+            panic!("expected the waiting position")
+        };
+        assert_eq!(position.teleport, teleport);
+        assert_eq!(position.position, [0.5, 2048.0, 0.5]);
+        assert_eq!(position.delta, [0.0; 3]);
+        assert_eq!(position.relatives, 0);
+        client
+            .send(
+                &play::Serverbound::AcceptTeleportation(play::AcceptTeleportation {
+                    id: teleport,
+                    x: 0.5,
+                    y: 2048.0,
+                    z: 0.5,
+                    yaw: position.yaw,
+                    pitch: position.pitch,
+                })
+                .encode(),
+            )
+            .unwrap();
+    }
+
+    fn waiting_room(client: &mut Connection, knows_core: bool) {
+        assert!(matches!(
+            read_configuration(client),
+            cfg::Clientbound::UpdateEnabledFeatures(_)
+        ));
+        let cfg::Clientbound::SelectKnownPacks(mut offer) = read_configuration(client) else {
+            panic!("expected waiting room packs")
+        };
+        assert_eq!(offer.packs.len(), 1);
+        assert_eq!(offer.packs[0].id, "core");
+        if !knows_core {
+            offer.packs.clear();
+        }
+        client
+            .send(&cfg::Serverbound::SelectKnownPacks(offer).encode())
+            .unwrap();
+        loop {
+            match read_configuration(client) {
+                cfg::Clientbound::RegistryData(_) => {}
+                cfg::Clientbound::UpdateTags(_) => break,
+                packet => panic!("unexpected configuration before login: {packet:?}"),
+            }
+        }
+        assert!(matches!(
+            read_configuration(client),
+            cfg::Clientbound::FinishConfiguration(_)
+        ));
+        client
+            .send(&cfg::Serverbound::FinishConfiguration(Empty).encode())
+            .unwrap();
+
+        // Match the complete temporary scene, including the absence of world
+        // chunks and player data. The next packet must be the form.
+        let play::Clientbound::Login(login) = read_play(client) else {
+            panic!("expected a waiting room login")
+        };
+        assert_eq!(login.player_id, 1);
+        assert_eq!(login.levels, ["pigeonauth:waiting"]);
+        assert_eq!(login.spawn.dimension, "pigeonauth:waiting");
+        assert_eq!(login.spawn.dimension_type, 1);
+        assert_eq!(login.spawn.game_type, 2);
+        assert!(login.spawn.last_death.is_none());
+        let play::Clientbound::PlayerAbilities(abilities) = read_play(client) else {
+            panic!("expected immobilization and invulnerability")
+        };
+        assert_eq!(abilities.flags, 7);
+        assert_eq!(abilities.flying_speed, 0.0);
+        assert_eq!(abilities.walking_speed, 0.0);
+        let play::Clientbound::ContainerSetContent(content) = read_play(client) else {
+            panic!("expected the empty player inventory")
+        };
+        assert_eq!(content.container, 0);
+        assert_eq!(content.items.len(), 46);
+        assert!(content.items.iter().all(Option::is_none));
+        assert!(content.carried.is_none());
+        let play::Clientbound::UpdateMobEffect(effect) = read_play(client) else {
+            panic!("expected blindness")
+        };
+        assert_eq!((effect.id, effect.effect, effect.duration), (1, 2, -1));
+        let play::Clientbound::SetChunkCacheCenter(center) = read_play(client) else {
+            panic!("expected an isolated chunk center")
+        };
+        assert_eq!((center.x, center.z), (0, 0));
+        accept_waiting_position(client, 1);
+        assert!(matches!(
+            read_play(client),
+            play::Clientbound::GameEvent(play::GameEvent { event: 13, .. })
+        ));
+        client
+            .send(&play::Serverbound::PlayerLoaded(Empty).encode())
+            .unwrap();
+    }
+
+    fn submit(client: &mut Connection, password: &str) {
+        client
+            .send(
+                &play::Serverbound::CustomClickAction(cfg::CustomClickAction {
+                    id: SUBMIT.into(),
+                    payload: Some(Tag::compound([("password", string(password))])),
+                })
+                .encode(),
+            )
+            .unwrap();
     }
 
     #[test]
@@ -1227,29 +1378,40 @@ mod tests {
                         LOGIN_LIMIT
                     },
                 );
-                let (id, raw) = client.recv().unwrap();
                 assert!(matches!(
-                    cfg::Clientbound::decode(id, &raw).unwrap(),
-                    cfg::Clientbound::ShowDialog(_)
+                    read_play(&mut client),
+                    play::Clientbound::ShowDialog(_)
                 ));
                 if !timeout {
-                    client
-                        .send(
-                            &cfg::Serverbound::CustomClickAction(cfg::CustomClickAction {
-                                id: SUBMIT.into(),
-                                payload: Some(Tag::compound([(
-                                    "password",
-                                    string("denied-password"),
-                                )])),
-                            })
-                            .encode(),
-                        )
-                        .unwrap();
+                    // Ordinary client updates and digging never reach the world. A
+                    // move receives only a correction to the isolated position.
+                    for packet in [
+                        play::Serverbound::ClientInformation(cfg::ClientInformation::new(8)),
+                        play::Serverbound::ClientTickEnd(Empty),
+                        play::Serverbound::PlayerAction(play::PlayerAction {
+                            action: 0,
+                            pos: [0, 64, 0],
+                            direction: 1,
+                            sequence: 7,
+                        }),
+                        play::Serverbound::MovePlayerPos(play::MovePlayerPos {
+                            x: 8.5,
+                            y: 2048.0,
+                            z: 0.5,
+                            flags: 0,
+                        }),
+                    ] {
+                        client.send(&packet.encode()).unwrap();
+                    }
+                    accept_waiting_position(&mut client, 2);
+                    assert_eq!(lan.shared.online(), 1);
+                    assert!(lan.poll().is_empty());
+                    submit(&mut client, "denied-password");
                 }
                 match client.recv() {
                     Ok((id, raw)) => assert!(matches!(
-                        cfg::Clientbound::decode(id, &raw).unwrap(),
-                        cfg::Clientbound::Disconnect(_)
+                        play::Clientbound::decode(id, &raw).unwrap(),
+                        play::Clientbound::Disconnect(_)
                     )),
                     Err(_) => assert!(timeout),
                 }
@@ -1260,18 +1422,18 @@ mod tests {
     }
 
     #[test]
-    fn configuration_keep_alives_require_matching_replies_and_never_renew_login() {
+    fn waiting_room_keep_alives_require_matching_replies_and_never_renew_login() {
         enum Reply {
             Echo,
             Silent,
             WrongId,
-            PrematureFinish,
+            PrematureReconfiguration,
         }
         for reply in [
             Reply::Echo,
             Reply::Silent,
             Reply::WrongId,
-            Reply::PrematureFinish,
+            Reply::PrematureReconfiguration,
         ] {
             let backend = TcpListener::bind("127.0.0.1:0").unwrap();
             let mut auth = fixture_auth(&backend);
@@ -1288,10 +1450,9 @@ mod tests {
                     );
                 });
                 let (lan, mut client) = connect(auth, None, Duration::from_millis(950));
-                let (id, raw) = client.recv().unwrap();
                 assert!(matches!(
-                    cfg::Clientbound::decode(id, &raw).unwrap(),
-                    cfg::Clientbound::ShowDialog(_)
+                    read_play(&mut client),
+                    play::Clientbound::ShowDialog(_)
                 ));
                 let mut pings = 0;
                 loop {
@@ -1302,31 +1463,31 @@ mod tests {
                         Err(e) if matches!(reply, Reply::Echo) && !e.is_timed_out() => break,
                         Err(e) => panic!("waiting for keep-alive or disconnect: {e}"),
                     };
-                    match cfg::Clientbound::decode(id, &raw).unwrap() {
-                        cfg::Clientbound::KeepAlive(ping) => {
+                    match play::Clientbound::decode(id, &raw).unwrap() {
+                        play::Clientbound::KeepAlive(ping) => {
                             pings += 1;
                             assert!(pings <= 4, "login deadline was renewed");
                             let packet = match reply {
-                                Reply::Echo => cfg::Serverbound::KeepAlive(ping),
+                                Reply::Echo => play::Serverbound::KeepAlive(ping),
                                 Reply::Silent => continue,
                                 Reply::WrongId => {
-                                    cfg::Serverbound::KeepAlive(cfg::KeepAlive { id: ping.id + 1 })
+                                    play::Serverbound::KeepAlive(cfg::KeepAlive { id: ping.id + 1 })
                                 }
-                                Reply::PrematureFinish => {
-                                    cfg::Serverbound::FinishConfiguration(Empty)
+                                Reply::PrematureReconfiguration => {
+                                    play::Serverbound::ConfigurationAcknowledged(Empty)
                                 }
                             };
                             client.send(&packet.encode()).unwrap();
                         }
-                        cfg::Clientbound::Disconnect(d) => {
+                        play::Clientbound::Disconnect(d) => {
                             let expected = match reply {
                                 Reply::Echo | Reply::Silent => TIMEOUT,
-                                Reply::WrongId | Reply::PrematureFinish => RETRY,
+                                Reply::WrongId | Reply::PrematureReconfiguration => RETRY,
                             };
                             assert_eq!(d.reason, expected.tag());
                             break;
                         }
-                        _ => panic!("unexpected configuration data before login"),
+                        _ => panic!("unexpected play data before login"),
                     }
                 }
                 match reply {
@@ -1392,29 +1553,14 @@ mod tests {
                 });
                 let (lan, mut client) = connect(auth, None, LOGIN_LIMIT);
                 for _ in 0..attempts {
-                    let (id, raw) = client.recv().unwrap();
                     assert!(matches!(
-                        cfg::Clientbound::decode(id, &raw).unwrap(),
-                        cfg::Clientbound::ShowDialog(_)
+                        read_play(&mut client),
+                        play::Clientbound::ShowDialog(_)
                     ));
-                    client
-                        .send(
-                            &cfg::Serverbound::CustomClickAction(cfg::CustomClickAction {
-                                id: SUBMIT.into(),
-                                payload: Some(Tag::compound([(
-                                    "password",
-                                    string("test-password"),
-                                )])),
-                            })
-                            .encode(),
-                        )
-                        .unwrap();
+                    submit(&mut client, "test-password");
                 }
-                let (id, raw) = client.recv().unwrap();
-                let cfg::Clientbound::Disconnect(disconnect) =
-                    cfg::Clientbound::decode(id, &raw).unwrap()
-                else {
-                    panic!("submission limit must end configuration");
+                let play::Clientbound::Disconnect(disconnect) = read_play(&mut client) else {
+                    panic!("submission limit must disconnect the waiting player");
                 };
                 assert_eq!(
                     disconnect.reason.get("translate"),
@@ -1478,10 +1624,9 @@ mod tests {
             });
             let (lan, mut client) = connect(auth, None, LOGIN_LIMIT);
             let read = |client: &mut Connection| loop {
-                let (id, raw) = client.recv().unwrap();
-                match cfg::Clientbound::decode(id, &raw).unwrap() {
-                    cfg::Clientbound::KeepAlive(ping) => client
-                        .send(&cfg::Serverbound::KeepAlive(ping).encode())
+                match read_play(client) {
+                    play::Clientbound::KeepAlive(ping) => client
+                        .send(&play::Serverbound::KeepAlive(ping).encode())
                         .unwrap(),
                     packet => break packet,
                 }
@@ -1516,10 +1661,13 @@ mod tests {
                     "pigeonauth.wrong_password",
                 ),
             ] {
-                let cfg::Clientbound::ShowDialog(p) = read(&mut client) else {
+                let play::Clientbound::ShowDialog(play::ShowDialog {
+                    dialog: play::DialogHolder::Direct(form),
+                }) = read(&mut client)
+                else {
                     panic!("expected a dialog before any world data")
                 };
-                let dialog = crate::dialog::Dialog::parse(&p.dialog).expect("valid client dialog");
+                let dialog = crate::dialog::Dialog::parse(&form).expect("valid client dialog");
                 assert_eq!(dialog.inputs.len(), 1);
                 assert!(!dialog.can_close_with_escape);
                 assert_eq!(
@@ -1527,12 +1675,11 @@ mod tests {
                     crate::dialog::AfterAction::WaitForResponse
                 );
                 assert_eq!(
-                    p.dialog.get("title").unwrap().get("translate"),
+                    form.get("title").unwrap().get("translate"),
                     Some(&string(expected_title))
                 );
                 assert_eq!(
-                    p.dialog
-                        .get("body")
+                    form.get("body")
                         .unwrap()
                         .get("contents")
                         .unwrap()
@@ -1547,32 +1694,33 @@ mod tests {
                 ) {
                     // The player pauses to enter a password. The ping is
                     // neither a login attempt nor a deferred mod packet.
-                    let (id, raw) = client.recv().unwrap();
-                    let cfg::Clientbound::KeepAlive(ping) =
-                        cfg::Clientbound::decode(id, &raw).unwrap()
-                    else {
+                    let play::Clientbound::KeepAlive(ping) = read_play(&mut client) else {
                         panic!("expected a keep-alive while waiting for input")
                     };
                     client
-                        .send(&cfg::Serverbound::KeepAlive(ping).encode())
+                        .send(&play::Serverbound::KeepAlive(ping).encode())
                         .unwrap();
                 }
-                client
-                    .send(
-                        &cfg::Serverbound::CustomClickAction(cfg::CustomClickAction {
-                            id: SUBMIT.into(),
-                            payload: Some(Tag::compound([("password", string(password))])),
-                        })
-                        .encode(),
-                    )
-                    .unwrap();
+                submit(&mut client, password);
             }
             assert!(matches!(
                 read(&mut client),
-                cfg::Clientbound::ClearDialog(_)
+                play::Clientbound::ClearDialog(_)
             ));
+            assert!(matches!(
+                read(&mut client),
+                play::Clientbound::StartConfiguration(_)
+            ));
+            assert_eq!(lan.shared.online(), 0);
+            assert!(lan.poll().is_empty());
+            client
+                .send(&play::Serverbound::ConfigurationAcknowledged(Empty).encode())
+                .unwrap();
             loop {
-                match read(&mut client) {
+                match read_configuration(&mut client) {
+                    cfg::Clientbound::KeepAlive(ping) => client
+                        .send(&cfg::Serverbound::KeepAlive(ping).encode())
+                        .unwrap(),
                     cfg::Clientbound::SelectKnownPacks(p) => client
                         .send(&cfg::Serverbound::SelectKnownPacks(p).encode())
                         .unwrap(),
@@ -1584,6 +1732,174 @@ mod tests {
                     }
                     _ => {}
                 }
+            }
+            assert_eq!(lan.shared.online(), 1);
+        });
+    }
+    /// Exercise both configuration passes over the actual Horizon client
+    /// transport, including its one-time brand and information packets.
+    #[test]
+    #[ignore = "daily"]
+    fn a_client_with_prepared_registries_leaves_the_login_scene_before_joining() {
+        use crate::{
+            lan::NetEvent,
+            net::{Event, Session},
+        };
+        use horizon_world::{loot::PackOverlay, native_load_context::DataLoadOrigin};
+        use play::{Clientbound as C, Serverbound as S};
+
+        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.local/horizon-client")
+                    .join(horizon_core::VANILLA_VERSION)
+            });
+        let overlay = &PackOverlay::NONE;
+        let defaults = horizon_world::item_defaults::read(&root).unwrap();
+        let sources = crate::test_resources::server_sources(&root, overlay);
+        let sync = SyncData::load(&root, overlay, &defaults, &sources).unwrap();
+        let blindness = sync
+            .id("minecraft:mob_effect", "minecraft:blindness")
+            .unwrap();
+        let data = crate::test_resources::item_data(&root, DataLoadOrigin::ClientPreload).unwrap();
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut auth = fixture_auth(&backend);
+        auth.host = "127.0.0.1".into();
+        let mut lan = Lan::start_with(
+            Arc::new(sync),
+            NetConfig {
+                online: Some(Arc::new(OnlineMode::generate(false).unwrap())),
+                pigeon_auth: Some(Arc::new(auth)),
+                listen: false,
+                ..NetConfig::loopback(0, "Private".into(), 8)
+            },
+        )
+        .unwrap();
+        let listener = Lan::bind(Some(std::net::Ipv4Addr::LOCALHOST.into()), 0).unwrap();
+        let address = listener.local_addr().unwrap();
+        lan.listen_on(listener, false).unwrap();
+        std::thread::scope(|scope| {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            scope.spawn(move || {
+                backend.set_nonblocking(true).unwrap();
+                for action in ["begin", "register", "verify"] {
+                    let (mut stream, request) = service_request(&backend, deadline);
+                    assert_eq!(request["action"], action);
+                    let status = match action {
+                        "begin" => "register",
+                        "register" => "login",
+                        _ => "ready",
+                    };
+                    service_reply(
+                        &mut stream,
+                        serde_json::json!({"status":status, "uuid":request["uuid"]}),
+                    );
+                }
+            });
+            let client = Session::connect(
+                &address.to_string(),
+                "MockPlayer",
+                None,
+                cfg::ClientInformation::new(7),
+                Default::default(),
+                data,
+            );
+            let mut forms = Vec::new();
+            let mut blinded = false;
+            let mut reconfiguring = false;
+            let mut reconfigured = false;
+            let mut admitted = None;
+            let mut empty = false;
+            let mut loaded = false;
+            while !reconfigured || admitted.is_none() {
+                assert!(
+                    Instant::now() < deadline,
+                    "client stalled, forms={forms:?}, loaded={loaded}, reconfiguring={reconfiguring}"
+                );
+                for receipt in client.poll() {
+                    let (event, _credit) = receipt.into_parts();
+                    match event {
+                        Event::Packet(packet) => match *packet {
+                            C::Login(login) => assert_eq!(login.levels, ["pigeonauth:waiting"]),
+                            C::ContainerSetContent(content) => {
+                                assert_eq!(content.items.len(), 46);
+                                empty = content.items.iter().all(Option::is_none)
+                                    && content.carried.is_none();
+                            }
+                            C::UpdateMobEffect(effect) => {
+                                assert_eq!((effect.effect, effect.duration), (blindness, -1));
+                                blinded = true;
+                            }
+                            C::PlayerPosition(p) => {
+                                let [x, y, z] = p.position;
+                                client.send(S::AcceptTeleportation(play::AcceptTeleportation {
+                                    id: p.teleport,
+                                    x,
+                                    y,
+                                    z,
+                                    yaw: p.yaw,
+                                    pitch: p.pitch,
+                                }));
+                            }
+                            C::GameEvent(p) if p.event == 13 => {
+                                assert!(empty && blinded);
+                                loaded = true;
+                                client.send(S::PlayerLoaded(Empty));
+                            }
+                            C::ShowDialog(play::ShowDialog {
+                                dialog: play::DialogHolder::Direct(tag),
+                            }) => {
+                                assert!(loaded && empty && blinded);
+                                assert_eq!(lan.shared.online(), 0);
+                                assert!(lan.poll().is_empty());
+                                let title = tag.get("title").unwrap().get("translate").unwrap();
+                                forms.push(title.clone());
+                                // The client only sends changes, including while it
+                                // is in the private scene. The latest setting wins.
+                                client.send(S::ClientInformation(cfg::ClientInformation::new(
+                                    if forms.len() == 1 { 5 } else { 9 },
+                                )));
+                                client.send_custom_click(
+                                    SUBMIT,
+                                    Some(Tag::compound([("password", string("fixture-only"))])),
+                                );
+                            }
+                            C::LevelChunkWithLight(_) => panic!("terrain before login"),
+                            _ => {}
+                        },
+                        Event::Reconfiguring => {
+                            assert_eq!(
+                                forms,
+                                [string("pigeonauth.register"), string("pigeonauth.login")]
+                            );
+                            reconfiguring = true;
+                        }
+                        Event::Reconfigured(_, registries) => {
+                            assert!(reconfiguring);
+                            assert!(
+                                registries
+                                    .registries
+                                    .contains_key("minecraft:dimension_type")
+                            );
+                            reconfigured = true;
+                        }
+                        Event::Disconnected { reason, .. } | Event::DecodeError(reason) => {
+                            panic!("{reason}")
+                        }
+                        _ => {}
+                    }
+                }
+                for receipt in lan.poll() {
+                    if let NetEvent::Joined(player) = receipt.into_parts().0 {
+                        assert_eq!(forms.len(), 2);
+                        assert_eq!(player.brand, "horizon");
+                        assert_eq!(player.name, "MockPlayer");
+                        assert_eq!(player.info.view_distance, 9);
+                        assert!(admitted.replace(player).is_none());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
             assert_eq!(lan.shared.online(), 1);
         });
