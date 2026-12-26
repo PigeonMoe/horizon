@@ -365,8 +365,16 @@ fn a_dead_players_held_cursor_and_grid_stay_in_custody_while_the_rest_drops() {
             assert!(game.ui.rules.set("keep_inventory", Value::Bool(keep)));
             let cursor = held("minecraft:diamond", 2);
             let grid_held = held("minecraft:oak_planks", 1);
+            // The test issues ledger commands directly, between server ticks.
+            // Apply the resulting holds to the hub before simulating death.
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.drain_provenance_alerts();
+            {
+                let standing = hub.provenance_host().unwrap();
+                assert!(standing.holds(&cursor) && standing.holds(&grid_held));
+            }
             let (cursor_id, grid_id) = (cursor.stack_id.raw(), grid_held.stack_id.raw());
-            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+            hub.guests.update(0, |g| {
                 g.position = AT;
                 g.inventory.fill(None);
                 g.inventory[0] = Some(stack("stone", 5));
@@ -436,30 +444,23 @@ fn a_dead_players_held_cursor_and_grid_stay_in_custody_while_the_rest_drops() {
 #[test]
 #[ignore = "daily"]
 fn a_creeper_blast_kills_a_guest_and_drops_its_inventory_where_it_stood() {
-    with_game(|game| {
-        world(game);
-        assert!(game.run_command("difficulty normal"));
-        for keep in [false, true] {
+    // Each blast needs an intact floor and a fresh player body.
+    for keep in [false, true] {
+        with_game(|game| {
+            world(game);
+            assert!(game.run_command("difficulty normal"));
             assert!(game.ui.rules.set("keep_inventory", Value::Bool(keep)));
-            game.dropped.clear();
             game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-                g.dead = false;
                 // Wounded, so the adjacent blast kills it whatever its
                 // exposure and the difficulty scaling leave of the damage.
-                // The blast hurts the body, not the guest record: a second
-                // rule value reuses the body the first death left dead at
-                // zero, and the blast would be refused.
                 g.health = 10.0;
                 if let Some(body) = g.motion.as_mut() {
-                    body.health.dead = false;
                     let _ = body.set_health(10.0, false);
                 }
-                g.position = AT;
                 g.inventory[0] = Some(stack("diamond", 10));
                 g.inventory[1] = Some(stack("oak_log", 32));
                 g.offhand = Some(stack("iron_sword", 1));
             });
-            assert!(game.run_command("fill 0 80 0 15 80 15 stone"));
             let since = game.dropped.len();
             assert!(game.run_command("summon minecraft:creeper 5.0 81 4.5 {Fuse:1s,ignited:1b}"));
             // The ignited fuse runs out in the creature ticks and the blast
@@ -506,6 +507,6 @@ fn a_creeper_blast_kills_a_guest_and_drops_its_inventory_where_it_stood() {
             } else {
                 assert_eq!(on_ground, carried, "{case}");
             }
-        }
-    });
+        });
+    }
 }
