@@ -7,6 +7,7 @@ horizon-world level::growth_tests::growth_waterlogging_preserves_chest_contents_
 horizon-world level::growth_tests::natural_structure_filters_the_final_trunk_without_interrupting_the_rest_of_the_tree lib daily resources
 horizon-world level::tests::a_guarded_dripstone_destination_stays_empty_while_other_tips_grow lib daily resources
 horizon-world level::tests::a_guarded_ordinary_piston_refuses_its_empty_retraction lib daily resources
+horizon-world level::tests::a_guarded_sticky_piston_refuses_its_empty_retraction lib daily resources
 horizon-world level::tests::bamboo_does_not_rewrite_adjacent_leaves_if_the_top_cannot_spread lib daily resources
 horizon-world level::tests::concrete_formation_is_checked_for_placement_neighbor_updates_and_landings lib daily resources
 horizon-world level::tests::copper_weathering_checks_the_proposed_state_after_both_random_rolls lib daily resources

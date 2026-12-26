@@ -1,2 +1,3 @@
-# #20669: /spreadplayers respectTeams reads a guest's team, with the prepared 26.3 data.
+# /spreadplayers guest teams and region event destinations with prepared resources.
+horizon-client game::commands::spreadplayers_teams_tests::a_region_worker_offers_the_spread_destination_to_mods_before_transfer lib daily resources
 horizon-client game::commands::spreadplayers_teams_tests::respect_teams_spreads_a_guest_with_its_team lib daily resources

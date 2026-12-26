@@ -71,7 +71,7 @@ fn said(game: &mut Game<'_>, command: &str) -> Vec<String> {
 
 /// A second placed guest (conn 7, "Second") on the host of `game()`, and what
 /// it is sent.
-fn second_guest(game: &mut Game<'_>) -> mpsc::Receiver<horizon_client::lan::Out> {
+pub(super) fn second_guest(game: &mut Game<'_>) -> mpsc::Receiver<horizon_client::lan::Out> {
     let (tx, rx) = mpsc::channel();
     let mut guest = Guest::new(
         Joined {

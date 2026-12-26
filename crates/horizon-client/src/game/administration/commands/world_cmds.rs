@@ -2656,6 +2656,9 @@ impl Game<'_> {
             ));
         }
         // setPlayerPositions.
+        // A region worker keeps its local world in place during `execute in`.
+        // Offer mods the same destination dimension as the transfer.
+        let destination = self.source_level();
         let mut total = 0.0;
         let mut index = 0;
         let mut team_points: Vec<(Option<String>, usize)> = Vec::new();
@@ -2691,7 +2694,7 @@ impl Game<'_> {
                     _ => None,
                 };
                 self.native_spread_players_teleport(
-                    self.dim.id(),
+                    destination.id(),
                     entity as u32,
                     uuid,
                     from,
@@ -2703,14 +2706,7 @@ impl Game<'_> {
                 }
             }
             if !skip
-                && !self.teleport_across(
-                    t,
-                    self.source_level(),
-                    to,
-                    None,
-                    false,
-                    TeleportMotion::Stop,
-                )?
+                && !self.teleport_across(t, destination, to, None, false, TeleportMotion::Stop)?
             {
                 // SpreadPlayersCommand passes resetCamera=true.
                 self.teleport_to(t, to, None, false, true);

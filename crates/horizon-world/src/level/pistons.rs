@@ -937,8 +937,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             self.game_event_state(pos, "minecraft:block_activate", extended_state);
         } else if a == 1 || a == 2 {
             self.moving_piston_final_tick(rel(pos, direction));
-            if !sticky
-                && !self.level.is_client_side()
+            // An empty sticky pull can be vetoed just like an ordinary
+            // retraction. Ask before replacing the base or notifying neighbors.
+            // A pull with a payload still checks the resolved blocks below.
+            if !self.level.is_client_side()
+                && (!sticky || (a == 1 && b.is_air(self.state(rel_n(pos, direction, 2)))))
                 && !self
                     .level
                     .allow_piston_move(pos, direction.opposite(), false, &[], &[])
@@ -994,19 +997,6 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         )
                         || (b.piston_reaction(moving_state) != PushReaction::PushPull && !is_piston)
                     {
-                        if a == 1
-                            && b.is_air(moving_state)
-                            && !self.level.is_client_side()
-                            && !self.level.allow_piston_move(
-                                pos,
-                                direction.opposite(),
-                                false,
-                                &[],
-                                &[],
-                            )
-                        {
-                            return false;
-                        }
                         self.remove_block(rel(pos, direction), false);
                     } else {
                         refused = self

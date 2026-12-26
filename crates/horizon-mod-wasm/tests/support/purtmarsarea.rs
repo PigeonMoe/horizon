@@ -442,9 +442,9 @@ impl AreaHost {
     }
 }
 
-// The shared and level permission imports first ship with .36. Keep the
-// original checks usable with older packaged guests on the same engine.
-fn supports_permission_reads() -> bool {
+// Keep older packages testable on the same engine. Unversioned development
+// builds exercise all the current checks.
+fn package_revision() -> u32 {
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_SLIMEFUN_TEST_ROOT").unwrap());
     let path = root
         .join(horizon_mod_package::mod_list::DIR)
@@ -456,12 +456,13 @@ fn supports_permission_reads() -> bool {
     version
         .strip_prefix("2.1.1-horizon.")
         .and_then(|n| n.parse::<u32>().ok())
-        .is_none_or(|n| n >= 36)
+        .unwrap_or(u32::MAX)
 }
 
 pub(super) fn check() {
     let mut host = AreaHost::default();
-    let permission_reads = supports_permission_reads();
+    let revision = package_revision();
+    let permission_reads = revision >= 36;
     // Block state arguments sent back by a guest are validated against the
     // installed registry. Only one state per test block is needed.
     mod_api::__private::resolve_block_keys(
@@ -552,6 +553,31 @@ pub(super) fn check() {
     assert_eq!(host.ride_into_claim(), (true, true));
 
     println!("PurtmarsArea PASSED manual drop boundary and bypass checks");
+
+    if revision >= 37 {
+        for (bypass, dimension, denied) in [
+            (false, "minecraft:overworld", true),
+            (false, "minecraft:the_nether", false),
+            (true, "minecraft:overworld", false),
+            (false, "minecraft:overworld", true),
+        ] {
+            host.bypass = bypass;
+            let mut cancel = false;
+            let mut landing = [-7.5, 64.0, 0.0];
+            mod_api::dispatch_spread_players_teleport(
+                &mut host,
+                dimension,
+                3,
+                Some(PLAYER),
+                [0.0, 64.0, 0.0],
+                &mut landing,
+                &mut cancel,
+            );
+            assert_eq!(cancel, denied, "{dimension}, bypass={bypass}");
+            assert_eq!(landing, [-7.5, 64.0, 0.0]);
+        }
+        println!("PurtmarsArea passed spreadplayers dimension, boundary and bypass checks");
+    }
 
     if permission_reads {
         host.shared_permissions();

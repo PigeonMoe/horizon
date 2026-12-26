@@ -2498,12 +2498,6 @@ impl Game<'_> {
                     self.dispense_default_in_level(key, facing, stack)
                 }
             }
-        } else if self
-            .lan
-            .as_ref()
-            .is_some_and(|host| host.hub.provenance_on())
-        {
-            self.dispense_item_from(key, facing, stack, Some(slot as u16))?
         } else {
             if self.native_authoritative()
                 && mod_api::__private::listened(mod_api::HookId::DispenserSelected)
@@ -2524,7 +2518,11 @@ impl Game<'_> {
                 if cancel
                     || self.world.block(pos.x, pos.y, pos.z) != state
                     || self.world.block_entities.generation(&key) != generation
-                    || self.containers().get(&view, slot) != Some(&stack)
+                    // Stack equality ignores the provenance ID. A listener can
+                    // replace the selected stack with an otherwise identical one.
+                    || self.containers().get(&view, slot).is_none_or(|current| {
+                        current != &stack || !current.stack_id.same_id(stack.stack_id)
+                    })
                 {
                     return Ok(());
                 }
@@ -2532,7 +2530,11 @@ impl Game<'_> {
             if !self.block_dispense_allowed(pos, target, &stack.item) {
                 return Ok(());
             }
-            self.dispense_item(key, facing, stack)?
+            if self.provenance_on() {
+                self.dispense_item_from(key, facing, stack, Some(slot as u16))?
+            } else {
+                self.dispense_item(key, facing, stack)?
+            }
         };
         if let Some(entry) = self.slot_mut_at(&view, slot) {
             *entry = remaining;
@@ -4091,6 +4093,139 @@ mod dispenser_selection_tests {
                 );
                 assert_eq!(game.dropped.len(), 2);
                 assert_eq!(game.containers().get(&view, SLOT).unwrap().count, 2);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn tracked_dispenser_checks_both_vetoes_before_placing_the_selected_shulker() {
+        use horizon_core::{
+            position::BlockPos,
+            provenance::{BLOCK_SELF_SLOT, Loaded, Location, Pass, StackId},
+        };
+        use mod_api::{
+            BlockDispensePreEvent, DispenserSelectedEvent, Flow, Hooks, Host, ModEntry, ServerHost,
+        };
+        use std::sync::{Arc, Mutex};
+
+        const SLOT: usize = 7;
+        const SOURCE: [i32; 3] = [8, 64, 8];
+        const TARGET: [i32; 3] = [9, 64, 8];
+
+        #[derive(Default)]
+        struct Policy {
+            veto: Option<&'static str>,
+            calls: Vec<&'static str>,
+        }
+        struct Guard(Arc<Mutex<Policy>>);
+        impl Guard {
+            fn check(&self, stage: &'static str) -> Flow {
+                let mut policy = self.0.lock().unwrap();
+                policy.calls.push(stage);
+                if policy.veto == Some(stage) {
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                }
+            }
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for Guard {
+            fn dispenser_selected(
+                &self,
+                host: &mut dyn ServerHost,
+                event: &mut DispenserSelectedEvent<'_>,
+            ) -> Flow {
+                assert_eq!(
+                    (event.pos, event.target, event.slot),
+                    (SOURCE, TARGET, SLOT as u32)
+                );
+                assert_eq!(event.stack.item().id(host), "minecraft:shulker_box");
+                self.check("selected")
+            }
+
+            fn block_dispense_pre(
+                &self,
+                _: &dyn Host,
+                event: &mut BlockDispensePreEvent<'_>,
+            ) -> Flow {
+                assert_eq!((event.pos, event.target), (SOURCE, TARGET));
+                self.check("ordinary")
+            }
+        }
+
+        let policy = Arc::new(Mutex::new(Policy::default()));
+        let guard = ModEntry::new("tracked-dispenser", Box::new(Guard(policy.clone())));
+        mod_platform::testing::with_mods(vec![guard].into(), || {
+            with_guests(|game| {
+                game.options.dedicated = Some(Vec::new());
+                game.build_registries();
+                game.set_allow_commands(true);
+                let dir = tempfile::tempdir().unwrap();
+                let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                    "[antidupe]\nenabled=true\ntrack='all'\nlog=''",
+                    dir.path(),
+                ) else {
+                    panic!("ledger did not open");
+                };
+                game.lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .set_provenance(Some(sink.clone()));
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+                let base = BlockPos::new(8, 64, 8);
+                game.block_ticks.add_empty_chunk(base.chunk()).unwrap();
+                assert!(game.run_command("setblock 9 63 8 stone"));
+                assert!(game.run_command("setblock 8 64 8 dispenser[facing=east]"));
+                let state = game.world.block(8, 64, 8);
+                let key = (8, 64, 8);
+                let mut stack = ItemStack::new("minecraft:shulker_box", 1);
+                let id = StackId::from_raw(sink.reserve(1).start);
+                stack.stack_id = id;
+                game.world.block_entities.get_mut(&key).unwrap().slots_mut()[SLOT] =
+                    Some(stack.clone());
+                let census = game.collect_chunk_provenance([(0, 0)]).unwrap();
+                game.publish_provenance_census(Pass::Load, &census);
+                let dim = horizon_client::lan::provenance::dimension_id(game.dim.id());
+                let source = Location::Block {
+                    dim,
+                    pos: SOURCE,
+                    slot: SLOT as u16,
+                };
+                let target = Location::Block {
+                    dim,
+                    pos: TARGET,
+                    slot: BLOCK_SELF_SLOT,
+                };
+
+                for (stage, expected) in [
+                    ("selected", &["selected"][..]),
+                    ("ordinary", &["selected", "ordinary"][..]),
+                ] {
+                    policy.lock().unwrap().veto = Some(stage);
+                    game.dispense_from(base, state).unwrap();
+                    assert_eq!(std::mem::take(&mut policy.lock().unwrap().calls), expected);
+                    let kept = game.world.block_entities[&key].slots()[SLOT]
+                        .as_ref()
+                        .unwrap();
+                    assert_eq!(kept, &stack);
+                    assert!(kept.stack_id.same_id(id));
+                    assert!(sink.live_at(id, source));
+                    assert_eq!(game.world.block(9, 64, 8), game.world.air);
+                    assert!(game.dropped.is_empty());
+                }
+
+                policy.lock().unwrap().veto = None;
+                game.dispense_from(base, state).unwrap();
+                assert_eq!(policy.lock().unwrap().calls, ["selected", "ordinary"]);
+                assert!(game.world.block_entities[&key].slots()[SLOT].is_none());
+                assert!(game.world.block_stack_id((9, 64, 8)).same_id(id));
+                assert!(!sink.live_at(id, source));
+                assert!(sink.live_at(id, target));
             });
         });
     }

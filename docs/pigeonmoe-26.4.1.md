@@ -8,7 +8,7 @@ PigeonMoe 的 `Horizon` 分支基于 [Horizon 26.4.1](https://github.com/horizon
 | --- | --- | --- | --- |
 | Horizon | `50888ff47` | 使用本分支，须包含两个插件清单中的 SDK 提交 | 使用同一次构建的服务端程序和动态库 |
 | Slimefun | `76ae29ad8` | [`0.1.0-dev.84`](https://github.com/PigeonMoe/Slimefun/tree/codex/horizon-26.4.1/horizon) | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
-| PurtmarsArea | `7bd2be0` | [`2.1.1-horizon.36`](https://github.com/PigeonMoe/PurtmarsArea/releases/tag/v2.1.1-horizon.36) | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
+| PurtmarsArea | `7bd2be0` | [`2.1.1-horizon.37`](https://github.com/PigeonMoe/PurtmarsArea/releases/tag/v2.1.1-horizon.37) | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
 
 [PigeonAuth 与面板 HTTPS](pigeonauth.md) 已接入服务端。认证进程采用 `PigeonMoe/PigeonAuth` 的 `5147389`（0.1.5），独立保存账号。HTTPS 由同机反向代理终止，面板只监听回环地址。未配置时沿用普通正版入口和私有面板。下文的两个游戏插件均不负责登录鉴权。
 
@@ -47,6 +47,14 @@ Slimefun dev.82 需要引擎提供单格占用查询与跨服档案读写接口�
 服务端在分发背包、容器、工作台和交易等菜单操作前调用新事件。插件可在拖拽的每一步、原版配方放置和 Horizon 配方转移前拒绝操作。拒绝时清空未完成的拖拽，向客户端重发菜单和手持堆叠。关闭窗口和只读配方检查不受影响。
 
 ### 领地保护与只读权限
+
+使用 PurtmarsArea `.37` 和 Slimefun dev.84 时，升级引擎和配套动态库后再启用插件。领地插件在启动远古祭坛前检查八个基座的容器权限，也会检查盔甲锻造台的输入发射器和工业矿机的燃料箱。
+
+本次引擎更新修复三种领地事件的处理方式。
+
+- 黏性活塞正常收回且前方为空时，在更换底座和通知邻居之前检查领地权限。拒绝时保留伸展的底座和活塞头。
+- 启用物品来源追踪后，发射器仍会依次触发槽位选择与发射检查。拒绝时物品和来源编号留在原槽，正常发射时保留来源槽号。
+- 区域线程执行 `execute in` 下的 `spreadplayers` 时，将命令选定的目标维度交给插件检查。领地插件按每名被传送玩家判断起点与终点的传送权限和落点的移动权限。
 
 PurtmarsArea 从 `.36` 起需要包含下列权限接口的引擎。升级前核对两个插件各自的 SDK 基准，同步更换引擎和配套动态库。旧版 `.35` 仍可在新引擎上加载。
 

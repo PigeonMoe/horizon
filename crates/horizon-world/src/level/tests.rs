@@ -2913,12 +2913,22 @@ fn refused_piston_move_leaves_the_piston_retracted() {
 #[test]
 #[ignore = "daily"]
 fn a_guarded_ordinary_piston_refuses_its_empty_retraction() {
+    guarded_empty_retraction("piston");
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_guarded_sticky_piston_refuses_its_empty_retraction() {
+    guarded_empty_retraction("sticky_piston");
+}
+
+fn guarded_empty_retraction(kind: &str) {
     let mut w = world!();
     w.floor(0, 10, "stone");
     let base = BlockPos::new(0, 1, 0);
     let head = BlockPos::new(1, 1, 0);
     let power = BlockPos::new(-1, 1, 0);
-    let piston = w.id("piston", &[("facing", "east")]);
+    let piston = w.id(kind, &[("facing", "east")]);
     let block = w.id("redstone_block", &[]);
     let air = w.b().air();
     w.set(base, piston);
