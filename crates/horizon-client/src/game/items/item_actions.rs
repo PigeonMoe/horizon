@@ -104,12 +104,9 @@ impl Game<'_> {
                 None => (None, None),
             },
         };
-        // The mod hooks hear no natural fence knot (#13036): its click
-        // keeps the knot's own path below.
         if let Some(id) = named
-            && let Some(entity) = self
-                .level_entity(id)
-                .filter(|t| !matches!(t, commands::Target::Knot(_)))
+            && let Some(entity) = self.level_entity(id)
+            && (target.is_some() || !matches!(entity, commands::Target::Knot(_)))
         {
             // The point clicked, measured from the entity's position: a
             // guest's packet carries it, and the local player's is where the
@@ -156,6 +153,14 @@ impl Game<'_> {
                 )
             {
                 return Ok(self.interaction_consumed(answer));
+            }
+            // LeashFenceKnotEntity.interact. A hook may have removed the
+            // named knot. Never use a replacement at the old fence or fall
+            // through to an entity behind it.
+            if let commands::Target::Knot(knot) = entity {
+                return Ok(self
+                    .natural_knot(knot)
+                    .is_some_and(|fence| self.use_knot(fence, true)));
             }
         }
         // `AbstractNautilus.interact` keeps a clicked nautilus

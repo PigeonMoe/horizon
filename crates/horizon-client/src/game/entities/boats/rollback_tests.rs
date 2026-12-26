@@ -1165,6 +1165,7 @@ struct HullDestination {
 #[derive(Debug, PartialEq)]
 enum DriverPolicyEvent {
     Packet(Option<[f64; 3]>),
+    Committed([f64; 3], [f64; 3]),
     BoatTick,
     Rollback,
 }
@@ -1173,6 +1174,18 @@ struct PaperDriverBoundary(Arc<Mutex<Vec<DriverPolicyEvent>>>);
 
 #[mod_api::__subscriptions]
 impl Hooks for PaperDriverBoundary {
+    fn player_position_committed(
+        &self,
+        _: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerPositionCommittedEvent<'_>,
+    ) {
+        assert_eq!(event.player, FIRST);
+        self.0
+            .lock()
+            .unwrap()
+            .push(DriverPolicyEvent::Committed(event.from, event.to));
+    }
+
     fn ridden_vehicle_move_pre(
         &self,
         _: &dyn ServerHost,
@@ -1221,7 +1234,7 @@ impl Hooks for PaperDriverBoundary {
 #[ignore = "daily"]
 fn paper_driver_packets_defer_small_boat_moves_and_check_horses_within_a_claim() {
     run_on_guest_stack(|| {
-        for is_boat in [true, false] {
+        for (is_boat, leaving) in [(true, false), (false, false), (true, true), (false, true)] {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let mods = vec![ModEntry::new(
                 "paper-driver-boundary",
@@ -1230,10 +1243,13 @@ fn paper_driver_packets_defer_small_boat_moves_and_check_horses_within_a_claim()
             mod_platform::testing::with_mods(mods.into(), || {
                 with_guests(|game| {
                     launch(game);
-                    let (id, x, distance) = if is_boat {
-                        (BOAT, 7.984375, 0.03125)
+                    let id = if is_boat { BOAT } else { CAMEL };
+                    let (x, distance) = if leaving {
+                        (8.015625, -0.03125)
+                    } else if is_boat {
+                        (7.984375, 0.03125)
                     } else {
-                        (CAMEL, 8.5, 1.0)
+                        (8.5, 1.0)
                     };
                     let from = Vec3::new(x, START.y, START.z);
                     let to = [x + distance, START.y, START.z];
@@ -1279,6 +1295,30 @@ fn paper_driver_packets_defer_small_boat_moves_and_check_horses_within_a_claim()
                         },
                     );
 
+                    if leaving {
+                        assert_eq!(game.entity_position(vehicle), Some(to));
+                        assert_eq!(*seen.lock().unwrap(), [DriverPolicyEvent::Packet(None)]);
+                        // A turn at the same coordinates clears the threshold. Its
+                        // origin is the previous event, not the preceding packet.
+                        game.guest_move_vehicle(
+                            conn,
+                            &MoveVehicleRequest {
+                                position: to,
+                                yaw: 31.0,
+                                pitch: 0.0,
+                                on_ground: false,
+                            },
+                        );
+                        assert_eq!(
+                            *seen.lock().unwrap(),
+                            [
+                                DriverPolicyEvent::Packet(None),
+                                DriverPolicyEvent::Packet(Some(from.components())),
+                                DriverPolicyEvent::Committed(from.components(), to),
+                            ]
+                        );
+                        return;
+                    }
                     if is_boat {
                         assert_eq!(game.entity_position(vehicle), Some(to));
                         assert_eq!(*seen.lock().unwrap(), [DriverPolicyEvent::Packet(None)]);

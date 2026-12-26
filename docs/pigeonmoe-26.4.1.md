@@ -7,7 +7,7 @@ PigeonMoe 的 `Horizon` 分支基于 [Horizon 26.4.1](https://github.com/horizon
 | 项目 | 旧版对照 | 26.4.1 候选版 | 部署方式 |
 | --- | --- | --- | --- |
 | Horizon | `50888ff47` | 使用本分支，须包含两个插件清单中的 SDK 提交 | 使用同一次构建的服务端程序和动态库 |
-| Slimefun | `76ae29ad8` | [`0.1.0-dev.84`](https://github.com/PigeonMoe/Slimefun/tree/codex/horizon-26.4.1/horizon) | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
+| Slimefun | `76ae29ad8` | [`0.1.0-dev.85`](https://github.com/PigeonMoe/Slimefun/tree/codex/horizon-26.4.1/horizon) | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
 | PurtmarsArea | `7bd2be0` | [`2.1.1-horizon.37`](https://github.com/PigeonMoe/PurtmarsArea/releases/tag/v2.1.1-horizon.37) | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
 
 [PigeonAuth 与面板 HTTPS](pigeonauth.md) 已接入服务端。认证进程采用 `PigeonMoe/PigeonAuth` 的 `5147389`（0.1.5），独立保存账号。HTTPS 由同机反向代理终止，面板只监听回环地址。未配置时沿用普通正版入口和私有面板。下文的两个游戏插件均不负责登录鉴权。
@@ -61,6 +61,12 @@ PurtmarsArea 从 `.36` 起需要包含下列权限接口的引擎。升级前核
 - 持有只读游戏宿主的插件可调用 `permission_query_shared`，按 UUID 查询在线玩家或离线设备主。已有的 `permission_query_read` 保持原有签名。自定义策略需通过 `permission_handler_query_read` 回答查询。
 - 对只能访问局部世界的事件，在 `permission_gather_level_nodes` 中列出所需的已声明节点。通过 `permission_query_snapshot` 获取当次伤害、点火、施肥、物理触发或耕地践踏的责任人权限。只支持无额外上下文的查询。自定义策略在引擎借出世界前回答，当前操作结束后丢弃结果。内置策略直接使用当次操作的玩家等级。
 - 自定义处理器应保持只读查询轻量。一次方块更新可能激活多名玩家脚下的机关，因此需要为当前维度内参与模拟的玩家准备所选节点。不要把不使用的节点加入列表。查询失败、玩家不匹配或没有快照时，领地插件不给予绕过权限，照常检查领地主人、成员及公共规则。
+
+### 拴绳和骑乘保护
+
+本次调整在引擎侧生效，配合 PurtmarsArea `.37` 使用。右击已有拴绳结时，先检查绳结所在位置，再逐只检查被拴的实体。潜行转移拴绳时，未获准转移的实体保留原来的连接。
+
+驾驶载具时，玩家位置通知使用与移动检查相同的起点和终点。小幅移动会累计到触发移动事件，拒绝的移动不会提前发出进出领地通知。坐骑有多层乘客时，按座位顺序逐层检查每一支乘客。
 
 ## 迁入的服务端能力
 

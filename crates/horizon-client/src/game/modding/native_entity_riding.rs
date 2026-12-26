@@ -220,10 +220,14 @@ impl Game<'_> {
         false
     }
 
-    /// Use the server's seat order even for a hull borrowed by its tick.
-    pub(in crate::game) fn native_indirect_passenger_ids(&self, vehicle: u32) -> Vec<u32> {
+    /// Use the server's seat order even while the creature tick owns the mob list.
+    pub(in crate::game) fn native_indirect_passenger_ids(
+        &self,
+        vehicle: u32,
+        borrowed: &[Mob],
+    ) -> Vec<u32> {
         let children = |id| {
-            self.native_passenger_seats(id)
+            self.native_passenger_seats_with_mobs(id, borrowed)
                 .into_iter()
                 .rev()
                 .map(|(_, id, _)| id)
@@ -254,15 +258,31 @@ impl Game<'_> {
     /// marker stand). Loaded seats use their object id as boarding order, as
     /// in link_loaded_passenger. Keep retained seats for indirect traversal.
     fn native_passenger_seats(&self, vehicle: u32) -> Vec<(i64, u32, bool)> {
+        self.native_passenger_seats_with_mobs(vehicle, &[])
+    }
+
+    fn native_passenger_seats_with_mobs(
+        &self,
+        vehicle: u32,
+        borrowed: &[Mob],
+    ) -> Vec<(i64, u32, bool)> {
         let mut seats = self.seated_passengers(vehicle);
-        let Some(slots) = self.persist.passenger_slots.get(&vehicle) else {
-            return seats;
-        };
         let len = seats.len();
-        for slot in slots {
+        for mob in borrowed {
+            if !mob.removed && mob.extra.mount == Some(vehicle) {
+                seats.push((mob.extra.vehicle_order, mob.id, false));
+            }
+        }
+        for slot in self
+            .persist
+            .passenger_slots
+            .get(&vehicle)
+            .into_iter()
+            .flatten()
+        {
             if let super::persist::PassengerSlot::Live(id) = slot
                 && !seats.iter().any(|(_, rider, _)| rider == id)
-                && self.passenger_object_vehicle(*id) == Some(vehicle)
+                && self.passenger_object_vehicle_with_mobs(*id, borrowed) == Some(vehicle)
             {
                 seats.push((i64::from(*id), *id, false));
             }

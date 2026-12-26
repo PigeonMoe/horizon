@@ -860,7 +860,7 @@ impl Game<'_> {
                 return;
             }
         }
-        let driver_move = if self.ridden_move_listened() {
+        let driver_move = if self.ridden_move_listened() || self.player_position_listened() {
             self.lan.as_mut().unwrap().hub.guests.update(gi, |guest| {
                 guest.record_paper_move(
                     target.components(),
@@ -870,13 +870,8 @@ impl Game<'_> {
         } else {
             None
         };
-        if !self.ridden_vehicle_packet_allowed(
-            id,
-            old,
-            target,
-            player,
-            driver_move.map(|(from, _)| from),
-        ) {
+        let event_from = driver_move.map(|(from, _)| from);
+        if !self.ridden_vehicle_packet_allowed(id, old, target, player, event_from) {
             if let Some((from, rotation)) = driver_move {
                 self.lan.as_mut().unwrap().hub.guests.update(gi, |guest| {
                     guest.reset_paper_move_pose(from, rotation);
@@ -1005,7 +1000,7 @@ impl Game<'_> {
                 std::panic::resume_unwind(panic);
             }
             self.mobs[i] = m;
-            self.notify_vehicle_driver_move(conn, player, old, target);
+            self.notify_vehicle_driver_move(conn, player, event_from, target);
             // propagateFallToPassengers reaches the guests through `host`: it is out
             // of `self.lan` while their packet is handled.
             let falls: Vec<(u32, f64, f32)> = events
@@ -1111,17 +1106,24 @@ impl Game<'_> {
                 g.position = seat.components();
             });
         }
-        self.notify_vehicle_driver_move(conn, player, old, target);
+        self.notify_vehicle_driver_move(conn, player, event_from, target);
     }
 
-    fn notify_vehicle_driver_move(&mut self, conn: u32, player: u128, from: Vec3, to: Vec3) {
-        if from != to && self.player_position_listened() {
+    // A driver's PlayerMoveEvent and its notification have the same endpoints.
+    // Several small packets may qualify together, even on a final turn in place.
+    fn notify_vehicle_driver_move(
+        &mut self,
+        conn: u32,
+        player: u128,
+        event_from: Option<[f64; 3]>,
+        to: Vec3,
+    ) {
+        if let Some(from) = event_from
+            && from != to.components()
+            && self.player_position_listened()
+        {
             self.as_guest(conn, |game| {
-                game.notify_player_position(
-                    player,
-                    (game.dim, [from.x, from.y, from.z]),
-                    (game.dim, [to.x, to.y, to.z]),
-                );
+                game.notify_player_position(player, (game.dim, from), (game.dim, to.components()));
             });
         }
     }

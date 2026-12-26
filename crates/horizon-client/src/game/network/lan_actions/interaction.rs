@@ -1250,24 +1250,16 @@ impl Game<'_> {
         } else {
             return Err(ActionRefused::InvalidTarget);
         }
-        // LeashFenceKnotEntity.interact: a knot has no entity here, only its fence.
-        if let Some(knot) = self.knot_at_id(id) {
-            let used = self
-                .as_guest_at(gi, conn, |g| {
-                    let swings = g.swings_started;
-                    let consumed = g.with_hand(hand, |g| g.use_knot(knot, true));
-                    reset_use_attack_strength(&mut g.attack_ticks, swings, g.swings_started);
-                    (g.swings_started != swings, consumed)
-                })
-                .ok();
-            self.lan_swing_back(conn, used.map(|u| u.0));
-            return Ok(used.is_some_and(|u| u.1));
-        }
         let host = self.lan.as_ref().ok_or(ActionRefused::Stale)?;
         let before = host.hub.guests[gi].vehicle;
         // Packet interactions aim the server's ray at the clicked entity. A fake already
         // supplies its own viewpoint; its explicit target must not change that rotation.
-        if !host.hub.guests[gi].is_fake() && self.look_at_entity(gi, id, Some(location)).is_none() {
+        // A natural knot is addressed by id and has no aim target. It still
+        // gets the entity interaction hooks before any lead changes hands.
+        if !host.hub.guests[gi].is_fake()
+            && self.knot_at_id(id).is_none()
+            && self.look_at_entity(gi, id, Some(location)).is_none()
+        {
             return Ok(false);
         }
         let target = InteractTarget { id, location };

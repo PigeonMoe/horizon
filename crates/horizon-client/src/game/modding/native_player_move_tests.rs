@@ -237,9 +237,13 @@ fn a_veto_of_the_first_of_two_reports_in_one_tick_corrects_and_the_second_is_not
             );
             assert_eq!(
                 state(game),
-                ([0.0, 0.0], 0, true),
-                "corrected and not applied; the second report met the unconfirmed teleport"
+                ([20.0, 0.0], 0, true),
+                "a pending correction holds the position but still accepts the second turn"
             );
+            let g = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
+            assert_eq!(g.position, AT);
+            assert_eq!(g.awaiting_teleport.map(|(_, at)| at), Some(AT));
+            assert!(g.pending_move.is_none());
         });
     });
 }

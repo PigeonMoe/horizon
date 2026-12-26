@@ -900,6 +900,7 @@ impl Game<'_> {
                             vehicle.id,
                             vehicle.previous,
                             vehicle.position,
+                            &mobs,
                             |mut seat| {
                                 for _ in 0..=mobs.len()
                                     + self.persist.off_level.len()

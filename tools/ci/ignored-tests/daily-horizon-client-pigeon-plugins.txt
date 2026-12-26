@@ -20,6 +20,7 @@ horizon-client game::boats::rollback_tests::paper_driver_packets_defer_small_boa
 horizon-client game::creatures::block_change_tests::living_block_changes_keep_powder_snow_and_grass_when_denied lib daily resources
 horizon-client game::creatures::borrowed_tick::mounted_move_tests::a_denied_living_mount_crossing_preserves_momentum_and_seat lib daily resources
 horizon-client game::creatures::borrowed_tick::mounted_move_tests::a_living_mount_checks_a_player_riding_its_armor_stand_passenger lib daily resources
+horizon-client game::creatures::borrowed_tick::mounted_move_tests::a_living_mount_checks_the_passenger_tree_in_boarding_order lib daily resources
 horizon-client game::creatures::chorus_projectile_drop_tests::a_flaming_arrow_checks_ignition_with_its_resolved_player_owner lib daily resources
 horizon-client game::creatures::chorus_projectile_drop_tests::a_guarded_flaming_arrow_hit_keeps_the_tnt_and_still_sticks lib daily resources
 horizon-client game::creatures::chorus_projectile_drop_tests::a_guarded_projectile_keeps_the_flower_and_pot_while_other_impact_types_still_break lib daily resources
@@ -103,7 +104,9 @@ horizon-client game::native_hooks::on_block_placed_by_tests::placement_part_sees
 horizon-client game::native_hooks::on_mob_block_break::tests::direct_wither_block_break_respects_veto_and_chest_replacement lib daily resources
 horizon-client game::native_hooks::player_drop_pre::tests::cancelled_manual_drops_preserve_the_stack_and_resync_the_menu lib daily resources
 horizon-client game::native_hooks::player_drop_pre::tests::specialized_windows_check_drop_permission_before_a_slot_or_cursor_changes lib daily resources
+horizon-client game::native_hooks::player_leash_change_pre::tests::guest_knot_click_checks_the_fence_before_each_leashee lib daily resources
 horizon-client game::native_hooks::player_leash_change_pre::tests::knot_ties_and_cuts_respect_each_mob_and_boat_without_detaching_denied_leads lib daily resources
+horizon-client game::native_hooks::player_leash_change_pre::tests::sneaking_reties_only_the_mobs_the_player_may_transfer lib daily resources
 horizon-client game::native_is_piglin_currency_tests::piglin_mods_can_refuse_ground_items_and_replace_a_real_barter_throw lib daily resources
 horizon-client game::native_level_events::tests::native_and_wasm_break_effects_use_the_supplied_state_without_breaking_a_block lib daily resources
 horizon-client game::native_level_items::tests::natural_item_drop_uses_the_recipient_level_and_respects_transaction_close lib daily resources

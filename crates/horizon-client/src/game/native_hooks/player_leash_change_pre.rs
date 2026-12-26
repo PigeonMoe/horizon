@@ -104,6 +104,163 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn sneaking_reties_only_the_mobs_the_player_may_transfer() {
+        crate::entry::install_client_hooks();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let guard = ModEntry::new("protect_east", Box::new(ProtectEast(seen.clone())));
+        mod_platform::testing::with_mods(vec![guard].into(), || {
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                game.build_registries();
+                crate::game::native_player_death::tests::add_guest(game);
+                game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+                    guest.loaded = true;
+                    guest.position = [0.5, 70.0, 3.5];
+                    guest.sneaking = true;
+                });
+                for x in [0.5, 1.5, 2.5] {
+                    game.summon_with_nbt("minecraft:pig", [x, 70.25, 1.5], "{}")
+                        .unwrap();
+                }
+                let target = game.mobs[0].id;
+                let west = game.mobs[1].id;
+                let east = game.mobs[2].id;
+                for mob in [west, east] {
+                    assert!(game.set_leash(Target::Mob(mob), Holder::Player, Some(uuid_ints(123))));
+                }
+                assert_eq!(
+                    game.guest_interact(1, 0, target as i32, Hand::Main, [0.0; 3]),
+                    Ok(true)
+                );
+                assert_eq!(game.mobs[0].extra.leash, None);
+                assert_eq!(game.mobs[1].extra.leash, Some(Holder::Mob(target)));
+                assert_eq!(game.mobs[2].extra.leash, Some(Holder::Player));
+                assert_eq!(game.mobs[2].extra.leash_player, Some(uuid_ints(123)));
+                assert_eq!(
+                    *seen.lock().unwrap(),
+                    [
+                        (123, west, game.dim.id().into(), [1.5, 70.25, 1.5], true),
+                        (123, east, game.dim.id().into(), [2.5, 70.25, 1.5], true),
+                    ]
+                );
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn guest_knot_click_checks_the_fence_before_each_leashee() {
+        const FENCE: [i32; 3] = [0, 70, 1];
+        const HIT: [f64; 3] = [0.125, 0.25, 0.0];
+
+        #[derive(Debug, PartialEq)]
+        enum Click {
+            At(Option<String>),
+            General(Hand),
+            Transfer(u32),
+        }
+
+        struct ProtectKnot(Arc<Mutex<Vec<Click>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for ProtectKnot {
+            fn entity_interact_specific(
+                &self,
+                host: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::EntityInteractSpecificEvent<'_>,
+            ) -> Flow {
+                assert_eq!(event.kind, "minecraft:leash_knot");
+                assert_eq!(event.location, HIT);
+                assert_eq!(host.players().acting_player().unwrap().uuid(), 123);
+                let knot = host.entity(event.entity as u32).unwrap();
+                assert_eq!(knot.block_position(host), Some(FENCE));
+                let held = event.stack.map(|stack| stack.item().id(host));
+                let snip = held.as_deref() == Some("minecraft:shears");
+                self.0.lock().unwrap().push(Click::At(held));
+                if snip { Flow::Cancel } else { Flow::Continue }
+            }
+
+            fn entity_interact(
+                &self,
+                _: mod_api::HostSide<'_>,
+                event: &mut mod_api::EntityInteractEvent<'_>,
+            ) -> Option<mod_api::InteractionResult> {
+                assert_eq!(event.kind, "minecraft:leash_knot");
+                self.0.lock().unwrap().push(Click::General(event.hand));
+                (event.hand == Hand::Off).then_some(mod_api::InteractionResult::Fail)
+            }
+
+            fn player_leash_change_pre(
+                &self,
+                _: &dyn Host,
+                event: &mut PlayerLeashChangePreEvent<'_>,
+            ) -> Flow {
+                assert_eq!(event.player, 123);
+                assert!(event.attach);
+                self.0.lock().unwrap().push(Click::Transfer(event.entity));
+                if event.position[0] >= 2.0 {
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                }
+            }
+        }
+
+        crate::entry::install_client_hooks();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let guard = ModEntry::new("guard_knot", Box::new(ProtectKnot(seen.clone())));
+        mod_platform::testing::with_mods(vec![guard].into(), || {
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                game.build_registries();
+                crate::game::native_player_death::tests::add_guest(game);
+                let shears = ItemStack::new("minecraft:shears", 1);
+                game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+                    guest.loaded = true;
+                    guest.position = [1.5, 70.0, 1.5];
+                    guest.inventory[0] = Some(shears.clone());
+                    guest.offhand = Some(ItemStack::new("minecraft:lead", 1));
+                });
+                for x in [1.5, 2.5] {
+                    game.summon_with_nbt("minecraft:pig", [x, 70.25, 1.5], "{}")
+                        .unwrap();
+                }
+                let west = game.mobs[0].id;
+                let east = game.mobs[1].id;
+                for mob in [west, east] {
+                    assert!(game.set_leash(Target::Mob(mob), Holder::Knot(FENCE), None));
+                }
+                game.tie_knot(FENCE);
+                let knot = game.knot_ids[&FENCE] as i32;
+
+                // A specific claim and a general rejection both stop before
+                // the per-entity changes, with the packet's actual hand.
+                assert_eq!(game.guest_interact(1, 0, knot, Hand::Main, HIT), Ok(true));
+                assert_eq!(game.guest_interact(1, 0, knot, Hand::Off, HIT), Ok(false));
+                assert_eq!(game.mobs[0].extra.leash, Some(Holder::Knot(FENCE)));
+                assert_eq!(game.mobs[1].extra.leash, Some(Holder::Knot(FENCE)));
+                game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+                    assert_eq!(guest.inventory[0].take(), Some(shears));
+                });
+                assert_eq!(game.guest_interact(1, 0, knot, Hand::Main, HIT), Ok(true));
+                assert_eq!(game.mobs[0].extra.leash, Some(Holder::Player));
+                assert_eq!(game.mobs[1].extra.leash, Some(Holder::Knot(FENCE)));
+                assert_eq!(game.knot_ids[&FENCE] as i32, knot);
+                assert_eq!(
+                    *seen.lock().unwrap(),
+                    [
+                        Click::At(Some("minecraft:shears".into())),
+                        Click::At(Some("minecraft:lead".into())),
+                        Click::General(Hand::Off),
+                        Click::At(None),
+                        Click::General(Hand::Main),
+                        Click::Transfer(west),
+                        Click::Transfer(east),
+                    ]
+                );
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn knot_ties_and_cuts_respect_each_mob_and_boat_without_detaching_denied_leads() {
         crate::entry::install_client_hooks();
         let seen = Arc::new(Mutex::new(Vec::new()));

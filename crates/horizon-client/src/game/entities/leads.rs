@@ -583,7 +583,10 @@ impl Game<'_> {
     ) -> bool {
         let mut any = false;
         for j in self.player_leashed(center) {
-            if Some(j) != skip && self.can_attach_lead(j, center) {
+            if Some(j) != skip
+                && self.can_attach_lead(j, center)
+                && self.player_mob_leash_allowed(j, true)
+            {
                 let id = self.mobs[j].id;
                 self.mobs[j].extra.leash = Some(to);
                 // `Leashable.setLeashedTo` ends `if (isPassenger) stopRiding()`.
