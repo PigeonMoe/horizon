@@ -650,6 +650,9 @@ impl Game<'_> {
         let (current, tag) = CurrentReturn::read_matching_player(&self.world_root, authorization)
             .map_err(|error| error.to_string())?
             .ok_or("the current player file does not confirm this return")?;
+        // A receipt proves the player file was committed, not that its
+        // required profile files are still intact when confirmation retries.
+        self.verify_committed_profiles(uuid, id, &tag)?;
         let host = self.lan.as_mut().expect("server host is present");
         let i = host.hub.imported_arrival(uuid, id)?;
         host.hub.guests.update(i, |guest| {

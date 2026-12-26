@@ -305,6 +305,24 @@ fn main() {
             assert_eq!(earned.get(&"slimefun:lumps".into()), Some(&Tag::Byte(1)));
             earned.insert("slimefun:advanced_circuit_board".into(), Tag::Byte(1));
             let captured = capture(&host, "slimefun").expect("online profile").unwrap();
+            // Even if a previous read populated the guest's cache, a fresh
+            // export must check this generation again before transferring it.
+            let key = (owner, id.clone());
+            host.transfer_profiles.get_mut(&key).unwrap().1[20] ^= 1;
+            assert!(
+                capture(&host, "slimefun")
+                    .expect("damaged profile")
+                    .is_err(),
+                "export accepted damaged data from a cached generation"
+            );
+            host.transfer_profiles.get_mut(&key).unwrap().1 = payload.clone();
+            assert_eq!(
+                capture(&host, "slimefun")
+                    .expect("repaired profile")
+                    .unwrap(),
+                captured
+            );
+            println!("Slimefun refused a damaged generation and retried the repaired capture");
             let candidate = Compound::from([
                 (
                     "PlayerPersisted".into(),

@@ -382,6 +382,33 @@ fn reopened_current_owner_requires_trusted_resume_and_loads_latest_local_player(
                     .unwrap()
                     .contains("digest")
             );
+            // A confirmation can be retried on the original held connection
+            // after the player file was committed but before placement.
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            let (imported, handover) = hub
+                .update_guest(conn, |guest| {
+                    let previous = (guest.imported, guest.arrival_handover);
+                    guest.imported = true;
+                    guest.arrival_handover = Some(authorization.handover);
+                    previous
+                })
+                .unwrap();
+            let denied = game.player_request("player-confirm", &confirm);
+            assert!(
+                denied["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("digest")),
+                "{denied}"
+            );
+            assert!(journal.fenced_handover(OWNER).is_some());
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.update_guest(conn, |guest| {
+                assert!(guest.held && !guest.placed);
+                assert!(guest.inventory.iter().all(Option::is_none));
+                guest.imported = imported;
+                guest.arrival_handover = handover;
+            })
+            .unwrap();
             std::fs::write(&profile, payload).unwrap();
 
             let resumed = game.player_request("player-profile-resume", &trusted);
