@@ -121,6 +121,7 @@ horizon-client game::native_lifecycle::tests::notify_mod_events_validates_the_wh
 horizon-client game::native_living_refs::tests::item_break_snapshot_keeps_components_and_the_inventory_cell_that_broke lib daily resources
 horizon-client game::native_menu_places::tests::a_backed_menu_commits_its_last_click_before_a_close_in_the_same_batch lib daily resources
 horizon-client game::native_menu_places::tests::a_backed_menu_moves_a_potion_with_an_implicit_effect_icon_from_the_hotbar lib daily resources
+horizon-client game::native_menu_places::tests::a_backed_menu_refusal_keeps_both_panes_and_the_cursor lib daily resources
 horizon-client game::native_menu_places::tests::a_guest_block_click_opens_and_backs_a_mod_menu_in_one_turn lib daily resources
 horizon-client game::native_menu_places::tests::a_held_profile_backpack_stays_open_after_its_right_click_scope_ends lib daily resources
 horizon-client game::native_menu_places::tests::a_mod_slot_is_shared_by_two_views_and_refuses_a_stale_second_take lib daily resources

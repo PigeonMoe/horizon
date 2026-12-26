@@ -1141,7 +1141,22 @@ impl Game<'_> {
         let inventory = native_menu_inventory_slot(size, slot);
         // The held backpack's own slot takes no click, so it can't go into itself; a click that
         // takes a mod place's backpack out of its place is undone, for the same reason.
-        if !blocked && (inventory.is_none() || inventory != locked) {
+        let mut refused = blocked || (inventory.is_some() && inventory == locked);
+        if !refused
+            && mod_api::__private::listened(HookId::BackedMenuClickPre)
+            && let Some(stack) = (ItemPlace::MenuSlot { menu, slot: at }).stack(self)
+        {
+            self.native_backed_menu_click_pre(mod_api::__private::BackedMenuClickPreCall {
+                player: uuid,
+                window,
+                slot,
+                button,
+                mode,
+                stack: &stack,
+                cancel: &mut refused,
+            });
+        }
+        if !refused {
             let bound = self.mod_bound_of(conn);
             let seal = self.transaction_open();
             if pickup {
@@ -2551,6 +2566,75 @@ pub(super) mod tests {
         slots
             .map(|slot| MenuSlotPlace::HeldItem { hand, slot })
             .collect()
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_backed_menu_refusal_keeps_both_panes_and_the_cursor() {
+        struct KeepStone;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for KeepStone {
+            fn backed_menu_click_pre(
+                &self,
+                host: &dyn mod_api::Host,
+                event: &mut mod_api::BackedMenuClickPreEvent<'_>,
+            ) -> mod_api::Flow {
+                if event.player == 123
+                    && event.window > 0
+                    && matches!(event.slot, 0 | 27)
+                    && event.stack.item().id(host) == "minecraft:stone"
+                    && matches!(event.stack.count(), 32 | 64)
+                {
+                    return mod_api::Flow::Cancel;
+                }
+                mod_api::Flow::Continue
+            }
+        }
+        let mods: mod_api::Mods = vec![
+            mod_api::ModEntry::new("backpack_fixture", Box::new(Backpack)),
+            mod_api::ModEntry::new("keep_stone", Box::new(KeepStone)),
+        ]
+        .into();
+        crate::game::api_values::install_parts(&mods).unwrap();
+        mod_platform::testing::with_mods(mods, || {
+            with_base_game(|game| {
+                let window = backpack_menu(game);
+                let menu = game.menu(123, window).unwrap();
+                game.player_back_mod_menu_slots(
+                    menu.fields().player,
+                    window,
+                    held_places(Hand::Main, 0..27),
+                )
+                .unwrap();
+                let player_slot = ItemPlace::MenuSlot { menu, slot: 27 };
+                for (button, mode) in [(0, 0), (1, 0), (0, 1)] {
+                    assert!(game.place_menu_click(123, window, 27, button, mode));
+                    assert_eq!(player_slot.amount(game), 64);
+                    assert_eq!(menu.cursor().amount(game), 0);
+                    assert_eq!(held_slot(0).amount(game), 0);
+                }
+                // An allowed slot may supply the cursor and an empty slot may receive it.
+                edit_guest(game, |guest| {
+                    guest.inventory[10] = Some(ItemStack::new("minecraft:stone", 32));
+                });
+                assert!(game.place_menu_click(123, window, 28, 0, 0));
+                assert_eq!(menu.cursor().amount(game), 32);
+                assert!(game.place_menu_click(123, window, 0, 0, 0));
+                assert_eq!(held_slot(0).amount(game), 32);
+                for (button, mode) in [(0, 0), (1, 0), (1, 1)] {
+                    assert!(game.place_menu_click(123, window, 0, button, mode));
+                    assert_eq!(held_slot(0).amount(game), 32);
+                    assert_eq!(menu.cursor().amount(game), 0);
+                }
+                edit_guest(game, |guest| {
+                    guest.carried = Some(ItemStack::new("minecraft:stone", 7));
+                });
+                assert!(game.place_menu_click(123, window, 0, 0, 0));
+                assert_eq!(held_slot(0).amount(game), 32);
+                assert_eq!(menu.cursor().amount(game), 7);
+                assert!(!game.place_menu_click(123, window, 0, 40, 2));
+            });
+        });
     }
 
     /// Stone in the box, inventory slot 9 and the menu's own slots: un-backing keeps it at 64.

@@ -7,7 +7,7 @@ PigeonMoe 的 `Horizon` 分支基于 [Horizon 26.4.1](https://github.com/horizon
 | 项目 | 旧版对照 | 26.4.1 候选版 | 部署方式 |
 | --- | --- | --- | --- |
 | Horizon | `50888ff47` | 使用本分支，须包含两个插件清单中的 SDK 提交 | 使用同一次构建的服务端程序和动态库 |
-| Slimefun | `76ae29ad8` | [`0.1.0-dev.85`](https://github.com/PigeonMoe/Slimefun/tree/codex/horizon-26.4.1/horizon) | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
+| Slimefun | `76ae29ad8` | [`0.1.0-dev.86`](https://github.com/PigeonMoe/Slimefun/tree/codex/horizon-26.4.1/horizon) | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
 | PurtmarsArea | `7bd2be0` | [`2.1.1-horizon.37`](https://github.com/PigeonMoe/PurtmarsArea/releases/tag/v2.1.1-horizon.37) | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
 
 [PigeonAuth 与面板 HTTPS](pigeonauth.md) 已接入服务端。认证进程采用 `PigeonMoe/PigeonAuth` 的 `5147389`（0.1.5），独立保存账号。HTTPS 由同机反向代理终止，面板只监听回环地址。未配置时沿用普通正版入口和私有面板。下文的两个游戏插件均不负责登录鉴权。
@@ -15,6 +15,12 @@ PigeonMoe 的 `Horizon` 分支基于 [Horizon 26.4.1](https://github.com/horizon
 两者均仅在服务端安装。客户端协议兼容性要单独确认。Horizon 的加载器支持原生模组与 WebAssembly 包，不能直接运行 Bukkit、Spigot 或 Paper 插件 JAR。
 
 两个插件均可在接口与标准库兼容时单独换包，重启生效。两个包的 `horizon-wasm-std.wasm` 需要一致。PurtmarsArea 从原生版升级须先停服、备份并迁移数据，再停用原生库及对应清单条目。
+
+### 背包和冷藏箱
+
+Slimefun dev.86 需要支持 `backed_menu_click_pre` 的引擎。停服备份后一起升级服务端程序、动态库、标准库和插件。打开背包后分别在上方容器和下方玩家栏检查左键、右键和 Shift 点击。普通背包限制潜影盒和储物背包，冷藏箱只允许果汁。旧冷藏箱中的其他物品仍可用空快捷栏数字键取出。
+
+插件可在此回调里检查玩家、窗口、槽号、按钮、点击模式和槽中实际物品。只在已绑定库存的模组菜单中，直接点击有物品的可操作槽位时询问。取消时保留光标和两栏物品，重新同步菜单。空槽和拖动分配依旧使用库存自身的放入规则，数字键等其他操作仍由 `menu_clicked` 处理。
 
 ### 机器输出槽与光标
 
