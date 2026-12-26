@@ -3,6 +3,8 @@
 //! The immutable bytes are written before the player file references them.
 //! Unreferenced bytes from an interrupted placement have no authority.
 
+pub(super) mod local;
+
 use super::{playerdata, profile_sections::MAX_PROFILE_BYTES};
 use horizon_core::{
     identifier::Identifier,
@@ -206,6 +208,7 @@ fn read_marker(
     let Some(tag) = root.get(&id.to_string().as_str().into()) else {
         return Ok(None);
     };
+    local::fields(tag)?;
     Marker::from_tag(tag)
         .map(Some)
         .ok_or(TransferProfileReadError::Corrupt)
@@ -237,6 +240,7 @@ pub(super) fn active_payload(
     let marker = read_marker(saved, id)?
         .filter(|marker| marker.generation == generation)
         .ok_or(TransferProfileReadError::StaleGeneration)?;
+    local::verify(saved, id, generation)?;
     let file = marker.path(&world.join("players").join("data"), owner, id);
     marker
         .verify_read(&file)
@@ -256,6 +260,8 @@ pub(super) fn verify_committed_profile(
         .flatten()
         .filter(|marker| marker.generation == generation && marker.schema == schema)
         .ok_or_else(|| format!("required profile {id} does not match the committed return"))?;
+    local::verify(saved, id, generation)
+        .map_err(|_| format!("local entries of required profile {id} could not be verified"))?;
     let file = marker.path(&world.join("players").join("data"), owner, id);
     marker
         .verify_read(&file)

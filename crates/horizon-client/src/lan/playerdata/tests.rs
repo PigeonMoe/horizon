@@ -386,6 +386,115 @@ fn first_item(g: &Guest) -> Option<(&str, u32)> {
     g.inventory[0].as_ref().map(|s| (&*s.item, s.count))
 }
 
+fn accept_profile(
+    player: &mut Guest,
+    world: &Path,
+    generation: u128,
+) -> horizon_core::identifier::Identifier {
+    use crate::lan::{profile_sections::Section, profile_storage::PreparedProfiles};
+    let id = horizon_core::identifier::Identifier::parse_namespaced("test:profile").unwrap();
+    player.held = true;
+    player.placed = false;
+    player.arrival_profiles = Some(PreparedProfiles {
+        owner: player.uuid,
+        handover: generation,
+        connection: player.conn,
+        profiles: vec![Section {
+            id: id.clone(),
+            version: 1,
+            payload: b"immutable baseline".to_vec(),
+        }],
+        player_data: Compound::new(),
+        fingerprint: [0; 32],
+    });
+    save_profile_arrival(player, world, generation, false).unwrap();
+    player.held = false;
+    player.placed = true;
+    id
+}
+
+#[test]
+fn logout_and_the_previous_autosave_each_pair_the_bag_with_its_inventory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let world = tmp.path();
+    let mut player = guest();
+    let id = accept_profile(&mut player, world, 41);
+    let stack = ItemStack::new("minecraft:diamond", 5);
+    let full = Compound::from([(
+        "14".into(),
+        Tag::compound([("7", crate::save::item_to_nbt(&stack))]),
+    )]);
+    let empty = Compound::from([("14".into(), Tag::Compound(Compound::new()))]);
+    let mut saves = Autosaves::default();
+    update_transfer_profile_entries(player.saved.as_mut().unwrap(), &id, 41, full.clone()).unwrap();
+    saves.enqueue(&player, world);
+
+    // Moving the stack and then logging out must not require a level.dat save.
+    player.inventory[0] = Some(stack);
+    update_transfer_profile_entries(player.saved.as_mut().unwrap(), &id, 41, empty.clone())
+        .unwrap();
+    assert!(saves.save_after(&player, world).1);
+    assert!(!world.join("level.dat").exists());
+    let mut loaded = guest();
+    assert!(load(&mut loaded, world, &Default::default()));
+    assert_eq!(first_item(&loaded), Some(("minecraft:diamond", 5)));
+    assert_eq!(
+        transfer_profile_entries(loaded.saved.as_ref(), &id, 41, ""),
+        Ok(empty)
+    );
+    assert_eq!(
+        transfer_profile_payload(world, loaded.uuid, loaded.saved.as_ref(), &id, 41).unwrap(),
+        b"immutable baseline"
+    );
+
+    // Simulate interruption between the two standard player file renames.
+    std::fs::remove_file(path(world, player.uuid)).unwrap();
+    let mut previous = guest();
+    assert!(load(&mut previous, world, &Default::default()));
+    assert_eq!(first_item(&previous), None);
+    assert_eq!(
+        transfer_profile_entries(previous.saved.as_ref(), &id, 41, "14"),
+        Ok(full)
+    );
+}
+
+#[test]
+fn portable_player_nbt_omits_local_changes_and_a_new_arrival_replaces_them() {
+    use crate::lan::{arrivals, hub::tests::hub_with_a_guest};
+    use horizon_core::nbt::{Limits, read_named};
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut hub, _rx) = hub_with_a_guest();
+    let changes = Compound::from([("0".into(), Tag::compound([("count", Tag::Int(3))]))]);
+    let id = hub.guests.update(0, |player| {
+        let id = accept_profile(player, tmp.path(), 71);
+        update_transfer_profile_entries(player.saved.as_mut().unwrap(), &id, 71, changes.clone())
+            .unwrap();
+        id
+    });
+    let record = arrivals::export_record(&mut hub, 0, false, Default::default()).unwrap();
+    let portable = crate::skins::base64_decode(record["player"].as_str().unwrap()).unwrap();
+    let (player, _) = read_named(&portable, Limits::saved()).unwrap();
+    assert!(player.tag.get("HorizonTransferProfiles").is_none());
+    assert_eq!(
+        transfer_profile_entries(hub.guests[0].saved.as_ref(), &id, 71, ""),
+        Ok(changes)
+    );
+    hub.guests.update(0, |player| {
+        accept_profile(player, tmp.path(), 72);
+    });
+    let mut loaded = guest();
+    loaded.uuid = hub.guests[0].uuid;
+    assert!(load(&mut loaded, tmp.path(), &Default::default()));
+    assert_eq!(
+        transfer_profile_entries(loaded.saved.as_ref(), &id, 71, ""),
+        Err(mod_api::TransferProfileReadError::StaleGeneration)
+    );
+    assert_eq!(
+        transfer_profile_entries(loaded.saved.as_ref(), &id, 72, ""),
+        Ok(Compound::new())
+    );
+}
+
 /// Player admission builds the saved stacks against the joining world's item
 /// prototypes (`ItemStack.CODEC`, `applyPatch`), on the owner's login and on a
 /// dedicated guest's: a value equal to the prototype leaves the patch, another

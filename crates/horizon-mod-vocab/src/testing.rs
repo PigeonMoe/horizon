@@ -197,6 +197,9 @@ impl Drop for RestoreControllers {
     }
 }
 
+/// Profile changes saved with the fake player's inventory for one generation.
+pub type FakeProfileEntries = BTreeMap<(u128, crate::Identifier, u128), Compound>;
+
 // no wire: in-process testing harness state, not a mod boundary payload.
 /// A server and client host for tests, composed of one fake per service: the registries, the
 /// players, one level, the commands and messages services, and the transaction journal, which
@@ -219,6 +222,8 @@ pub struct FakeHost {
     pub expected_transfer_profiles: BTreeMap<(u128, crate::Identifier), u32>,
     /// Committed owner profiles keyed by owner and namespaced section ID.
     pub transfer_profiles: BTreeMap<(u128, crate::Identifier), (u128, Vec<u8>)>,
+    /// Local changes keyed by owner, profile section and committed generation.
+    pub transfer_profile_entries: FakeProfileEntries,
     /// Refusals the active profile store reports before exposing an owner's state.
     pub transfer_profile_refusals: BTreeMap<u128, crate::TransferProfileReadError>,
     /// The one level.
@@ -227,11 +232,12 @@ pub struct FakeHost {
     pub commands: FakeCommands,
     /// The message service.
     pub messages: FakeMessages,
-    /// The transaction journal over the players, the level and the holders' attachments.
+    /// The transaction journal over players, level, attachments and profile changes.
     pub journal: FakeJournal<(
         FakePlayers,
         FakeLevel,
         horizon_mod_runtime::attachments::Attachments,
+        FakeProfileEntries,
     )>,
     /// The sounds played in the level, in order. Like the game's, they are sent as they are
     /// played: an aborted transaction does not take them back.
@@ -403,6 +409,61 @@ impl crate::prelude::PlayersServerHost for FakeHost {
         }
         Ok(self.transfer_profiles[&(owner, id.clone())].1.clone())
     }
+    fn player_transfer_profile_entries(
+        &self,
+        owner: u128,
+        id: &crate::Identifier,
+        generation: u128,
+        key: &str,
+    ) -> Result<Compound, crate::TransferProfileReadError> {
+        if self.player_transfer_profile_generation(owner, id)? != Some(generation) {
+            return Err(crate::TransferProfileReadError::StaleGeneration);
+        }
+        let Some(entries) = self
+            .transfer_profile_entries
+            .get(&(owner, id.clone(), generation))
+        else {
+            return Ok(Compound::new());
+        };
+        if key.is_empty() {
+            return Ok(entries.clone());
+        }
+        let mut selected = Compound::new();
+        if let Some(value) = entries.get(&key.into()) {
+            selected.insert(key.into(), value.clone());
+        }
+        Ok(selected)
+    }
+    fn player_update_transfer_profile_entries(
+        &mut self,
+        owner: u128,
+        id: &crate::Identifier,
+        generation: u128,
+        entries: Compound,
+    ) -> Result<(), crate::TransferProfileReadError> {
+        use crate::TransferProfileReadError as Error;
+        if self.player_transfer_profile_generation(owner, id)? != Some(generation) {
+            return Err(Error::StaleGeneration);
+        }
+        if self.journal.depth() == 0 || self.players.get(owner).is_none() {
+            return Err(Error::Unavailable);
+        }
+        if entries.iter().any(|(key, value)| {
+            !matches!(value, Tag::Compound(_))
+                || !key.to_string().is_ok_and(|s| {
+                    (1..=128).contains(&s.len())
+                        && s.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                })
+        }) {
+            return Err(Error::Corrupt);
+        }
+        self.transfer_profile_entries
+            .entry((owner, id.clone(), generation))
+            .or_default()
+            .extend(entries);
+        Ok(())
+    }
 }
 impl crate::prelude::ItemsHost for FakeHost {
     fn enchantment_supports(&self, id: &str, item: crate::ItemKey) -> bool {
@@ -525,11 +586,13 @@ impl crate::prelude::ModStateServerHost for FakeHost {
             self.players.clone(),
             self.level.clone(),
             self.attachments.clone(),
+            self.transfer_profile_entries.clone(),
         ))
     }
     fn transaction_close(&mut self, seal: &TransactionSeal, commit: bool) {
-        if let Some((players, level, attachments)) = self.journal.close(seal, commit) {
+        if let Some((players, level, attachments, profiles)) = self.journal.close(seal, commit) {
             (self.players, self.level, self.attachments) = (players, level, attachments);
+            self.transfer_profile_entries = profiles;
         }
         // The outermost commit plays what waited for it.
         if self.journal.depth() == 0 {

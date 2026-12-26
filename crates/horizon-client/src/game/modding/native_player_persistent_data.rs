@@ -4,7 +4,9 @@ use super::{Game, native_server::PlayerRead};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use horizon_core::nbt::{Compound, Limits, Tag};
-use mod_api::{Identifier, PlayerDataRefusal, PlayerFlagReadError, PlayerRef, TransferProfileReadError};
+use mod_api::{
+    Identifier, PlayerDataRefusal, PlayerFlagReadError, PlayerRef, TransferProfileReadError,
+};
 use std::{
     io::{ErrorKind, Read},
     path::Path,
@@ -148,6 +150,55 @@ impl Game<'_> {
                 generation,
             )
         })
+    }
+
+    pub(super) fn player_transfer_profile_entries(
+        &self,
+        owner: u128,
+        id: &Identifier,
+        generation: u128,
+        key: &str,
+    ) -> Result<Compound, TransferProfileReadError> {
+        use horizon_client::lan::playerdata;
+        self.with_transfer_profile_saved(owner, id, |saved| {
+            if playerdata::transfer_profile_generation(&self.world_root, owner, saved, id)?
+                != Some(generation)
+            {
+                return Err(TransferProfileReadError::StaleGeneration);
+            }
+            playerdata::transfer_profile_entries(saved, id, generation, key)
+        })
+    }
+
+    pub(super) fn player_update_transfer_profile_entries(
+        &mut self,
+        owner: u128,
+        id: &Identifier,
+        generation: u128,
+        entries: Compound,
+    ) -> Result<(), TransferProfileReadError> {
+        use TransferProfileReadError as Error;
+        if self.player_transfer_profile_generation(owner, id)? != Some(generation) {
+            return Err(Error::StaleGeneration);
+        }
+        let player = self.player(owner).ok_or(Error::Unavailable)?;
+        self.player_write_gate(player)
+            .map_err(|_| Error::Unavailable)?;
+        if self.transaction_current().is_none() {
+            return Err(Error::Unavailable);
+        }
+        // A guest's saved tag is swapped into the acting level for their turn.
+        // Keep exactly the same before-image as the inventory transaction.
+        let mut result = Err(Error::Unavailable);
+        self.native_as_player_handle(player, |game| {
+            game.journal_player(owner);
+            if let Some(saved) = &mut game.level.player_extra {
+                result = horizon_client::lan::playerdata::update_transfer_profile_entries(
+                    saved, id, generation, entries,
+                );
+            }
+        });
+        result
     }
 
     fn with_transfer_profile_saved<T>(

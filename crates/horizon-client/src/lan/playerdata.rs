@@ -654,6 +654,28 @@ pub fn transfer_profile_payload(
     super::profile_storage::active_payload(world, owner, saved, id, generation)
 }
 
+/// Read world-local overrides for one committed generation. An empty key
+/// requests the whole section. Other keys are exact, never prefixes.
+pub fn transfer_profile_entries(
+    saved: Option<&Tag>,
+    id: &horizon_core::identifier::Identifier,
+    generation: u128,
+    key: &str,
+) -> Result<Compound, mod_api::TransferProfileReadError> {
+    super::profile_storage::local::entries(saved, id, generation, key)
+}
+
+/// Stage all changes in the player's own inventory checkpoint. The host
+/// checks authority and journals this player before calling the storage layer.
+pub fn update_transfer_profile_entries(
+    saved: &mut Tag,
+    id: &horizon_core::identifier::Identifier,
+    generation: u128,
+    entries: Compound,
+) -> Result<(), mod_api::TransferProfileReadError> {
+    super::profile_storage::local::update(saved, id, generation, entries)
+}
+
 /// An immutable player snapshot. Compression and all filesystem work belong to
 /// the writer; native callbacks are delivered by the server after completion.
 struct Snapshot {

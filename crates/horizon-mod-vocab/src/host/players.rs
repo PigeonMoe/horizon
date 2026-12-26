@@ -78,6 +78,36 @@ pub trait PlayersServerHost {
         generation: u128,
     ) -> Result<Vec<u8>, TransferProfileReadError>;
 
+    /// Read this section's server-local changes to an active profile, including
+    /// offline owners. An empty key selects all entries. Otherwise the result
+    /// contains only the exact key, or is empty if it has never been written.
+    /// A stale, unavailable or unreadable generation is an error, never empty.
+    #[access(WorldOnly)]
+    fn player_transfer_profile_entries(
+        &self,
+        owner: u128,
+        id: &Identifier,
+        generation: u128,
+        key: &str,
+    ) -> Result<Compound, TransferProfileReadError>;
+
+    /// Insert or replace a batch of server-local entries for the active online
+    /// owner. Requires an open transaction. Each entry is a compound under a
+    /// 1..=128 byte key of ASCII letters, digits, dots, underscores or hyphens.
+    /// An empty compound replaces the old value. Omitted entries are unchanged.
+    /// The player's inventory and changes share one save and rollback boundary.
+    /// The immutable payload is not modified. Fold these entries into the payload
+    /// during capture: they are stripped from portable player data and a new
+    /// committed generation starts with no entries.
+    #[access(WorldOnly)]
+    fn player_update_transfer_profile_entries(
+        &mut self,
+        owner: u128,
+        id: &Identifier,
+        generation: u128,
+        entries: Compound,
+    ) -> Result<(), TransferProfileReadError>;
+
     /// Side: server. Select which of the requested `PlayerPersisted` byte
     /// flags are exactly 1. Every key must belong to the calling package's
     /// namespace. The returned keys follow the request order.

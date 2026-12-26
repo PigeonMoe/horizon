@@ -7,7 +7,7 @@ PigeonMoe 的 `Horizon` 分支基于 [Horizon 26.4.1](https://github.com/horizon
 | 项目 | 旧版对照 | 26.4.1 候选版 | 部署方式 |
 | --- | --- | --- | --- |
 | Horizon | `50888ff47` | 使用本分支，须包含两个插件清单中的 SDK 提交 | 使用同一次构建的服务端程序和动态库 |
-| Slimefun | `76ae29ad8` | [`0.1.0-dev.78`](https://github.com/PigeonMoe/Slimefun/tree/codex/horizon-26.4.1/horizon) | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
+| Slimefun | `76ae29ad8` | [`0.1.0-dev.81`](https://github.com/PigeonMoe/Slimefun/tree/codex/horizon-26.4.1/horizon) | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
 | PurtmarsArea | `7bd2be0` | [`2.1.1-horizon.36`](https://github.com/PigeonMoe/PurtmarsArea/releases/tag/v2.1.1-horizon.36) | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
 
 [PigeonAuth 与面板 HTTPS](pigeonauth.md) 已接入服务端。认证进程采用 `PigeonMoe/PigeonAuth` 的 `5147389`（0.1.5），独立保存账号。HTTPS 由同机反向代理终止，面板只监听回环地址。未配置时沿用普通正版入口和私有面板。下文的两个游戏插件均不负责登录鉴权。
@@ -18,7 +18,11 @@ PigeonMoe 的 `Horizon` 分支基于 [Horizon 26.4.1](https://github.com/horizon
 
 ### 严格交接与重试
 
-使用 Slimefun dev.78 进行跨服交接时，请一并更新参与交接的后端引擎和动态库。普通单服与 PigeonAuth 直连服仍保留 `[player-sync]` 的 `enabled = false`。跨服设置见 [Slimefun 说明](https://github.com/PigeonMoe/Slimefun/blob/codex/horizon-26.4.1/horizon/README.md)。
+Slimefun dev.81 使用新的档案读写接口，所有后端都要升级配套引擎、动态库与插件。普通单服与 PigeonAuth 直连服仍保留 `[player-sync]` 的 `enabled = false`。跨服设置见 [Slimefun 说明](https://github.com/PigeonMoe/Slimefun/blob/codex/horizon-26.4.1/horizon/README.md)。
+
+升级前正常停服并备份世界、玩家文件、交接记录及 `.hprofile`。已接管玩家的背包变更与个人库存槽位一起写入玩家文件，包括已取空的背包。物品仍停留在鼠标光标上时，异常退出可能丢物。读取时先用本次交接在玩家文件中的改动，再查同代旧世界记录，最后查原始档案。未交接过的单服玩家仍使用共享的世界记录。**请勿在旧插件上直接打开新版保存的数据**，旧版看不到这些改动。需要回退时恢复同一批完整备份。
+
+插件可用 `player_transfer_profile_entries` 读取自己名下的档案改动。在线玩家的物品事务内可通过 `player_update_transfer_profile_entries` 一次替换多个键，失败时应撤销同一事务中的物品操作。每个档案段最多 4,096 项，单个玩家全部档案段的本地改动合计最多 8 MiB 压缩数据和 32 MiB 展开数据。交接时插件应将改动合并进要发送的档案。引擎在发送玩家数据时去掉本服标记，接管新代次时从新的空记录开始。
 
 玩家文件已提交但角色仍在等待时，返回原服的同一连接重试 `player-confirm` 与重连后请求 `player-profile-resume` 都会核验所需插件档案的交接代次、格式版本、长度和摘要。若校验失败，角色保持等待。保留原始回执和交接记录，核对并恢复同一批次的玩家文件与插件档案，再重试。单独查询历史回执不会激活角色，代理应检查 `currently_placed`。
 

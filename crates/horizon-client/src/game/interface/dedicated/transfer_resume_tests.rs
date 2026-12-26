@@ -300,6 +300,167 @@ fn profile_file(world: &Path, authorization: &ReturnAuthorization) -> std::path:
 
 #[test]
 #[ignore = "daily"]
+fn profile_entries_follow_the_inventory_through_rollback_and_disconnect() {
+    use horizon_client::save::read_dat;
+    use horizon_core::nbt::{Compound, Limits, read_named};
+    use mod_api::{
+        HostTransaction, ServerHost, TransferProfileReadError as Error,
+        content::crash::{ModCall, enter_native_mod},
+    };
+
+    let world = tempfile::tempdir().unwrap();
+    crate::game::native_guest_turn_tests::with_guests(|game| {
+        game.world_root = world.path().to_owned();
+        let (authorization, _) = seed_committed_return(world.path(), game);
+        let generation = authorization.handover;
+        let id = Identifier::parse_namespaced(PROFILE).unwrap();
+        let dimension = game.dim.id();
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        hub.transfers = Some(arrivals::Transfers::new(phase_settings()));
+        let index = hub.guests.connection_index(12).unwrap();
+        hub.guests.update(index, |guest| {
+            guest.dimension = dimension.into();
+        });
+
+        let read = |host: &dyn ServerHost, key: &str| {
+            host.player_transfer_profile_entries(OWNER, &id, generation, key)
+        };
+        let empty = Tag::compound([
+            ("size", Tag::Int(9)),
+            ("paper", Tag::Byte(0)),
+            ("slots", Tag::Compound(Compound::new())),
+        ]);
+        let clear = || Compound::from([("14".into(), empty.clone())]);
+        let write = |host: &mut dyn ServerHost, version| {
+            host.transaction(|host, _| {
+                host.player_update_transfer_profile_entries(OWNER, &id, version, clear())
+            })
+        };
+        assert_eq!(read(game, ""), Err(Error::NotOwned));
+        assert_eq!(write(game, generation), Err(Error::NotOwned));
+        let _scope = enter_native_mod(ModCall {
+            id: "example",
+            hook: "test_profile_entries",
+            part: None,
+        });
+        assert_eq!(write(game, generation ^ 1), Err(Error::StaleGeneration));
+        let host: &mut dyn ServerHost = game;
+        assert_eq!(
+            host.player_transfer_profile_entries(OWNER, &id, generation ^ 1, ""),
+            Err(Error::StaleGeneration)
+        );
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .guests
+            .update(index, |guest| {
+                guest.handover = Some(arrivals::Handover {
+                    id: 61,
+                    since: 0,
+                    record: json!({}),
+                });
+            });
+        assert_eq!(read(game, ""), Err(Error::Transferring));
+        assert_eq!(write(game, generation), Err(Error::Transferring));
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .guests
+            .update(index, |guest| {
+                guest.handover = None;
+            });
+        assert_eq!(read(game, "").unwrap(), Compound::new());
+
+        // Deposit the three diamonds from the real player's slot into bag 14.
+        // Bag 140 exercises exact-key reads and survives the later withdrawal.
+        let host: &mut dyn ServerHost = game;
+        let player = host.player(OWNER).unwrap();
+        let mut inventory = player.inventory_slots(host).unwrap();
+        let (slot, diamonds) = inventory.pop().unwrap();
+        assert_eq!(slot, 0);
+        assert!(inventory.is_empty());
+        assert_eq!(diamonds.count(), 3);
+        let mut full = empty.clone();
+        let Tag::Compound(bag) = &mut full else {
+            unreachable!()
+        };
+        bag.insert(
+            "slots".into(),
+            Tag::compound([("7", Tag::Compound(diamonds.to_nbt(host).unwrap()))]),
+        );
+        let both = Compound::from([("14".into(), full.clone()), ("140".into(), empty.clone())]);
+        host.transaction(|host, _| {
+            host.player_update_transfer_profile_entries(OWNER, &id, generation, both.clone())?;
+            player.set_inventory_slot(host, 0, None).unwrap();
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+        assert_eq!(
+            read(host, "14").unwrap(),
+            Compound::from([("14".into(), full)])
+        );
+        assert!(read(host, "1").unwrap().is_empty());
+        assert_eq!(
+            host.player_update_transfer_profile_entries(OWNER, &id, generation, clear()),
+            Err(Error::Unavailable)
+        );
+        let withdraw = |host: &mut dyn ServerHost, commit: bool| {
+            host.transaction(|host, _| {
+                host.player_update_transfer_profile_entries(OWNER, &id, generation, clear())
+                    .unwrap();
+                player
+                    .set_inventory_slot(host, 0, Some(diamonds.clone()))
+                    .unwrap();
+                assert_eq!(read(host, "14").unwrap(), clear());
+                commit.then_some(()).ok_or(())
+            })
+        };
+        assert_eq!(withdraw(host, false), Err(()));
+        assert_eq!(read(host, "").unwrap(), both);
+        assert!(player.inventory_slots(host).unwrap().is_empty());
+
+        // Queue the earlier state before the withdrawal. Leaving the server
+        // saves the new pair without waiting for a world/level.dat save.
+        let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+        game.player_autosaves.enqueue(guest, world.path());
+        withdraw(game, true).unwrap();
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        let record = arrivals::export_record(hub, index, false, Default::default()).unwrap();
+        let bytes =
+            horizon_client::skins::base64_decode(record["player"].as_str().unwrap()).unwrap();
+        let portable = read_named(&bytes, Limits::saved()).unwrap().0.tag;
+        assert!(portable.get("HorizonTransferProfiles").is_none());
+        let items = vec![(0, "minecraft:diamond".to_owned(), 3, 0)];
+        assert_eq!(playerdata::saved_player(portable).inventory, items);
+        let mut leaving = hub.guests.remove(index);
+        game.save_guest(&mut leaving);
+        drop(leaving);
+        assert!(!world.path().join("level.dat").exists());
+        let file = playerdata::path(world.path(), OWNER);
+        let saved = read_dat(&file).unwrap();
+        assert_eq!(playerdata::saved_player(saved).inventory, items);
+        let mut after = clear();
+        after.insert("140".into(), empty.clone());
+        assert_eq!(read(game, "").unwrap(), after);
+        assert_eq!(write(game, generation), Err(Error::Unavailable));
+        assert_eq!(
+            std::fs::read(profile_file(world.path(), &authorization)).unwrap(),
+            b"committed plugin profile"
+        );
+
+        // Simulate a stop between the two player-file renames. The previous
+        // complete pair has the diamonds in the bag, never in both locations.
+        std::fs::remove_file(&file).unwrap();
+        let previous = read_dat(&file.with_extension("dat_old")).unwrap();
+        assert!(playerdata::saved_player(previous).inventory.is_empty());
+        assert_eq!(read(game, "").unwrap(), both);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn reopened_current_owner_requires_trusted_resume_and_loads_latest_local_player() {
     let world = tempfile::tempdir().unwrap();
     let mut seeded = None;
