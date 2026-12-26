@@ -1688,6 +1688,21 @@ pub trait PlayersBackendMut {
         places: Vec<MenuSlotPlace>,
     ) -> Result<(), MenuSlotBackRefusal>;
     /// Side: server.
+    /// As `player_back_mod_menu_slots`, but direct clicks on the named take-only
+    /// outputs require an empty cursor, including shift-clicks and hotkeys.
+    /// Each output is a zero-based menu index, not a storage index. A missing,
+    /// decorative or writable place fails with `PlaceUnresolved` and leaves the
+    /// current binding in place. Rebinding replaces the restriction. This does
+    /// not affect automation or collection started on another slot.
+    #[access(WorldOnly)]
+    fn player_back_mod_menu_slots_with_empty_cursor(
+        &mut self,
+        player: PlayerRef,
+        window: i32,
+        places: Vec<MenuSlotPlace>,
+        outputs: Vec<usize>,
+    ) -> Result<(), MenuSlotBackRefusal>;
+    /// Side: server.
     /// Sends the player `uuid` the whole picture of map `map_id`: 128 x 128
     /// colours (`MapColor` ids times 4 plus the shade, row by row), scale 0,
     /// locked, no decorations, as `ClientboundMapItemDataPacket`. A filled

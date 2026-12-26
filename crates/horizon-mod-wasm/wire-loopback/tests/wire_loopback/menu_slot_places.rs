@@ -48,6 +48,7 @@ fn menu_slot_places_round_trip() {
 #[derive(Default)]
 struct Server {
     backed: Vec<(i32, Vec<mod_api::MenuSlotPlace>)>,
+    guarded: Vec<usize>,
 }
 impl mod_api::Host for Server {}
 mod_api::impl_host_areas!(Server);
@@ -62,6 +63,18 @@ mod_api::impl_backend_areas!(Server);
 impl mod_api::BackendMut for Server {}
 mod_api::impl_backend_mut_areas!(Server, except(players));
 impl mod_api::prelude::PlayersBackendMut for Server {
+    fn player_back_mod_menu_slots_with_empty_cursor(
+        &mut self,
+        player: mod_api::PlayerRef,
+        window: i32,
+        places: Vec<mod_api::MenuSlotPlace>,
+        outputs: Vec<usize>,
+    ) -> Result<(), mod_api::MenuSlotBackRefusal> {
+        self.player_back_mod_menu_slots(player, window, places)?;
+        self.guarded = outputs;
+        Ok(())
+    }
+
     fn player_back_mod_menu_slots(
         &mut self,
         _: mod_api::PlayerRef,
@@ -109,6 +122,19 @@ fn a_wasm_mod_backs_its_menu_slots_with_places() {
         player.back_mod_menu_slots(&mut guest::Guest, 3, Vec::new()),
         Err(mod_api::MenuSlotBackRefusal::PlaceUnresolved { index: 4 })
     );
+    let mut guarded = places.clone();
+    guarded[24] = places[1].into_result();
+    guarded[25] = places[2].into_result();
+    assert_eq!(
+        player.back_mod_menu_slots_with_empty_cursor(
+            &mut guest::Guest,
+            2,
+            guarded.clone(),
+            vec![24, 25],
+        ),
+        Ok(())
+    );
     guest::set_transport(None);
-    assert_eq!(server.backed, [(2, places), (3, Vec::new())]);
+    assert_eq!(server.guarded, [24, 25]);
+    assert_eq!(server.backed, [(2, places), (3, Vec::new()), (2, guarded)]);
 }

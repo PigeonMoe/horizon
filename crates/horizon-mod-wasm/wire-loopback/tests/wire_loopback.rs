@@ -64,6 +64,12 @@ enum CallClass {
     Worker,
     Callback,
 }
+impl CallClass {
+    fn for_command() -> Self {
+        // Loopback has no native administrative command admission.
+        Self::Hook
+    }
+}
 trait NoAnswer {
     fn no_answer() -> Self;
 }

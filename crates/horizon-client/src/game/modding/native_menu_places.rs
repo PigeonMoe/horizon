@@ -30,6 +30,8 @@ pub(in crate::game) struct MenuSlotPlaces {
     places: Vec<MenuSlotPlace>,
     /// Whether container slot `n` is take-only (`MenuSlotPlace::Result` or `ModMenuType::results`).
     take_only: Vec<bool>,
+    /// Direct clicks on these result slots require an empty cursor.
+    empty_cursor_outputs: Vec<usize>,
     /// Last observed stacks for backed slots, used to diff non-result input changes for
     /// `menu_slot_changed`.
     last_stacks: Vec<Option<mod_api::ItemStack>>,
@@ -89,6 +91,7 @@ impl MenuSlotPlaces {
             window,
             places,
             take_only,
+            empty_cursor_outputs: Vec::new(),
             last_stacks,
             initialized: false,
             locked: None,
@@ -188,6 +191,16 @@ impl Game<'_> {
         window: i32,
         places: Vec<MenuSlotPlace>,
     ) -> Result<(), MenuSlotBackRefusal> {
+        self.player_back_mod_menu_slots_with_empty_cursor(player, window, places, Vec::new())
+    }
+
+    pub(super) fn player_back_mod_menu_slots_with_empty_cursor(
+        &mut self,
+        player: mod_api::PlayerRef,
+        window: i32,
+        places: Vec<MenuSlotPlace>,
+        outputs: Vec<usize>,
+    ) -> Result<(), MenuSlotBackRefusal> {
         let uuid = player.uuid();
         let guest = self
             .online_player_record(player)
@@ -240,6 +253,17 @@ impl Game<'_> {
         };
         if places.len() > size {
             return Err(MenuSlotBackRefusal::TooManyPlaces);
+        }
+        if outputs.len() > places.len() {
+            return Err(MenuSlotBackRefusal::TooManyPlaces);
+        }
+        for &index in &outputs {
+            if places
+                .get(index)
+                .is_none_or(|p| p.is_decoration() || p.allows_insertion())
+            {
+                return Err(MenuSlotBackRefusal::PlaceUnresolved { index });
+            }
         }
         let host: &mut dyn ServerHost = self;
         if let Some(index) = places
@@ -314,6 +338,7 @@ impl Game<'_> {
             window,
             places,
             take_only,
+            empty_cursor_outputs: outputs,
             last_stacks: vec![None; count],
             initialized: false,
             locked,
@@ -1098,22 +1123,32 @@ impl Game<'_> {
             // Let the mod receive the button click, without a storage transaction.
             return false;
         }
+        // A direct hotkey or collect click would otherwise fall through to the mod.
+        // Use the server's actual cursor even if the API cannot map a removed item.
+        let blocked = at < count
+            && self
+                .lan
+                .as_ref()
+                .and_then(|lan| lan.menus.get(&conn)?.slot_places.as_ref())
+                .is_some_and(|backed| {
+                    backed.window == window && backed.empty_cursor_outputs.contains(&at)
+                })
+            && !matches!(self.menu_carried(menu), Some(None));
         let pickup = mode == 0 && matches!(button, 0 | 1);
-        if !(pickup || mode == 1) || (count..size).contains(&at) || at >= size + 36 {
+        if !blocked && (!(pickup || mode == 1) || (count..size).contains(&at) || at >= size + 36) {
             return false;
         }
         let inventory = native_menu_inventory_slot(size, slot);
         // The held backpack's own slot takes no click, so it can't go into itself; a click that
         // takes a mod place's backpack out of its place is undone, for the same reason.
-        if inventory.is_none() || inventory != locked {
+        if !blocked && (inventory.is_none() || inventory != locked) {
             let bound = self.mod_bound_of(conn);
             let seal = self.transaction_open();
-            let host: &mut dyn ServerHost = self;
             if pickup {
                 let is_result = at < count && take_only.get(at).copied().unwrap_or(false);
-                click_pickup(host, menu, at, button == 1, is_result);
+                click_pickup(self, menu, at, button == 1, is_result);
             } else {
-                click_quick_move(host, menu, at, size, count, &take_only);
+                click_quick_move(self, menu, at, size, count, &take_only);
             }
             let commit = mod_places_bound(self, &bound);
             self.transaction_close(&seal, commit);
@@ -1217,18 +1252,32 @@ pub(super) fn diff_input_changes(
 /// full one puts all (or one) in, or swaps with a slot of another item. A `take_only` result slot
 /// refuses placements and swaps, allowing only takes onto an empty or matching cursor. All or
 /// nothing.
-fn click_pickup(host: &mut dyn ServerHost, menu: MenuRef, at: usize, right: bool, take_only: bool) {
+fn click_pickup(game: &mut Game<'_>, menu: MenuRef, at: usize, right: bool, take_only: bool) {
+    // PlayerCursor.insert may put excess items in the inventory or drop them.
+    // Slot.tryRemove refuses a result altogether if the whole stack will not fit.
+    let Some(carried) = game.menu_carried(menu) else {
+        return;
+    };
+    let room = carried.as_ref().filter(|_| take_only).map_or(0, |stack| {
+        game.containers()
+            .max_stack(stack)
+            .saturating_sub(stack.count)
+    });
+    let host: &mut dyn ServerHost = game;
     let cursor = menu.cursor();
     let at = ItemPlace::MenuSlot { menu, slot: at };
     let _ = host.transaction(|host, tx| {
         let Some(held) = cursor.resource(host) else {
+            if carried.is_some() {
+                return Err(());
+            }
             let Some(here) = at.resource(host) else {
                 return Ok(());
             };
             let have = at.amount(host);
             let want = if right { have.div_ceil(2) } else { have };
             let out = at.extract(host, tx, &here, want);
-            return match cursor.insert(host, tx, &here, out) == out {
+            return match cursor.insert(host, tx, &here, out) == out && cursor.amount(host) == out {
                 true => Ok(()),
                 false => Err(()),
             };
@@ -1238,8 +1287,14 @@ fn click_pickup(host: &mut dyn ServerHost, menu: MenuRef, at: usize, right: bool
             // stack is allowed when it fits, matching vanilla `AbstractContainerMenu.doClick`.
             if at.resource(host).as_ref() == Some(&held) {
                 let have = at.amount(host);
-                let added = cursor.insert(host, tx, &held, have);
-                if added > 0 && at.extract(host, tx, &held, added) != added {
+                if have > room {
+                    return Ok(());
+                }
+                let before = cursor.amount(host);
+                if cursor.insert(host, tx, &held, have) != have
+                    || cursor.amount(host) != before + have
+                    || at.extract(host, tx, &held, have) != have
+                {
                     return Err(());
                 }
             }
@@ -1260,7 +1315,8 @@ fn click_pickup(host: &mut dyn ServerHost, menu: MenuRef, at: usize, right: bool
         let swapped = at.extract(host, tx, &here, have) == have
             && cursor.extract(host, tx, &held, carried) == carried
             && at.insert(host, tx, &held, carried) == carried
-            && cursor.insert(host, tx, &here, have) == have;
+            && cursor.insert(host, tx, &here, have) == have
+            && cursor.amount(host) == have;
         match swapped {
             true => Ok(()),
             false => Err(()),
@@ -1472,6 +1528,168 @@ pub(super) mod tests {
             let guest = game.lan.as_ref().unwrap().hub.guest(1).unwrap();
             assert!(guest.inventory[9].is_none());
             assert!(guest.carried.is_none());
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn an_unmapped_cursor_does_not_redirect_an_input_pickup_to_inventory() {
+        with_game(|game| {
+            let window = backpack_menu(game);
+            let menu = game.menu(123, window).unwrap();
+            game.player_back_mod_menu_slots(
+                menu.fields().player,
+                window,
+                held_places(Hand::Main, 0..1),
+            )
+            .unwrap();
+            assert!(game.place_menu_click(123, window, 27, 0, 0));
+            assert!(game.place_menu_click(123, window, 0, 0, 0));
+            edit_guest(game, |guest| {
+                guest.carried = Some(ItemStack::new("missing:item", 1));
+            });
+            for button in [0, 1] {
+                assert!(game.place_menu_click(123, window, 0, button, 0));
+                assert_eq!(held_slot(0).amount(game), 64);
+                let guest = game.lan.as_ref().unwrap().hub.guest(1).unwrap();
+                assert_eq!(guest.inventory.iter().flatten().count(), 1);
+                assert_eq!(guest.carried, Some(ItemStack::new("missing:item", 1)));
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn empty_cursor_results_gate_direct_clicks_but_keep_normal_takes() {
+        with_game(|game| {
+            let window = backpack_menu(game);
+            let menu = game.menu(123, window).unwrap();
+            let mut places = held_places(Hand::Main, 0..3);
+            game.player_back_mod_menu_slots(menu.fields().player, window, places.clone())
+                .unwrap();
+            // Put five stone in the output, keeping an identical stack on the cursor.
+            assert!(game.place_menu_click(123, window, 27, 0, 0));
+            for _ in 0..5 {
+                assert!(game.place_menu_click(123, window, 2, 1, 0));
+            }
+            places[2] = places[2].into_result();
+            game.player_back_mod_menu_slots_with_empty_cursor(
+                menu.fields().player,
+                window,
+                places,
+                vec![2],
+            )
+            .unwrap();
+            for (mode, button) in [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 40), (6, 0)] {
+                // Even clicks normally dispatched to the mod must stop here.
+                assert!(game.place_menu_click(123, window, 2, button, mode));
+                assert_eq!(held_slot(2).amount(game), 5, "mode {mode} button {button}");
+                assert_eq!(menu.cursor().amount(game), 59);
+            }
+            // Unmapped stacks are not empty just because the API cannot expose them.
+            edit_guest(game, |guest| {
+                guest.carried = Some(ItemStack::new("missing:item", 1));
+            });
+            assert!(game.place_menu_click(123, window, 2, 0, 1));
+            assert_eq!(held_slot(2).amount(game), 5);
+            assert_eq!(
+                game.menu_carried(menu),
+                Some(Some(ItemStack::new("missing:item", 1)))
+            );
+            edit_guest(game, |guest| guest.carried = None);
+            assert!(!game.place_menu_click(123, window, 2, 40, 2));
+            assert!(game.place_menu_click(123, window, 2, 1, 0));
+            assert_eq!(menu.cursor().amount(game), 3);
+            assert_eq!(held_slot(2).amount(game), 2);
+            assert!(game.place_menu_click(123, window, 0, 0, 0));
+            assert_eq!(held_slot(0).amount(game), 3);
+            assert!(game.place_menu_click(123, window, 2, 0, 1));
+            assert_eq!(held_slot(2).amount(game), 0);
+            assert_eq!(menu.cursor().amount(game), 0);
+            let guest = game.lan.as_ref().unwrap().hub.guest(1).unwrap();
+            assert_eq!(
+                guest
+                    .inventory
+                    .iter()
+                    .flatten()
+                    .filter(|s| &*s.item == "minecraft:stone")
+                    .map(|s| s.count)
+                    .sum::<u32>(),
+                2
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn empty_cursor_policy_is_atomic_and_lasts_one_binding() {
+        with_game(|game| {
+            let window = backpack_menu(game);
+            let menu = game.menu(123, window).unwrap();
+            let player = menu.fields().player;
+            let mut places = held_places(Hand::Main, 0..3);
+            places[1] = MenuSlotPlace::Decoration;
+            places[2] = places[2].into_result();
+            game.player_back_mod_menu_slots_with_empty_cursor(
+                player,
+                window,
+                places.clone(),
+                vec![2],
+            )
+            .unwrap();
+            assert!(game.place_menu_click(123, window, 27, 0, 0));
+            for index in [0, 1, 3] {
+                assert_eq!(
+                    game.player_back_mod_menu_slots_with_empty_cursor(
+                        player,
+                        window,
+                        places.clone(),
+                        vec![index]
+                    ),
+                    Err(MenuSlotBackRefusal::PlaceUnresolved { index })
+                );
+                assert!(game.place_menu_click(123, window, 2, 40, 2));
+                assert!(!game.place_menu_click(123, window, 1, 40, 2));
+            }
+            game.player_back_mod_menu_slots(player, window, places)
+                .unwrap();
+            assert!(!game.place_menu_click(123, window, 2, 40, 2));
+            assert_eq!(menu.cursor().amount(game), 64);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn ordinary_result_pickup_never_spills_past_the_cursor() {
+        with_game(|game| {
+            let window = backpack_menu(game);
+            let menu = game.menu(123, window).unwrap();
+            let mut places = held_places(Hand::Main, 0..2);
+            game.player_back_mod_menu_slots(menu.fields().player, window, places.clone())
+                .unwrap();
+            assert!(game.place_menu_click(123, window, 27, 0, 0));
+            for _ in 0..4 {
+                assert!(game.place_menu_click(123, window, 1, 1, 0));
+            }
+            places[1] = places[1].into_result();
+            game.player_back_mod_menu_slots(menu.fields().player, window, places)
+                .unwrap();
+            edit_guest(game, |guest| {
+                guest.carried = Some(ItemStack::new("minecraft:stone", 63));
+            });
+            for button in [0, 1] {
+                assert!(game.place_menu_click(123, window, 1, button, 0));
+                assert_eq!(held_slot(1).amount(game), 4);
+                assert_eq!(menu.cursor().amount(game), 63);
+                let guest = game.lan.as_ref().unwrap().hub.guest(1).unwrap();
+                assert_eq!(guest.inventory.iter().flatten().count(), 1);
+            }
+            edit_guest(game, |guest| {
+                guest.carried = Some(ItemStack::new("minecraft:stone", 60));
+            });
+            assert!(game.place_menu_click(123, window, 1, 0, 0));
+            assert_eq!(held_slot(1).amount(game), 0);
+            assert_eq!(menu.cursor().amount(game), 64);
         });
     }
 
@@ -2481,6 +2699,7 @@ pub(super) mod tests {
                 window,
                 places: held_places(Hand::Main, 0..27),
                 take_only: vec![false; 27],
+                empty_cursor_outputs: Vec::new(),
                 last_stacks: vec![None; 27],
                 initialized: false,
                 locked: Some(0),
