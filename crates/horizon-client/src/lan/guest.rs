@@ -613,9 +613,8 @@ pub struct Guest {
     /// Converted tracking stacks, invalidated when their full source stack changes.
     pub equipment_cache: super::equipment_cache::EquipmentCache,
     pub selected: usize,
+    /// The cursor belongs to this player, including between menu clicks.
     pub carried: Option<ItemStack>,
-    /// The inventory was full when quarantine prevented dropping this cursor.
-    pub retained_cursor: bool,
     /// Held inputs from closed menus waiting for an empty inventory slot.
     pub retained_inputs: Vec<ItemStack>,
     pub provenance_print: u64,
@@ -1211,7 +1210,6 @@ impl Guest {
             equipment_cache: Default::default(),
             selected: 0,
             carried: None,
-            retained_cursor: false,
             retained_inputs: Vec::new(),
             provenance_print: 0,
             provenance_observation: None,

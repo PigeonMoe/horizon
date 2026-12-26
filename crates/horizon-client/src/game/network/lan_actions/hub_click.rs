@@ -2354,6 +2354,33 @@ mod provenance_tests {
     }
 
     #[test]
+    fn the_saved_player_census_counts_the_cursor_but_not_the_crafting_grid() {
+        use horizon_client::lan::provenance::CURSOR_SLOT;
+        use horizon_core::provenance::StackId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (sink, mut host) = ledger(dir.path());
+        let mut guest = new_guest(1, PLAYER);
+        let mut stack = ItemStack::new("minecraft:diamond", 5);
+        stack.stack_id = StackId::from_raw(sink.reserve(1).start);
+        guest.carried = Some(stack.clone());
+        guest.craft_grid[0] = Some(ItemStack::new("minecraft:stick", 1));
+        let mut view = host.census_view(&maximum);
+        view.player(&mut guest, true, false);
+        let held = view.finish();
+        assert_eq!(held.len(), 1);
+        assert!(matches!(
+            held[0].at,
+            Location::PlayerSlot {
+                player: PLAYER,
+                slot: CURSOR_SLOT,
+            }
+        ));
+        assert!(held[0].id.same_id(stack.stack_id));
+        assert_eq!(held[0].count, 5);
+    }
+
+    #[test]
     fn provenance_logout_vehicle_cargo_round_trips_in_the_player_census() {
         use horizon_core::{geometry::Vec3, nbt::Tag, provenance::StackId};
         let dir = tempfile::tempdir().unwrap();

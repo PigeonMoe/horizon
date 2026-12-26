@@ -2842,7 +2842,8 @@ mod hub_tests {
         let initial = packets(&mine);
         hub.guests.update(0, |player| {
             player.inventory[0] = Some(stack(3));
-            player.carried = None;
+            // A resumed cursor is hidden along with the rest of the inventory.
+            player.carried = Some(stack(4));
             player.arrival_handover = Some(19);
             player.imported = true;
         });
@@ -2877,6 +2878,7 @@ mod hub_tests {
                     let items: Vec<_> = packet.items.into_iter().flatten().collect();
                     assert_eq!(items.len(), 1);
                     assert_eq!(items[0].count, 3);
+                    assert_eq!(packet.carried.unwrap().count, 4);
                     received = true;
                 }
                 Ok(C::RemoveMobEffect(packet)) if packet.effect == 0 => unblinded = true,
@@ -3525,6 +3527,68 @@ mod hub_tests {
             hub.guests[1].inventory[0].is_none(),
             "the record's stone must not come"
         );
+    }
+
+    #[test]
+    fn a_partial_import_takes_the_cursor_and_retained_inputs_only_with_the_inventory() {
+        use crate::{items::ItemStack, lan::playerdata};
+        use horizon_core::provenance::{StackId, with_disk_codec};
+
+        let mut cursor = ItemStack::new("minecraft:diamond", 3);
+        cursor.stack_id = StackId::new(1, 51);
+        let mut input = ItemStack::new("minecraft:iron_ingot", 7);
+        input.stack_id = StackId::new(1, 52);
+        let incoming = ItemStack::new("minecraft:emerald", 2);
+        let inputs = vec![ItemStack::new("minecraft:gold_ingot", 4)];
+        for part in ["experience", "inventory"] {
+            for populated in [true, false] {
+                let (record, mut hub, _mine) = held_with_a_record_of(
+                    |g| {
+                        g.xp_level = 19;
+                        if populated {
+                            g.carried = Some(incoming.clone());
+                            g.retained_inputs = inputs.clone();
+                        }
+                    },
+                    None,
+                );
+                hub.guests.update(0, |g| {
+                    g.xp_level = 5;
+                    g.carried = Some(cursor.clone());
+                    g.retained_inputs = vec![input.clone()];
+                    g.saved = Some(with_disk_codec(|| playerdata::player_tag(g)));
+                });
+                let request = serde_json::json!({ "record": record, "parts": [part] });
+                import_player(&mut hub, UUID_N, &request).unwrap();
+                let placed = &hub.guests[0];
+                assert!(placed.placed && !placed.held);
+                // The old target compound survives partial imports. The next save must
+                // still reflect the new inventory, even when the source had no cursor.
+                let (mut loaded, _rx) = guest(3, UUID_N, "Alex");
+                with_disk_codec(|| {
+                    let level = playerdata::saved_player(playerdata::player_tag(placed));
+                    playerdata::apply(&mut loaded, &level, &Default::default());
+                });
+                for g in [placed, &loaded] {
+                    if part == "experience" {
+                        assert_eq!(g.xp_level, 19);
+                        let restored = g.carried.as_ref().unwrap();
+                        assert_eq!(restored, &cursor);
+                        assert_eq!(g.retained_inputs.as_slice(), std::slice::from_ref(&input));
+                        assert!(restored.stack_id.same_id(cursor.stack_id));
+                        assert!(g.retained_inputs[0].stack_id.same_id(input.stack_id));
+                    } else {
+                        assert_eq!(g.xp_level, 5);
+                        if populated {
+                            assert_eq!(g.carried.as_ref(), Some(&incoming));
+                            assert_eq!(g.retained_inputs, inputs);
+                        } else {
+                            assert!(g.carried.is_none() && g.retained_inputs.is_empty());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

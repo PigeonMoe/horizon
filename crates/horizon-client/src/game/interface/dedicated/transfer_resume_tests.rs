@@ -300,6 +300,124 @@ fn profile_file(world: &Path, authorization: &ReturnAuthorization) -> std::path:
 
 #[test]
 #[ignore = "daily"]
+fn profile_entries_follow_a_double_click_to_the_cursor_through_autosave() {
+    use crate::game::native_player_death::tests::new_guest;
+    use horizon_core::nbt::Compound;
+    use mod_api::{
+        HostTransaction, ItemPlace, ItemResource, MenuReplace, ServerHost, Text,
+        content::crash::{ModCall, enter_native_mod},
+    };
+
+    let world = tempfile::tempdir().unwrap();
+    crate::game::native_guest_turn_tests::with_guests(|game| {
+        game.world_root = world.path().to_owned();
+        let (authorization, _) = seed_committed_return(world.path(), game);
+        let generation = authorization.handover;
+        let id = Identifier::parse_namespaced(PROFILE).unwrap();
+        let dimension = game.dim.id();
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        hub.transfers = Some(arrivals::Transfers::new(phase_settings()));
+        hub.update_guest(12, |guest| guest.dimension = dimension.into())
+            .unwrap();
+
+        let _scope = enter_native_mod(ModCall {
+            id: "example",
+            hook: "test_profile_cursor",
+            part: None,
+        });
+        let host: &mut dyn ServerHost = game;
+        let player = host.player(OWNER).unwrap();
+        let (index, diamonds) = player.inventory_slots(host).unwrap().pop().unwrap();
+        assert_eq!((index, diamonds.count()), (0, 3));
+        let resource = ItemResource::of(&diamonds);
+        let bag = |slots| {
+            Compound::from([(
+                "14".into(),
+                Tag::compound([
+                    ("size", Tag::Int(9)),
+                    ("paper", Tag::Byte(0)),
+                    ("slots", slots),
+                ]),
+            )])
+        };
+        let pair = resource.to_stack(2).unwrap().to_nbt(host).unwrap();
+        let full = bag(Tag::compound([("7", Tag::Compound(pair))]));
+        let empty = bag(Tag::Compound(Compound::new()));
+        let window = host
+            .open_menu(
+                OWNER,
+                1,
+                Text::literal("bag"),
+                vec![],
+                MenuReplace::CloseFirst,
+            )
+            .unwrap()
+            .unwrap();
+        let menu = host.menu(OWNER, window).unwrap();
+        let slot = ItemPlace::MenuSlot { menu, slot: 7 };
+        let cursor = menu.cursor();
+
+        // One diamond already on the cursor, two in the open backpack.
+        host.transaction(|host, tx| {
+            player.set_inventory_slot(host, 0, None).unwrap();
+            assert_eq!(slot.insert(host, tx, &resource, 2), 2);
+            assert_eq!(cursor.insert(host, tx, &resource, 1), 1);
+            host.player_update_transfer_profile_entries(OWNER, &id, generation, full.clone())
+        })
+        .unwrap();
+        let collect = |host: &mut dyn ServerHost, commit: bool| {
+            host.transaction(|host, tx| {
+                assert_eq!(slot.extract(host, tx, &resource, 2), 2);
+                host.player_update_transfer_profile_entries(OWNER, &id, generation, empty.clone())
+                    .unwrap();
+                assert_eq!(cursor.insert(host, tx, &resource, 2), 2);
+                assert_eq!(menu.carried(host), Some(resource.to_stack(3)));
+                commit.then_some(()).ok_or(())
+            })
+        };
+        assert_eq!(collect(host, false), Err(()));
+        assert_eq!(slot.stack(host), resource.to_stack(2));
+        assert_eq!(cursor.stack(host), resource.to_stack(1));
+        assert_eq!(
+            host.player_transfer_profile_entries(OWNER, &id, generation, ""),
+            Ok(full)
+        );
+        collect(host, true).unwrap();
+        assert_eq!(slot.stack(host), None);
+        assert_eq!(menu.carried(host), Some(resource.to_stack(3)));
+        assert!(player.inventory_slots(host).unwrap().is_empty());
+
+        // Only the queued player save reaches disk. Neither a menu close nor
+        // a logout has had a chance to return the cursor to the inventory.
+        let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+        assert_eq!(guest.menu.as_ref().unwrap().window, window);
+        game.player_autosaves.enqueue(guest, world.path());
+        let saved = game.player_autosaves.completed(true);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].uuid, OWNER);
+        assert!(game.player_autosaves.writes_finished().unwrap());
+        let mut fresh = new_guest(22, OWNER);
+        assert!(playerdata::load(
+            &mut fresh,
+            world.path(),
+            &Default::default()
+        ));
+        assert!(fresh.inventory.iter().all(Option::is_none));
+        assert!(fresh.menu.is_none());
+        assert_eq!(fresh.carried, Some(ItemStack::new("minecraft:diamond", 3)));
+        assert_eq!(
+            playerdata::transfer_profile_generation(world.path(), OWNER, fresh.saved.as_ref(), &id),
+            Ok(Some(generation))
+        );
+        assert_eq!(
+            playerdata::transfer_profile_entries(fresh.saved.as_ref(), &id, generation, ""),
+            Ok(empty)
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn profile_entries_follow_the_inventory_through_rollback_and_disconnect() {
     use horizon_client::save::read_dat;
     use horizon_core::nbt::{Compound, Limits, read_named};

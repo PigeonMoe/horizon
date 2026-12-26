@@ -641,12 +641,10 @@ impl Game<'_> {
         }
         let mut stacks: Vec<ItemStack> = Vec::new();
         if !cursor_held {
-            let carried = self.lan.as_mut().and_then(|host| {
-                host.hub.guests.update(gi, |g| {
-                    g.retained_cursor = false;
-                    g.carried.take()
-                })
-            });
+            let carried = self
+                .lan
+                .as_mut()
+                .and_then(|host| host.hub.guests.update(gi, |g| g.carried.take()));
             stacks.extend(carried);
         }
         stacks.extend(grid);
@@ -666,12 +664,10 @@ impl Game<'_> {
         if self.guest_return_held_cursor(gi) {
             return;
         }
-        let carried = self.lan.as_mut().and_then(|host| {
-            host.hub.guests.update(gi, |g| {
-                g.retained_cursor = false;
-                g.carried.take()
-            })
-        });
+        let carried = self
+            .lan
+            .as_mut()
+            .and_then(|host| host.hub.guests.update(gi, |g| g.carried.take()));
         if let Some(c) = carried {
             self.drop_guest_items(gi, vec![c]);
         }
@@ -698,7 +694,6 @@ impl Game<'_> {
             {
                 guest.carried = None;
             }
-            guest.retained_cursor = guest.carried.is_some();
         });
         host.hub.send_inventory(gi);
         true
@@ -713,12 +708,10 @@ impl Game<'_> {
             self.guest_return_retained_inputs(gi);
             return;
         }
-        let carried = self.lan.as_mut().and_then(|host| {
-            host.hub.guests.update(gi, |g| {
-                g.retained_cursor = false;
-                g.carried.take()
-            })
-        });
+        let carried = self
+            .lan
+            .as_mut()
+            .and_then(|host| host.hub.guests.update(gi, |g| g.carried.take()));
         if let Some(c) = carried {
             self.lan_place_back(gi, vec![c]);
             self.guest_return_retained_inputs(gi);

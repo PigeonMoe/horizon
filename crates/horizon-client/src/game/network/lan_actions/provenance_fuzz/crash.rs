@@ -21,7 +21,7 @@ pub(super) struct Saved {
 }
 
 /// The items and IDs a restart can bring back: what the players' files keep (not a crafting
-/// grid, a station's inputs, a trade's payment, or a cursor the server did not retain), the
+/// grid, a station's inputs or a trade's payment), the
 /// blocks, the ground, the displays, the mobs and the away player's file.
 fn lasting(game: &Game<'_>) -> Saved {
     fn count(stack: &ItemStack, saved: &mut Saved) {
@@ -45,9 +45,8 @@ fn lasting(game: &Game<'_>) -> Saved {
     for guest in &game.lan.as_ref().unwrap().hub.guests {
         let slots = (guest.inventory.iter())
             .chain(&guest.armor)
-            .chain([&guest.offhand])
-            .chain(&guest.ender_items)
-            .chain(guest.retained_cursor.then_some(&guest.carried));
+            .chain([&guest.offhand, &guest.carried])
+            .chain(&guest.ender_items);
         stacks.extend(slots.flatten().cloned());
         stacks.extend(guest.retained_inputs.iter().cloned());
     }
@@ -399,7 +398,6 @@ impl Fuzz {
                     guest.armor.fill(None);
                     guest.offhand = None;
                     guest.carried = None;
-                    guest.retained_cursor = false;
                     guest.craft_grid.fill(None);
                     guest.ender_items.fill(None);
                     guest.retained_inputs.clear();

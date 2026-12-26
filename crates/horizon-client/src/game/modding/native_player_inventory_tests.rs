@@ -620,11 +620,27 @@ fn an_unknown_item_leaves_the_rest_of_the_inventory_readable() {
         let host = game.lan.as_mut().unwrap();
         let index = host.hub.guests.iter().position(|g| g.conn == 13).unwrap();
         host.hub.guests.update(index, |g| {
-            g.inventory[9] = Some(horizon_client::items::ItemStack::new("missing:item", 1));
+            let missing = horizon_client::items::ItemStack::new("missing:item", 1);
+            g.inventory[9] = Some(missing.clone());
+            g.offhand = Some(missing);
         });
+        for slot in [8, 9, 40] {
+            assert_eq!(game.player_inventory_slot_empty(b, slot), Some(false));
+        }
+        assert_eq!(game.player_inventory_slot_empty(b, 7), Some(true));
+        assert_eq!(game.player_inventory_slot_empty(b, 43), None);
+        game.as_guest(13, |game| {
+            let host: &dyn mod_api::ServerHost = game;
+            assert_eq!(host.player_inventory_slot_empty(b, 9), Some(false));
+            assert_eq!(host.player_inventory_slot_empty(b, 40), Some(false));
+            assert_eq!(host.player_inventory_slot_empty(b, 7), Some(true));
+        })
+        .unwrap();
         assert_eq!(b.inventory_slots(game), Some(vec![(8, blade.clone())]));
         assert_eq!(b.inventory(game), Some(vec![blade.clone()]));
         assert_eq!(b.take_inventory(game), Ok(vec![(8, blade)]));
+        assert_eq!(game.player_inventory_slot_empty(b, 8), Some(true));
+        assert_eq!(game.player_inventory_slot_empty(b, 40), Some(false));
         let g = guest(game, 13);
         assert!(g.inventory[8].is_none(), "the blade was taken");
         assert_eq!(

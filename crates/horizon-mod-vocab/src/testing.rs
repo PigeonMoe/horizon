@@ -368,6 +368,20 @@ impl crate::prelude::PlayersHost for FakeHost {
 }
 
 impl crate::prelude::PlayersServerHost for FakeHost {
+    fn player_inventory_slot_empty(&self, player: PlayerRef, slot: u32) -> Option<bool> {
+        if self.players.handle(player.uuid())? != player {
+            return None;
+        }
+        let key = match slot {
+            0..=35 | 41..=42 => slot as i32,
+            36..=39 => slot as i32 + 64,
+            40 => -106,
+            _ => return None,
+        };
+        let slots = &self.players.get(player.uuid())?.slots;
+        Some(slots.get(&key).is_none_or(|stack| stack.count() == 0))
+    }
+
     fn player_frozen_handover(&self, owner: u128) -> Option<u128> {
         self.frozen_player_handovers.get(&owner).copied()
     }

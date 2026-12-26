@@ -8,7 +8,7 @@
 //!
 //! | part | what it sets |
 //! | --- | --- |
-//! | `inventory` | the inventory, armour, off hand and the selected slot |
+//! | `inventory` | the inventory, armour, off hand, selected slot, cursor and retained menu inputs |
 //! | `ender_chest` | the ender chest |
 //! | `experience` | the level, the progress, the total and the seed |
 //! | `health` | health and absorption, food, saturation, exhaustion and its timer, and the body's air, fire and freezing |
@@ -27,7 +27,7 @@ use super::{
     playerdata, profile_sections,
     profile_storage::{self, PreparedProfiles},
 };
-use crate::save::Level;
+use crate::{items::ItemStack, save::Level};
 use horizon_core::{
     identifier::Identifier,
     nbt::{Compound, Limits, Tag, read_named},
@@ -475,16 +475,22 @@ struct GameMode {
     abilities: super::abilities::PlayerAbilities,
 }
 
+/// Cursor and retained stacks also belong to the inventory, even though their
+/// save keys live outside the player's Inventory list.
+struct KeptInventory {
+    slots: Vec<Option<ItemStack>>,
+    armor: [Option<ItemStack>; 4],
+    offhand: Option<ItemStack>,
+    selected: usize,
+    equipment: horizon_items::equipment::Equipment,
+    carried: Option<ItemStack>,
+    retained_inputs: Vec<ItemStack>,
+}
+
 /// What the held player has now, for the parts that are not imported.
 struct Kept {
-    inventory: Option<(
-        Vec<Option<crate::items::ItemStack>>,
-        [Option<crate::items::ItemStack>; 4],
-        Option<crate::items::ItemStack>,
-        usize,
-    )>,
-    equipment: Option<horizon_items::equipment::Equipment>,
-    ender: Option<Vec<Option<crate::items::ItemStack>>>,
+    inventory: Option<KeptInventory>,
+    ender: Option<Vec<Option<ItemStack>>>,
     experience: Option<(i32, f32, i32, i32, i32)>,
     health: Option<(f32, Option<f32>, i32, f32)>,
     effects: Option<crate::effects::PlayerEffects>,
@@ -511,15 +517,15 @@ impl Kept {
         let has = |p: &str| parts.contains(&p);
         let all = parts.len() == PARTS.len();
         Kept {
-            inventory: (!has("inventory")).then(|| {
-                (
-                    g.inventory.clone(),
-                    g.armor.clone(),
-                    g.offhand.clone(),
-                    g.selected,
-                )
+            inventory: (!has("inventory")).then(|| KeptInventory {
+                slots: g.inventory.clone(),
+                armor: g.armor.clone(),
+                offhand: g.offhand.clone(),
+                selected: g.selected,
+                equipment: g.equipment.clone(),
+                carried: g.carried.clone(),
+                retained_inputs: g.retained_inputs.clone(),
             }),
-            equipment: (!has("inventory")).then(|| g.equipment.clone()),
             ender: (!has("ender_chest")).then(|| g.ender_items.clone()),
             experience: (!has("experience")).then_some((
                 g.xp_level,
@@ -569,11 +575,14 @@ impl Kept {
     /// Puts back what the import must not have changed.
     fn restore(self, g: &mut Guest, parts: &[&str]) {
         let has = |p: &str| parts.contains(&p);
-        if let Some((inventory, armor, offhand, selected)) = self.inventory {
-            (g.inventory, g.armor, g.offhand, g.selected) = (inventory, armor, offhand, selected);
-        }
-        if let Some(equipment) = self.equipment {
-            g.equipment = equipment;
+        if let Some(inventory) = self.inventory {
+            g.inventory = inventory.slots;
+            g.armor = inventory.armor;
+            g.offhand = inventory.offhand;
+            g.selected = inventory.selected;
+            g.equipment = inventory.equipment;
+            g.carried = inventory.carried;
+            g.retained_inputs = inventory.retained_inputs;
         }
         if let Some(ender) = self.ender {
             g.ender_items = ender;

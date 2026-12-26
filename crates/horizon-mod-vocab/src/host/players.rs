@@ -44,6 +44,13 @@ pub trait PlayersHost {
 /// The server host's methods of the `players` area, implemented by the game and reached through [`ServerHost`].
 #[horizon_mod_api_macros::host_area]
 pub trait PlayersServerHost {
+    /// Whether this exact online inventory slot is empty. Uses the numbers of
+    /// `PlayerRef::inventory_slots` (0..=42, offhand 40). An item missing from
+    /// the mod registry still occupies its slot even though the list omits it.
+    /// Returns None for an invalid slot or a player the server cannot read.
+    #[access(WorldOnly)]
+    fn player_inventory_slot_empty(&self, player: PlayerRef, slot: u32) -> Option<bool>;
+
     /// The current source hand-over id. A durable source fence remains even
     /// when the owner is offline. A held arrival has no source hand-over.
     /// Check this before writing owner-keyed data on someone else's behalf,

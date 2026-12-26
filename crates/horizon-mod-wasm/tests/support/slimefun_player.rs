@@ -143,6 +143,9 @@ impl RecipesHost for PlayerHost {
 }
 
 impl ItemsHost for PlayerHost {
+    fn item_default_component(&self, item: ItemKey, component: &str) -> Option<Tag> {
+        self.game.item_default_component(item, component)
+    }
     fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
         self.game.item_key(id)
     }
@@ -158,6 +161,10 @@ impl KeysBackend for PlayerHost {
 }
 
 impl ItemsBackendMut for PlayerHost {
+    fn game_stack(&mut self, place: &ItemPlace) -> Option<ItemStack> {
+        self.game.game_stack(place)
+    }
+
     fn game_insert(
         &mut self,
         place: &ItemPlace,
@@ -176,6 +183,10 @@ impl PlayersHost for PlayerHost {
 }
 
 impl PlayersServerHost for PlayerHost {
+    fn player_inventory_slot_empty(&self, player: PlayerRef, slot: u32) -> Option<bool> {
+        self.game.player_inventory_slot_empty(player, slot)
+    }
+
     fn permission_query_read(
         &self,
         node: &PermissionNode,

@@ -414,6 +414,53 @@ fn accept_profile(
 }
 
 #[test]
+fn a_cursor_survives_an_autosave_and_is_not_replayed_after_placement() {
+    use horizon_core::provenance::StackId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path();
+    let mut player = guest();
+    let mut stack = ItemStack::new("minecraft:diamond", 5);
+    let id = StackId::new(12, 37);
+    stack.stack_id = id;
+    player.carried = Some(stack);
+    player.craft_grid[0] = Some(ItemStack::new("minecraft:dirt", 2));
+
+    let mut saves = Autosaves::default();
+    assert!(saves.enqueue_disk(&player, world, true));
+    player.inventory[8] = player.carried.take();
+    assert_eq!(saves.completed(true).len(), 1);
+
+    // An interrupted session has no logout or close-menu pass. The snapshot
+    // owns the cursor at enqueue time, separately from the temporary grid.
+    let mut back = guest();
+    assert!(load_disk(&mut back, world, &Default::default(), true));
+    assert!(back.inventory.iter().all(Option::is_none));
+    assert!(back.craft_grid.iter().all(Option::is_none));
+    let held = back.carried.take().expect("the pending pickup");
+    assert_eq!((&*held.item, held.count), ("minecraft:diamond", 5));
+    assert!(held.stack_id.same_id(id));
+    back.inventory[8] = Some(held);
+    assert!(save_disk(&back, world, true));
+
+    let mut placed = guest();
+    assert!(load_disk(&mut placed, world, &Default::default(), true));
+    assert!(placed.carried.is_none());
+    assert!(
+        placed
+            .saved
+            .as_ref()
+            .unwrap()
+            .get(RETAINED_CURSOR)
+            .is_none()
+    );
+    assert_eq!(placed.inventory.iter().flatten().count(), 1);
+    let held = placed.inventory[8].as_ref().unwrap();
+    assert_eq!((&*held.item, held.count), ("minecraft:diamond", 5));
+    assert!(held.stack_id.same_id(id));
+}
+
+#[test]
 fn logout_and_the_previous_autosave_each_pair_the_bag_with_its_inventory() {
     let tmp = tempfile::tempdir().unwrap();
     let world = tmp.path();

@@ -23,25 +23,26 @@ fn inventory_slot(slot: u32) -> Option<Slot> {
     })
 }
 
-/// The non-empty slots, by number, of an inventory laid out as the game keeps it.
-fn numbered(
-    inventory: &[Option<ItemStack>],
-    armor: &[Option<ItemStack>; 4],
-    offhand: &Option<ItemStack>,
-    equipment: &Equipment,
-) -> Vec<(u32, ItemStack)> {
-    (0..SLOTS)
-        .filter_map(|slot| {
-            let stack = match inventory_slot(slot)? {
-                Slot::Inv(i) => inventory.get(i).cloned().flatten(),
-                Slot::Armor(i) => armor[i].clone(),
-                Slot::Offhand => offhand.clone(),
-                Slot::Equipment(i) => equipment.get(i).cloned(),
-                _ => None,
-            };
-            Some((slot, stack.filter(|s| s.count > 0)?))
-        })
-        .collect()
+/// Read the underlying slots before converting items for a mod. An occupied
+/// slot can hold an item whose type is no longer registered on this server.
+struct InventoryView<'a> {
+    inventory: &'a [Option<ItemStack>],
+    armor: &'a [Option<ItemStack>; 4],
+    offhand: &'a Option<ItemStack>,
+    equipment: &'a Equipment,
+}
+
+impl InventoryView<'_> {
+    fn stack(&self, slot: Slot) -> Option<&ItemStack> {
+        let stack = match slot {
+            Slot::Inv(i) => self.inventory.get(i)?.as_ref(),
+            Slot::Armor(i) => self.armor[i].as_ref(),
+            Slot::Offhand => self.offhand.as_ref(),
+            Slot::Equipment(i) => self.equipment.get(i),
+            _ => None,
+        };
+        stack.filter(|s| s.count > 0)
+    }
 }
 
 /// The entries of `entries` whose stack converts for mods. The host converts a returned list
@@ -75,21 +76,44 @@ pub(in crate::game) fn convertible_stacks<T>(
 }
 
 impl Game<'_> {
+    fn player_inventory_view(&self, player: PlayerRef) -> Option<InventoryView<'_>> {
+        if self.remote.is_some() {
+            return None;
+        }
+        Some(match self.player_handle_read(player)? {
+            PlayerRead::Acting { .. } => InventoryView {
+                inventory: &self.inventory,
+                armor: &self.armor,
+                offhand: &self.offhand,
+                equipment: &self.equipment,
+            },
+            PlayerRead::Guest(g) => InventoryView {
+                inventory: &g.inventory,
+                armor: &g.armor,
+                offhand: &g.offhand,
+                equipment: &g.equipment,
+            },
+        })
+    }
+
+    pub(super) fn player_inventory_slot_empty(&self, player: PlayerRef, slot: u32) -> Option<bool> {
+        let view = self.player_inventory_view(player)?;
+        let slot = inventory_slot(slot)?;
+        if matches!(&slot, Slot::Inv(i) if *i >= view.inventory.len()) {
+            return None;
+        }
+        Some(view.stack(slot).is_none())
+    }
+
     /// `Inventory.getItem` for every slot that holds a stack mods can be handed
     /// ([`convertible_stacks`]).
     pub(super) fn player_inventory_slots(
         &self,
         player: PlayerRef,
     ) -> Option<Vec<(u32, ItemStack)>> {
-        if self.remote.is_some() {
-            return None;
-        }
-        let slots = match self.player_handle_read(player)? {
-            PlayerRead::Acting { .. } => {
-                numbered(&self.inventory, &self.armor, &self.offhand, &self.equipment)
-            }
-            PlayerRead::Guest(g) => numbered(&g.inventory, &g.armor, &g.offhand, &g.equipment),
-        };
+        let view = self.player_inventory_view(player)?;
+        let slots =
+            (0..SLOTS).filter_map(|slot| Some((slot, view.stack(inventory_slot(slot)?)?.clone())));
         Some(convertible_stacks(slots, |(_, stack)| stack))
     }
 

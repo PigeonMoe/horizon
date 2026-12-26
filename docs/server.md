@@ -189,6 +189,11 @@ anyone. The reply is `{"ok": true, "held": true, "expected": false}`: whether a 
 whether an expectation was forgotten. It is refused for an id that is neither held nor expected, and leaves a placed
 player alone.
 
+A server autosave records a player's cursor stack with the inventory, even while a menu is open.
+After an interruption the player gets that stack back on the cursor. Placing it or closing the
+menu clears the saved cursor on the next save. An import without `inventory` keeps the destination
+cursor and retained inputs. An inventory import replaces them, including when the source has none.
+
 `player-export <uuid> [freeze]` reads a connected player out of the source server. It first closes the player's open
 menu as vanilla does when a menu closes, in the player's own level (the cursor stack, a crafting table's grid and
 the inventory's own 2x2 grid go back into the inventory, a trade back to its villager; the client is told to close
@@ -265,7 +270,7 @@ by default; see below). The parts, in the order the reply lists them, and what e
 
 | part | sets |
 | --- | --- |
-| `inventory` | the inventory, armour, off hand and selected slot |
+| `inventory` | the inventory, armour, off hand, selected slot, cursor and retained menu inputs |
 | `ender_chest` | the ender chest |
 | `experience` | the level, progress, total and seed |
 | `health` | health and absorption, food, saturation, exhaustion and its timer, and the body's air, fire and freezing |

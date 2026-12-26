@@ -101,7 +101,6 @@ impl Game<'_> {
         let host = self.lan.as_mut()?;
         let gi = host.hub.guests.iter().position(|g| g.conn == conn)?;
         let had = host.hub.guests.update(gi, |guest| {
-            guest.retained_cursor = false;
             guest.carried.take().is_some_and(|stack| stack.count > 0)
         });
         if window == 0 {

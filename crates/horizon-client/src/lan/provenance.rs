@@ -820,7 +820,7 @@ impl<'a> View<'a> {
         }
     }
 
-    pub fn player(&mut self, guest: &mut Guest, ender: bool, cursor: bool) {
+    pub fn player(&mut self, guest: &mut Guest, ender: bool, crafting_grid: bool) {
         let player = guest.uuid;
         for (slot, stack) in guest.inventory.iter_mut().enumerate() {
             self.slot(
@@ -862,16 +862,16 @@ impl<'a> View<'a> {
         for (slot, stack) in (1024..=u16::MAX).zip(&mut guest.retained_inputs) {
             self.stack(Location::PlayerSlot { player, slot }, stack);
         }
-        if cursor || guest.retained_cursor {
-            self.slot(
-                Location::PlayerSlot {
-                    player,
-                    slot: CURSOR_SLOT,
-                },
-                &mut guest.carried,
-            );
-        }
-        if cursor {
+        // The disk census must cover exactly the cursor that playerdata
+        // saves. Only the live view includes the unsaved crafting grid.
+        self.slot(
+            Location::PlayerSlot {
+                player,
+                slot: CURSOR_SLOT,
+            },
+            &mut guest.carried,
+        );
+        if crafting_grid {
             for (slot, stack) in guest.craft_grid.iter_mut().enumerate() {
                 self.slot(
                     Location::PlayerSlot {

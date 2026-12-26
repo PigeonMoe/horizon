@@ -725,13 +725,7 @@ impl Game<'_> {
                 .filter(|gm| window.is_none_or(|w| gm.window == w))?;
             let payment: Vec<ItemStack> =
                 gm.slots[..2].iter_mut().filter_map(Option::take).collect();
-            let carried = host.hub.guests.update(gi, |g| {
-                let carried = g.carried.take();
-                if carried.is_some() {
-                    g.retained_cursor = false;
-                }
-                carried
-            });
+            let carried = host.hub.guests.update(gi, |g| g.carried.take());
             Some((gi, carried.into_iter().chain(payment).collect::<Vec<_>>()))
         });
         if let Some((gi, stacks)) = dead

@@ -365,7 +365,6 @@ pub fn apply(guest: &mut Guest, level: &Level, prototypes: &crate::item_data::It
         .and_then(|tag| tag.get(RETAINED_CURSOR))
         .and_then(crate::save::item_from_nbt)
         .map(clean);
-    guest.retained_cursor = guest.carried.is_some();
     guest.retained_inputs = match level
         .player_extra
         .as_ref()
@@ -984,9 +983,10 @@ pub fn store(guest: &Guest, level: &mut Level, vehicle: Option<Tag>) {
         } else {
             map.remove(&Icon::SAVE_KEY.into());
         }
-        if guest.retained_cursor
-            && let Some(stack) = &guest.carried
-        {
+        // An autosave can land between picking up a stack and closing
+        // the menu. Keep the pickup with its debited slot in this snapshot.
+        // Once it is placed, returned or dropped, erase the previous copy.
+        if let Some(stack) = &guest.carried {
             map.insert(RETAINED_CURSOR.into(), crate::save::item_to_nbt(stack));
         } else {
             map.remove(&RETAINED_CURSOR.into());
