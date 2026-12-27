@@ -3001,19 +3001,9 @@ mod hub_tests {
         uuid: u128,
         request: &serde_json::Value,
     ) -> Result<crate::lan::import::Imported, String> {
-        let bits = |v: f64| format!("{:016x}", v.to_bits());
-        let attributes = horizon_world::attributes::entity::Catalog::from_json(&serde_json::json!({
-            "data_version": horizon_world::WORLD_DATA_VERSION,
-            "attributes": [
-                {"id": "minecraft:max_health", "default": bits(20.0), "min": bits(1.0), "max": bits(max_health), "syncable": true},
-                {"id": "minecraft:max_absorption", "default": bits(0.0), "min": bits(0.0), "max": bits(2048.0), "syncable": true},
-            ],
-            "entities": {},
-        }))
-        .unwrap();
         let done = crate::lan::import::import_player(
             hub,
-            &attributes,
+            &import_attributes(max_health),
             &Default::default(),
             uuid,
             request,
@@ -3022,6 +3012,194 @@ mod hub_tests {
             hub.confirm_arrival(uuid, done.handover)?;
         }
         Ok(done)
+    }
+
+    fn import_attributes(max_health: f64) -> horizon_world::attributes::entity::Catalog {
+        let bits = |v: f64| format!("{:016x}", v.to_bits());
+        horizon_world::attributes::entity::Catalog::from_json(&serde_json::json!({
+            "data_version": horizon_world::WORLD_DATA_VERSION,
+            "attributes": [
+                {"id": "minecraft:max_health", "default": bits(20.0), "min": bits(1.0), "max": bits(max_health), "syncable": true},
+                {"id": "minecraft:max_absorption", "default": bits(0.0), "min": bits(0.0), "max": bits(2048.0), "syncable": true},
+            ],
+            "entities": {},
+        }))
+        .unwrap()
+    }
+
+    fn profiled_arrival() -> (serde_json::Value, Hub, Receiver<Out>) {
+        use horizon_core::nbt::Tag;
+        let (mut record, hub, mine) = held_with_a_record_of(
+            |g| {
+                g.saved = Some(Tag::compound([(
+                    "NeoForgeData",
+                    Tag::compound([
+                        (
+                            "PlayerPersisted",
+                            Tag::compound([
+                                ("example:source", Tag::Int(7)),
+                                ("other:source", Tag::Int(11)),
+                            ]),
+                        ),
+                        (
+                            "DisplacedPlayerPersisted",
+                            Tag::compound([("example:fake", Tag::Int(8))]),
+                        ),
+                    ]),
+                )]));
+            },
+            None,
+        );
+        record["version"] = serde_json::json!(2);
+        record["profiles"] = serde_json::json!([{
+            "id": "example:profile", "version": 1, "payload": "AQ=="
+        }]);
+        (
+            serde_json::json!({"record": record, "place": false}),
+            hub,
+            mine,
+        )
+    }
+
+    #[test]
+    fn profile_displacement_veto_preserves_the_held_guest_and_retry_projects_only_the_source() {
+        use crate::lan::{import, profile_sections};
+        use horizon_core::nbt::Tag;
+        let (mut input, mut hub, mine) = profiled_arrival();
+        let roster = profile_sections::parse_roster("example:profile@1").unwrap();
+        let local = |status| {
+            Tag::compound([(
+                "NeoForgeData",
+                Tag::compound([
+                    (
+                        "PlayerPersisted",
+                        Tag::compound([
+                            ("example:local", Tag::Int(status)),
+                            ("other:private", Tag::Int(33)),
+                        ]),
+                    ),
+                    (
+                        "DisplacedPlayerPersisted",
+                        Tag::compound([("example:fake", Tag::Int(9))]),
+                    ),
+                ]),
+            )])
+        };
+        hub.guests.update(0, |g| g.saved = Some(local(1)));
+        let before = crate::lan::playerdata::player_tag(&hub.guests[0]);
+        let incoming = Tag::compound([("example:source", Tag::Int(7))]);
+        for explicit in [false, true] {
+            if explicit {
+                input["parts"] = serde_json::json!(import::PARTS);
+            }
+            let result =
+                import::stage_required_profiles(&hub, UUID_N, &input, &roster, |_, _, _, data| {
+                    assert_eq!(data.get(&"PlayerPersisted".into()), Some(&incoming));
+                    assert_eq!(
+                        data.get(&"DisplacedPlayerPersisted".into()),
+                        Some(&Tag::compound([("example:local", Tag::Int(1))]))
+                    );
+                    Err("unsettled".into())
+                });
+            assert_eq!(result.err().as_deref(), Some("unsettled"));
+            let guest = &hub.guests[0];
+            assert!(guest.held && !guest.imported && guest.arrival_profiles.is_none());
+            assert_eq!(crate::lan::playerdata::player_tag(guest), before);
+            assert!(ids(&mine).is_empty());
+        }
+
+        hub.guests.update(0, |g| g.saved = Some(local(0)));
+        for first in [true, false] {
+            let stage =
+                import::stage_required_profiles(&hub, UUID_N, &input, &roster, |_, _, _, data| {
+                    let old = first.then(|| Tag::compound([("example:local", Tag::Int(0))]));
+                    assert_eq!(data.get(&"DisplacedPlayerPersisted".into()), old.as_ref());
+                    assert_eq!(data.get(&"PlayerPersisted".into()), Some(&incoming));
+                    Ok([("example:projected".into(), Tag::Int(42))].into())
+                })
+                .unwrap();
+            import::import_player_with_profiles(
+                &mut hub,
+                &import_attributes(1024.0),
+                &Default::default(),
+                UUID_N,
+                &input,
+                stage,
+            )
+            .unwrap();
+            let guest = &hub.guests[0];
+            assert!(guest.held && guest.imported && import::is_profile_import_retry(guest, &input));
+            let data = &guest.arrival_profiles.as_ref().unwrap().player_data;
+            assert_eq!(
+                data.get(&"PlayerPersisted".into()),
+                Some(&Tag::compound([
+                    ("example:projected", Tag::Int(42)),
+                    ("other:source", Tag::Int(11)),
+                ]))
+            );
+            assert_eq!(
+                data.get(&"DisplacedPlayerPersisted".into()),
+                Some(&Tag::compound([("example:fake", Tag::Int(8))]))
+            );
+        }
+    }
+
+    #[test]
+    fn profile_displacement_excludes_partial_imports_missing_saves_and_other_namespaces() {
+        use crate::lan::{import, profile_sections};
+        use horizon_core::nbt::Tag;
+        let (mut input, mut hub, _mine) = profiled_arrival();
+        let roster = profile_sections::parse_roster("example:profile@1").unwrap();
+        let source = Tag::compound([("example:source", Tag::Int(7))]);
+        let local = Tag::compound([("example:local", Tag::Int(8))]);
+        let other = Tag::compound([("other:private", Tag::Int(9))]);
+        for (entries, expected) in [
+            (None, &source),
+            (Some(other), &source),
+            (Some(local.clone()), &local),
+        ] {
+            if expected == &local {
+                input["parts"] = serde_json::json!(["inventory"]);
+            }
+            hub.guests.update(0, |g| {
+                g.saved = entries.map(|entries| {
+                    Tag::compound([(
+                        "NeoForgeData",
+                        Tag::compound([("PlayerPersisted", entries)]),
+                    )])
+                });
+            });
+            import::stage_required_profiles(&hub, UUID_N, &input, &roster, |_, _, _, data| {
+                assert_eq!(data.get(&"PlayerPersisted".into()), Some(expected));
+                assert!(!data.contains_key(&"DisplacedPlayerPersisted".into()));
+                Ok(Default::default())
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn profile_displacement_refuses_invalid_local_mod_data_before_validation() {
+        use crate::lan::{import, profile_sections};
+        use horizon_core::nbt::Tag;
+        let (input, mut hub, _mine) = profiled_arrival();
+        let roster = profile_sections::parse_roster("example:profile@1").unwrap();
+        for saved in [
+            Tag::Byte(1),
+            Tag::compound([("NeoForgeData", Tag::Int(2))]),
+            Tag::compound([(
+                "NeoForgeData",
+                Tag::compound([("PlayerPersisted", Tag::Int(3))]),
+            )]),
+        ] {
+            hub.guests.update(0, |g| g.saved = Some(saved.clone()));
+            let result =
+                import::stage_required_profiles(&hub, UUID_N, &input, &roster, |_, _, _, _| {
+                    panic!("corrupt local player data reached a receiver")
+                });
+            assert!(result.err().unwrap().contains("not a compound"));
+            assert_eq!(hub.guests[0].saved.as_ref(), Some(&saved));
+        }
     }
 
     /// `player-confirm` as the game runs it, without the disk. A request of the unique id alone

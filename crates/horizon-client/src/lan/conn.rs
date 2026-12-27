@@ -2046,6 +2046,7 @@ fn serve_login(
                 config,
                 address,
                 form,
+                payloads: &shared.payload_local,
             });
             (uuid, Vec::new())
         }

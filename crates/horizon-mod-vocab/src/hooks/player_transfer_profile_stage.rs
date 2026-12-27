@@ -3,9 +3,13 @@
 pub trait Hooks {
     /// Validate this package's required section before a held player is imported.
     /// Read `payload` according to its `id` and `schema`; validate it for the
-    /// given `owner`. The candidate compound contains only this package's
-    /// `PlayerPersisted` entries. Answer with this package's complete projected
-    /// entries, or an error. Leaving the reply empty refuses the import.
+    /// given `owner`. The candidate's `PlayerPersisted` contains this package's
+    /// entries from the source on a whole import, or the destination on a
+    /// partial import. Before a whole import first replaces local entries,
+    /// `DisplacedPlayerPersisted` contains this package's nonempty local entries
+    /// for vetoing the loss of unfinished work. It is absent on staged retries.
+    /// Answer with this package's complete projected `PlayerPersisted` entries
+    /// or an error. Leaving the reply empty refuses the import.
     /// The hook receives immutable server services. Its reply is staged and
     /// cannot activate until the destination durably writes the player's file.
     #[hook(

@@ -306,18 +306,32 @@ pub fn stage_required_profiles(
     }
     let (tag, handover) = read_compound(request.record, owner, profile_sections::RECORD_VERSION)?;
     let target = &hub.guests[held_index(hub, owner, handover)?];
-    let candidate = if request.parts.len() == PARTS.len() {
-        Some(&tag)
+    let whole = request.parts.len() == PARTS.len();
+    let mut player_data = if whole {
+        profile_mod_data(Some(&tag))?
     } else {
-        target.saved.as_ref()
-    };
-    let mut player_data = match candidate.and_then(|tag| tag.get("NeoForgeData")) {
-        Some(Tag::Compound(data)) => data.clone(),
-        None => Compound::new(),
-        Some(_) => return Err("the player's mod data is not a compound".into()),
+        profile_mod_data(target.saved.as_ref())?
+    }
+    .cloned()
+    .unwrap_or_default();
+    // A whole import would discard the destination's unsettled transactions.
+    // On a staged retry the held guest already carries the source record.
+    let displaced = if whole && target.arrival_profiles.is_none() {
+        profile_mod_data(target.saved.as_ref())?
+    } else {
+        None
     };
     for section in &sections {
-        let owned = owned_section_pdc(&player_data, &section.id)?;
+        // Construct both views from PlayerPersisted. Never trust a similarly
+        // named root in either save, or copy the local view into the projection.
+        let entries = owned_persisted_entries(&player_data, &section.id)?;
+        let mut owned = Compound::from([("PlayerPersisted".into(), Tag::Compound(entries))]);
+        if let Some(local) = displaced {
+            let old = owned_persisted_entries(local, &section.id)?;
+            if !old.is_empty() {
+                owned.insert("DisplacedPlayerPersisted".into(), Tag::Compound(old));
+            }
+        }
         let replacement = validate(&section.id, section.version, &section.payload, &owned)?;
         replace_section_pdc(&mut player_data, &section.id, replacement)?;
     }
@@ -352,7 +366,21 @@ fn owned_persisted_key(id: &Identifier, key: &horizon_core::nbt::JavaString) -> 
         .is_some_and(|key| key.namespace() == id.namespace())
 }
 
-fn owned_section_pdc(data: &Compound, id: &Identifier) -> Result<Compound, String> {
+fn profile_mod_data(player: Option<&Tag>) -> Result<Option<&Compound>, String> {
+    let Some(player) = player else {
+        return Ok(None);
+    };
+    let Tag::Compound(root) = player else {
+        return Err("the player's saved data is not a compound".into());
+    };
+    match root.get(&"NeoForgeData".into()) {
+        Some(Tag::Compound(data)) => Ok(Some(data)),
+        None => Ok(None),
+        Some(_) => Err("the player's mod data is not a compound".into()),
+    }
+}
+
+fn owned_persisted_entries(data: &Compound, id: &Identifier) -> Result<Compound, String> {
     let owned = match data.get(&"PlayerPersisted".into()) {
         Some(Tag::Compound(entries)) => entries
             .iter()
@@ -362,7 +390,7 @@ fn owned_section_pdc(data: &Compound, id: &Identifier) -> Result<Compound, Strin
         None => Compound::new(),
         Some(_) => return Err("the player's persisted mod data is not a compound".into()),
     };
-    Ok([("PlayerPersisted".into(), Tag::Compound(owned))].into())
+    Ok(owned)
 }
 
 fn replace_section_pdc(

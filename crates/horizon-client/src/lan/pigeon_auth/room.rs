@@ -7,6 +7,7 @@ use crate::{
         data::{CORE_PACK, SyncData},
         hub::game_event::LEVEL_CHUNKS_LOAD_START,
     },
+    raw_payloads::{Local, is_engine},
 };
 use horizon_protocol::{
     connection::Connection,
@@ -14,6 +15,7 @@ use horizon_protocol::{
         Empty, configuration as cfg,
         play::{self, Clientbound as C, Serverbound as S},
     },
+    payload_negotiation::{CHANNEL, Control, Manifest, Phase, RegistrationPhase},
 };
 use std::time::Instant;
 
@@ -49,6 +51,7 @@ impl Room {
         &mut self,
         c: &mut Connection,
         sync: &SyncData,
+        payloads: &Local,
         deadline: Instant,
     ) -> Result<(), Message> {
         let dimension_type = sync
@@ -72,13 +75,22 @@ impl Room {
                 features: sync.features.clone(),
             }),
         )?;
+        // Horizon clients check required channels even in the first, empty
+        // scene. Ask before known packs so their Offer precedes the reply.
+        let declarations = payloads
+            .has_mod_declarations()
+            .then_some(&payloads.manifest);
+        if declarations.is_some() {
+            send_control(c, Control::Query)?;
+        }
         send(
             c,
             cfg::Clientbound::SelectKnownPacks(cfg::SelectKnownPacks {
                 packs: packs.clone(),
             }),
         )?;
-        let cfg::Serverbound::SelectKnownPacks(answer) = metadata(c, &mut self.metadata, deadline)?
+        let cfg::Serverbound::SelectKnownPacks(answer) =
+            metadata(c, &mut self.metadata, deadline, declarations)?
         else {
             return Err(RETRY);
         };
@@ -91,7 +103,7 @@ impl Room {
         send(c, cfg::Clientbound::UpdateTags(sync.tags.clone()))?;
         send(c, cfg::Clientbound::FinishConfiguration(Empty))?;
         if !matches!(
-            metadata(c, &mut self.metadata, deadline)?,
+            metadata(c, &mut self.metadata, deadline, None)?,
             cfg::Serverbound::FinishConfiguration(_)
         ) {
             return Err(RETRY);
@@ -254,19 +266,83 @@ fn decode(id: i32, bytes: &[u8]) -> Result<S, Message> {
     S::decode(id, bytes).map_err(|_| RETRY)
 }
 
+fn send_control(c: &mut Connection, control: Control) -> Result<(), Message> {
+    let packet = cfg::Clientbound::CustomPayload(cfg::CustomPayload {
+        channel: CHANNEL.into(),
+        data: control.encode().map_err(|_| UNAVAILABLE)?,
+    });
+    c.send(&packet.try_encode().map_err(|_| UNAVAILABLE)?)
+        .map_err(|_| TIMEOUT)
+}
+
+// Return only required client declarations actually supported here. No
+// optional engine services, server-only declarations or application traffic.
+// Manifests are sorted by (phase, id) by ManifestBuilder. The normal handshake
+// after admission starts from scratch with both complete manifests.
+fn waiting_offer(local: &Manifest, peer: Manifest) -> Result<Control, Message> {
+    let mut reply = Manifest::builder();
+    for request in peer.entries() {
+        if request.optional() || is_engine(request.phase(), request.id()) {
+            continue;
+        }
+        let key = (request.phase(), request.id());
+        let Ok(index) = local
+            .entries()
+            .binary_search_by(|e| (e.phase(), e.id()).cmp(&key))
+        else {
+            continue;
+        };
+        let entry = &local.entries()[index];
+        if request.version() != entry.version() || request.flow() != entry.flow() {
+            continue;
+        }
+        let phase = match entry.phase() {
+            Phase::Configuration => RegistrationPhase::Configuration,
+            Phase::Play => RegistrationPhase::Play,
+        };
+        reply
+            .register(
+                phase,
+                entry.id(),
+                entry.flow(),
+                entry.version(),
+                entry.optional(),
+            )
+            .map_err(|_| UNAVAILABLE)?;
+    }
+    Ok(Control::Offer(reply.finish().map_err(|_| UNAVAILABLE)?))
+}
+
 // Client information and brand are normally sent only on first configuration.
 // No custom requests or gameplay packets cross the admission boundary.
 fn metadata(
     c: &mut Connection,
     saved: &mut LoginMetadata,
     deadline: Instant,
+    mut declarations: Option<&Manifest>,
 ) -> Result<cfg::Serverbound, Message> {
     for _ in 0..=16 {
         let (id, bytes) = receive(c, deadline)?;
-        if bytes.len() > 8192 {
+        // Only the single requested manifest may exceed the metadata limit.
+        // Use the control codec alone, never a mod's payload registration.
+        let large = bytes.len() > 8192;
+        if large
+            && (declarations.is_none()
+                || id != horizon_protocol::ids::configuration::serverbound::CUSTOM_PAYLOAD)
+        {
             return Err(RETRY);
         }
-        match cfg::Serverbound::decode(id, &bytes).map_err(|_| RETRY)? {
+        match cfg::Serverbound::decode_with_payload_codecs(id, &bytes, &Local::empty().codecs)
+            .map_err(|_| RETRY)?
+        {
+            cfg::Serverbound::CustomPayload(p) if p.channel == CHANNEL => {
+                let local = declarations.take().ok_or(RETRY)?;
+                let Control::Offer(peer) = Control::decode(&p.data).map_err(|_| RETRY)? else {
+                    return Err(RETRY);
+                };
+                send_control(c, waiting_offer(local, peer)?)?;
+            }
+            _ if large => return Err(RETRY),
             cfg::Serverbound::CustomPayload(p) => {
                 if p.channel == "minecraft:brand" {
                     saved.brand = Some((id, bytes));
@@ -277,4 +353,138 @@ fn metadata(
         }
     }
     Err(RETRY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_protocol::{
+        connection::Pipe,
+        payload_negotiation::{Flow, Negotiation},
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn waiting_offer_omits_optional_private_and_incompatible_channels() {
+        let mut local = Manifest::builder();
+        let mut peer = Manifest::builder();
+        for builder in [&mut local, &mut peer] {
+            builder
+                .register(
+                    RegistrationPhase::Common,
+                    "test:needed",
+                    Flow::ToServer,
+                    "1",
+                    false,
+                )
+                .unwrap();
+            builder
+                .register(
+                    RegistrationPhase::Play,
+                    "test:optional",
+                    Flow::ToServer,
+                    "1",
+                    true,
+                )
+                .unwrap();
+        }
+        local
+            .register(
+                RegistrationPhase::Play,
+                "test:private",
+                Flow::ToServer,
+                "1",
+                true,
+            )
+            .unwrap();
+        let local = local.finish().unwrap();
+        let offer = |peer| waiting_offer(&local, peer).unwrap_or_else(|e| panic!("{}", e.1));
+        let peer = peer.finish().unwrap();
+        let reply = offer(peer.clone());
+        let Control::Offer(manifest) = &reply else {
+            panic!("expected control offer")
+        };
+        assert_eq!(manifest.entries().len(), 2);
+        assert!(manifest.entries().iter().all(|e| e.id() == "test:needed"));
+        let mut client = Negotiation::new(peer);
+        client.receive(Control::Query).unwrap();
+        client.receive(reply).unwrap();
+        client.finish_allowing_silent_peer().unwrap();
+
+        for (id, flow, version) in [
+            ("test:missing", Flow::ToServer, "1"),
+            ("test:needed", Flow::ToServer, "2"),
+            ("test:needed", Flow::ToClient, "1"),
+        ] {
+            let mut incompatible = Manifest::builder();
+            incompatible
+                .register(RegistrationPhase::Play, id, flow, version, false)
+                .unwrap();
+            let peer = incompatible.finish().unwrap();
+            let mut client = Negotiation::new(peer.clone());
+            client.receive(Control::Query).unwrap();
+            assert!(client.receive(offer(peer)).is_err());
+        }
+    }
+
+    #[test]
+    fn only_one_requested_manifest_can_exceed_the_waiting_room_metadata_limit() {
+        let mut peer = Manifest::builder();
+        for index in 0..1024 {
+            peer.register(
+                RegistrationPhase::Play,
+                &format!("test:option_{index}"),
+                Flow::ToServer,
+                "long_version_name",
+                true,
+            )
+            .unwrap();
+        }
+        let data = Control::Offer(peer.finish().unwrap()).encode().unwrap();
+        assert!(data.len() > 32_767);
+        let packet = cfg::Serverbound::CustomPayload(cfg::CustomPayload {
+            channel: CHANNEL.into(),
+            data,
+        })
+        .try_encode_with_payload_codecs(&Local::empty().codecs)
+        .unwrap();
+        for count in 0..=2 {
+            let (client, server) = Pipe::pair();
+            let mut client = Connection::local(client);
+            let mut server = Connection::local(server);
+            if count >= 1 {
+                client.send(&packet).unwrap();
+            }
+            if count == 2 {
+                // A second Offer must be rejected even when it fits the
+                // ordinary metadata limit. Keep the queued bytes below 64 KiB.
+                client
+                    .send(
+                        &cfg::Serverbound::CustomPayload(cfg::CustomPayload {
+                            channel: CHANNEL.into(),
+                            data: Control::Offer(Manifest::default()).encode().unwrap(),
+                        })
+                        .encode(),
+                    )
+                    .unwrap();
+            }
+            client
+                .send(
+                    &cfg::Serverbound::SelectKnownPacks(cfg::SelectKnownPacks { packs: vec![] })
+                        .encode(),
+                )
+                .unwrap();
+            let result = metadata(
+                &mut server,
+                &mut LoginMetadata::default(),
+                Instant::now() + Duration::from_secs(3),
+                Some(&Manifest::default()),
+            );
+            if count == 2 {
+                assert!(result.is_err());
+            } else {
+                assert!(matches!(result, Ok(cfg::Serverbound::SelectKnownPacks(_))));
+            }
+        }
+    }
 }

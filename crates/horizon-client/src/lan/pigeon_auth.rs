@@ -483,6 +483,7 @@ pub(super) struct Pending<'a> {
     pub config: &'a Config,
     pub address: SocketAddr,
     pub form: Form,
+    pub payloads: &'a crate::raw_payloads::Local,
 }
 
 impl Pending<'_> {
@@ -498,7 +499,7 @@ impl Pending<'_> {
     ) -> Option<LoginMetadata> {
         let mut room = room::Room::default();
         let result = (|| {
-            room.enter(c, sync, deadline)?;
+            room.enter(c, sync, self.payloads, deadline)?;
             self.prompt(c, &mut room, name, uuid, deadline)?;
             room.leave(c, deadline)?;
             c.reader
@@ -1741,10 +1742,17 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_client_with_prepared_registries_leaves_the_login_scene_before_joining() {
+        prepared_client_login(false);
+        crate::raw_payloads::test_support::with_peer(|_| prepared_client_login(true));
+    }
+
+    fn prepared_client_login(required: bool) {
         use crate::{
             lan::NetEvent,
             net::{Event, Session},
+            raw_payloads::test_support::CHANNEL,
         };
+        use horizon_protocol::{attachment_sync, payload_negotiation::Phase};
         use horizon_world::{loot::PackOverlay, native_load_context::DataLoadOrigin};
         use play::{Clientbound as C, Serverbound as S};
 
@@ -1805,6 +1813,14 @@ mod tests {
                 Default::default(),
                 data,
             );
+            for local in [&lan.shared.payload_local, &client.payload_transport().local] {
+                assert_eq!(
+                    local.manifest.entries().iter().any(|entry| {
+                        entry.id() == CHANNEL && entry.phase() == Phase::Play && !entry.optional()
+                    }),
+                    required
+                );
+            }
             let mut forms = Vec::new();
             let mut blinded = false;
             let mut reconfiguring = false;
@@ -1853,6 +1869,17 @@ mod tests {
                                 assert!(loaded && empty && blinded);
                                 assert_eq!(lan.shared.online(), 0);
                                 assert!(lan.poll().is_empty());
+                                let epoch = client.payload_transport().epoch().unwrap();
+                                assert!(
+                                    !epoch
+                                        .peer
+                                        .engine_receives(Phase::Play, attachment_sync::CHANNEL)
+                                );
+                                if required {
+                                    assert!(
+                                        epoch.peer.send_refusal(Phase::Play, CHANNEL).is_none()
+                                    );
+                                }
                                 let title = tag.get("title").unwrap().get("translate").unwrap();
                                 forms.push(title.clone());
                                 // The client only sends changes, including while it
@@ -1902,6 +1929,17 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert_eq!(lan.shared.online(), 1);
+            let epoch = client.payload_transport().epoch().unwrap();
+            assert!(
+                epoch
+                    .peer
+                    .engine_receives(Phase::Play, attachment_sync::CHANNEL)
+            );
+            if required {
+                let player = admitted.unwrap();
+                let server = player.sender.payload_transport().epoch().unwrap();
+                assert!(server.peer.receiver(Phase::Play, CHANNEL).is_ok());
+            }
         });
     }
 }
