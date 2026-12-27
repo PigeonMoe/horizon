@@ -569,6 +569,13 @@ async function readCrash(name) {
 
 let pluginKey;
 let readingPlugins = false;
+let runningAction = false;
+function setPluginBusy(busy) {
+  runningAction = busy;
+  $("plugins").setAttribute("aria-busy", String(busy));
+  for (const control of $("plugins").querySelectorAll("button")) control.disabled = busy;
+}
+
 async function refreshPlugins() {
   if (readingPlugins) return;
   readingPlugins = true;
@@ -591,6 +598,7 @@ async function refreshPlugins() {
         ),
       )));
       pluginKey = key;
+      setPluginBusy(runningAction);
       $("plugin-output").hidden = true;
     }
     status.hidden = plugins.length > 0;
@@ -608,10 +616,14 @@ async function refreshPlugins() {
 }
 
 async function pluginAction(plugin, title, action) {
-  if (!await ask({ title: `${action.label}?`, text: title, ok: "Run" })) return;
-  const output = $("plugin-output");
+  if (runningAction) return;
   const inventory = pluginKey;
+  if (!await ask({ title: `${action.label}?`, text: title, ok: "Run" })) return;
+  if (runningAction || inventory !== pluginKey) return;
+  setPluginBusy(true);
+  const output = $("plugin-output");
   output.hidden = true;
+  output.textContent = "";
   try {
     const reply = await api("POST", "/api/v1/panel/plugins/action", { plugin, action: action.id });
     if (inventory !== pluginKey) return;
@@ -620,6 +632,8 @@ async function pluginAction(plugin, title, action) {
   } catch (e) {
     if (e instanceof SignedOut) show("signed-out");
     toast(e.message, true);
+  } finally {
+    setPluginBusy(false);
   }
 }
 

@@ -7,10 +7,10 @@ PigeonMoe 的 `Horizon` 分支基于 [Horizon 26.4.1](https://github.com/horizon
 | 项目 | 旧版对照 | 26.4.1 候选版 | 部署方式 |
 | --- | --- | --- | --- |
 | Horizon | `50888ff47` | 使用本分支，须包含两个插件清单中的 SDK 提交 | 使用同一次构建的服务端程序和动态库 |
-| Slimefun | `76ae29ad8` | [`0.1.0-dev.86`](https://github.com/PigeonMoe/Slimefun/tree/codex/horizon-26.4.1/horizon) | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
-| PurtmarsArea | `7bd2be0` | [`2.1.1-horizon.37`](https://github.com/PigeonMoe/PurtmarsArea/releases/tag/v2.1.1-horizon.37) | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
+| Slimefun | `76ae29ad8` | [`0.1.0-dev.100`](https://github.com/PigeonMoe/Slimefun/tree/codex/horizon-26.4.1/horizon) | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
+| PurtmarsArea | `7bd2be0` | [`2.1.1-horizon.39`](https://github.com/PigeonMoe/PurtmarsArea/releases/tag/v2.1.1-horizon.39) | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
 
-[PigeonAuth 与面板 HTTPS](pigeonauth.md) 已接入服务端。认证进程采用 `PigeonMoe/PigeonAuth` 的 `5147389`（0.1.5），独立保存账号。HTTPS 由同机反向代理终止，面板只监听回环地址。未配置时沿用普通正版入口和私有面板。下文的两个游戏插件均不负责登录鉴权。
+[PigeonAuth 与面板 HTTPS](pigeonauth.md) 已接入服务端。认证进程采用 `PigeonMoe/PigeonAuth` 的 `4a66abf`（0.1.7），独立保存账号。HTTPS 由同机反向代理终止，面板只监听回环地址。未配置时沿用普通正版入口和私有面板。下文的两个游戏插件均不负责登录鉴权。
 
 两者均仅在服务端安装。客户端协议兼容性要单独确认。Horizon 的加载器支持原生模组与 WebAssembly 包，不能直接运行 Bukkit、Spigot 或 Paper 插件 JAR。
 
@@ -140,7 +140,7 @@ python3 tools/pigeonmoe_bundle.py --sdk "$WORK/server-sdk" \
 
 ## 打包独立认证服务
 
-在同一主机取得与目标架构一致的 PigeonAuth 0.1.5 源码。将 `PIGEONAUTH` 设置为本地 PigeonAuth 仓库的绝对路径。下面的命令生成新的候选目录，面板只监听本机，游戏端口 25567、面板端口 18133。不会读取现网密钥、下载游戏或改动其他实例。
+在同一主机取得与目标架构一致的 PigeonAuth 0.1.7 源码。将 `PIGEONAUTH` 设置为本地 PigeonAuth 仓库的绝对路径。下面的命令生成新的候选目录，面板只监听本机，游戏端口 25567、面板端口 18133。不会读取现网密钥、下载游戏或改动其他实例。
 
 ```sh
 cd "$HORIZON"
@@ -156,7 +156,7 @@ python3 -B tools/pigeonmoe/probe_services.py "$WORK/services"
 (cd "$WORK/services" && shasum -a 256 -c SHA256SUMS)
 ```
 
-这两个探针仅使用隔离的临时目录。前者在随机回环端口上测试独立认证进程和临时 SQLite 库。后者检查 15 种合法和错误配置，验证预检不会写入世界、游戏设置或 EULA。发布前应按[认证与面板说明](pigeonauth.md)分别准备运行参数。
+这两个探针仅使用隔离的临时目录。前者在随机回环端口上测试独立认证进程和临时 SQLite 库。后者检查 17 种合法和错误配置，验证预检不会写入世界、游戏设置或 EULA。发布前应按[认证与面板说明](pigeonauth.md)分别准备运行参数。
 
 资源工具 `prepare-resources.py` 只用于独立目录。使用 `--check-tools` 核对工具，`--import-prepared DIR` 导入已有资源，或 `--installed MINECRAFT_DIR SERVER_JAR` 配合 JDK 25 准备自己的正式版文件。macOS 主机也可在已解锁的本机用户会话中使用 `--launcher`。该操作在临时目录中创建专用的开发版准备环境，使用已安装的 Horizon 启动器验证正版所有权并下载，临时目录在退出时清理。启动器决定能否读取登录凭据。成功后使用 `--check` 和 `./run-service.sh preflight` 检查候选实例。工具不接受 EULA 或启动游戏。
 
@@ -164,7 +164,7 @@ python3 -B tools/pigeonmoe/probe_services.py "$WORK/services"
 
 默认只加载 Slimefun。无需领地时可省略 `--purtmarsarea` 和相应构建步骤。
 
-带领地包的实例先停服，备份配置、旧插件、玩家档案和世界。若有旧版领地，在插件仓库运行 `python3 scripts/migrate_wasm_data.py "$INSTANCE" --world world`，按实际更换存档目录，旧路径可用 `--source` 指定。核实 `horizon-mod-data/purtmarsarea/areas.yml` 后停用旧版原生领地。将 `optional/purtmarsarea/instance/` 合并到 `instance/`，把 `optional/purtmarsarea/horizon-mods.txt` 的开关合并到实例同名文件，保留其余开关。执行 `./run-service.sh preflight` 核查包、标准库和迁移状态，启用后用 `/pa status` 检查领地数量。预检无法代替游戏内的权限检查。
+带领地包的实例先停服，备份配置、旧插件、玩家档案和世界。若有旧版领地，在整合包根目录运行 `python3 optional/purtmarsarea/migrate_wasm_data.py "$INSTANCE" --world world`，按实际更换存档目录，旧路径可用 `--source` 指定。核实 `horizon-mod-data/purtmarsarea/areas.yml` 后停用旧版原生领地。将 `optional/purtmarsarea/instance/` 合并到 `instance/`，把 `optional/purtmarsarea/horizon-mods.txt` 的开关合并到实例同名文件，保留其余开关。执行 `./run-service.sh preflight` 核查包、标准库和迁移状态，启用后用 `/pa status` 检查领地数量。预检无法代替游戏内的权限检查。
 
 后台检查覆盖编译、包校验、插件注册、登录协议、浏览器会话和模拟行为。资源依赖的 `daily` 用例在 `tools/ci/ignored-tests/` 登记。使用 `horizon-server --dir DIR preflight` 可只读检查旧实例。生产切换前另行核对资源版本、额外插件、玩家档案及完整回滚备份。
 
@@ -174,6 +174,7 @@ python3 -B tools/pigeonmoe/probe_services.py "$WORK/services"
 python3 "$SLIMEFUN/horizon/tools/check-worlds.py" --engine "$HORIZON" --suite pearls
 python3 "$SLIMEFUN/horizon/tools/check-worlds.py" --engine "$HORIZON" --suite plugins
 python3 "$SLIMEFUN/horizon/tools/check-worlds.py" --engine "$HORIZON" --suite regions
+python3 "$SLIMEFUN/horizon/tools/check-worlds.py" --engine "$HORIZON" --suite auth
 ```
 
-另在 `56aab962b` 的 macOS arm64 交付包上用协议 779 自动化客户端验证了登录、重连、指南和便携垃圾桶。测试使用本机白名单临时服。当前分支后续的引擎改动仍需随新版交付包验收，真人客户端和公网部署尚未验证。
+另在 `56aab962b` 的 macOS arm64 交付包上用协议 779 自动化客户端验证了登录、重连、指南和便携垃圾桶。测试使用本机白名单临时服。本分支新增[临时服联机检查](pigeonauth.md#隔离联机验收)，可用新包验证登录、空背包隔离、重启、WASM 菜单和本机 HTTPS 面板。真人客户端和公网部署尚未验证。

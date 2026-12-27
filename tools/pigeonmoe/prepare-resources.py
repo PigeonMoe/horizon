@@ -11,9 +11,12 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "26.4.1"
-TAG = "developer-pigeon-server-tools-" + VERSION
 SUPPORT = ROOT / "prepare"
+sys.path.insert(0, str(SUPPORT / "tools" if SUPPORT.is_dir() else ROOT.parent))
+import lab
+
+VERSION = lab.VERSION
+TAG = "developer-pigeon-server-tools-" + VERSION
 TOOLS = ROOT / "runtime"
 INSTANCE = ROOT / "instance"
 OUT = INSTANCE / "resources"
@@ -181,10 +184,9 @@ def main():
         ):
             (work / k).mkdir()
             env[k] = str(work / k)
-        env.update(
-            HORIZON_NO_AUDIO="1",
+        env = lab.game_env(
+            env,
             HORIZON_NO_TELEMETRY="1",
-            HORIZON_LAUNCHER_NO_SELF_UPDATE="1",
             HORIZON_NO_UPDATE_CHECK="1",
         )
         jhome = (

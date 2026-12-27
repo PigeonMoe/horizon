@@ -12,6 +12,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+EXPECTED_VERSION = "0.1.7"
+
 binary = Path(sys.argv[1]).resolve(strict=True)
 key = secrets.token_hex(32)
 password = secrets.token_hex(18)
@@ -49,12 +51,12 @@ with tempfile.TemporaryDirectory(prefix="hz-auth-check-") as scratch:
             if not select.select([child.stderr], [], [], 15)[0]:
                 raise RuntimeError("sidecar startup timed out")
             match = re.fullmatch(
-                r"PigeonAuth 0\.1\.5 listening on 127\.0\.0\.1:(\d+)", child.stderr.readline().strip()
+                rf"PigeonAuth {re.escape(EXPECTED_VERSION)} listening on 127\.0\.0\.1:(\d+)", child.stderr.readline().strip()
             )
             assert match, "sidecar startup or version mismatch"
             port = int(match[1])
 
-            def request(action=None, secret=key, passwd=None):
+            def request(action=None, secret=key, passwd=None, name="LocalFixture"):
                 c = http.client.HTTPConnection("127.0.0.1", port, timeout=12)
                 try:
                     data = (
@@ -62,7 +64,7 @@ with tempfile.TemporaryDirectory(prefix="hz-auth-check-") as scratch:
                         if not action
                         else json.dumps(
                             {
-                                "name": "LocalFixture",
+                                "name": name,
                                 "uuid": "00000000000040000000000000000002",
                                 "ip": "127.0.0.1",
                                 "action": action,
@@ -97,21 +99,24 @@ with tempfile.TemporaryDirectory(prefix="hz-auth-check-") as scratch:
 
     with running() as send:
         send(secret="invalid")
-        assert send() == "0.1.5"
+        assert send() == EXPECTED_VERSION
         assert send("observe") == "prompt"
         assert send("set", passwd=password) == "ready"
         assert send("set", passwd=password) == "ready"
         assert send("set", passwd=secrets.token_hex(18)) == "denied"
     with running() as send:
-        assert send("observe") == "ready"
+        assert send("observe", name="RenamedUser") == "ready"
+        assert send("set", passwd=password) == "denied"
+        assert send("set", passwd=password, name="RENAMEDuser") == "ready"
     with sqlite3.connect(str(db)) as c:
         assert c.execute("pragma quick_check").fetchone() == ("ok",)
         for table, cols in [
             ("premium", ["uuid", "hash"]),
             ("premium_names", ["name"]),
+            ("profile_bindings", ["revision", "name", "uuid", "verified"]),
             ("offline", ["name", "uuid", "hash"]),
         ]:
             assert [r[1] for r in c.execute("PRAGMA table_info(" + table + ")")] == cols
         assert db.stat().st_mode & 0o077 == 0
     assert password.encode() not in db.read_bytes()
-    print("PigeonAuth 0.1.5 OK: private status, observe, set, retry, reject overwrite, restart, SQLite check")
+    print(f"PigeonAuth {EXPECTED_VERSION} OK: private status, observe, set, retry, reject overwrite, restart, verified rename, SQLite check")

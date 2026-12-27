@@ -129,8 +129,8 @@ async function check() {
     await service.getByText("Service status unavailable").waitFor();
     assert.equal(await rows.count(), 3);
     assert.equal(await service.locator("button").count(), 0);
-    authVersion = "0.1.5";
-    await service.getByText("Service · 0.1.5").waitFor({ timeout: 12000 });
+    authVersion = "0.1.7";
+    await service.getByText("Service · 0.1.7").waitFor({ timeout: 12000 });
     for (const [version, id] of [["test-sf", "slimefun"], ["test-pa", "purtmarsarea"]]) {
       const status = rows.filter({ hasText: version }).locator("button").first();
       await status.click();
@@ -139,9 +139,23 @@ async function check() {
       await page.keyboard.press("Escape");
       await page.locator("#dialog").waitFor({ state: "hidden" });
       assert.equal(commands.length, before);
+      let release;
+      const hold = new Promise((resolve) => { release = resolve; });
+      await page.route("**/api/v1/panel/plugins/action", async (request) => {
+        await hold;
+        await request.continue();
+      }, { times: 1 });
       await status.click();
       await page.click("#dialog-ok");
+      try {
+        await page.locator('#plugins[aria-busy="true"]').waitFor();
+        assert.equal(await rows.locator("button:enabled").count(), 0);
+        assert.equal(await page.locator("#plugin-output").textContent(), "");
+      } finally {
+        release();
+      }
       await page.locator("#plugin-output").filter({ hasText: "Fixture result console " + id + " status" }).waitFor();
+      assert(await status.isEnabled());
       assert.equal(commands.length, before + 1);
       assert.equal(commands.at(-1), "console " + id + " status");
     }

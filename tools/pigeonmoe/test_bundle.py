@@ -53,6 +53,8 @@ class ServerBundle(unittest.TestCase):
                 (root / "src/guide.tsv").write_bytes(b"guide")
                 files["mod.wasm"] += b"guide"
             else:
+                (root.parent / "scripts").mkdir(exist_ok=True)
+                (root.parent / "scripts/migrate_wasm_data.py").write_text("# offline migration")
                 files["data/purtmarsarea/config.yml"] = b"Settings: {}"
                 files["data/purtmarsarea/starter_recipe.json"] = b'{"recipe":true}'
                 if embed_defaults:
@@ -144,7 +146,7 @@ class ServerBundle(unittest.TestCase):
 
         def inputs(root, commit, paths):
             if root == repo:
-                return {"Cargo.toml": b'[package]\nname="pigeon-auth"\nversion="0.1.5"\n',
+                return {"Cargo.toml": b'[package]\nname="pigeon-auth"\nversion="0.1.7"\n',
                         card: b'title = "PigeonAuth"'}.items()
             self.assertEqual(commit, self.build)
             return [(s, b"test") for s in (*paths, "crates/horizon-prepare/src/exporters.rs",
@@ -155,7 +157,7 @@ class ServerBundle(unittest.TestCase):
             calls, proof = self.stage()
         self.assertEqual(calls, ["--slimefun-only"])
         self.assertEqual(proof["enabled_by_default"], ["slimefun"])
-        self.assertEqual(proof["pigeonauth"]["version"], "0.1.5")
+        self.assertEqual(proof["pigeonauth"]["version"], "0.1.7")
         self.assertFalse(proof["pigeonauth"]["configured_by_default"])
         self.assertEqual(proof["panel"]["mode"], "private")
         self.assertTrue((self.output / "instance" / card).is_file())
@@ -163,6 +165,8 @@ class ServerBundle(unittest.TestCase):
         self.assertTrue((self.output / "auth/pigeon-auth").stat().st_mode & 0o100)
         self.assertTrue((self.output / "run-service.sh").stat().st_mode & 0o100)
         self.assertTrue((self.output / "preflight_area.py").is_file())
+        self.assertTrue((self.output / "setup-panel.py").stat().st_mode & 0o100)
+        self.assertFalse(list(self.output.rglob(".panel-access-key")))
         self.assertIn("instance/server.toml", (self.output / "SHA256SUMS").read_text())
 
     def test_two_wasm_plugins_share_std_and_leave_slimefun_enabled_by_default(self):
@@ -180,6 +184,8 @@ class ServerBundle(unittest.TestCase):
         self.assertFalse((overlay / "runtime").exists())
         self.assertFalse((overlay / "instance/horizon-mods.txt").exists())
         self.assertTrue((overlay / "instance/panel-plugins/purtmarsarea.toml").is_file())
+        self.assertEqual((overlay / "migrate_wasm_data.py").read_text(), "# offline migration")
+        self.assertFalse((overlay / "instance/migrate_wasm_data.py").exists())
         self.assertEqual((overlay / "horizon-mods.txt").read_text(), "mod.purtmarsarea:true\n")
         area = overlay / "instance/horizon-mods/purtmarsarea.hmod"
         self.assertEqual(bundle.sdk.sha256(area), proof["plugins"][1]["sha256"])

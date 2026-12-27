@@ -40,6 +40,8 @@ EXEMPT = {
     "test_bed_explosion_parity.py": "starts servers through test_server_knockback_parity.run_side; its Server uses game_environment",
     "port_harness.py": "ports Java code, starts no game",
     "native_dylib_probe.py": "builds the game's executable to read its imports; runs only probe fixtures, never the game",
+    "pigeonmoe/preflight_area.py": "checks for the adjacent server file and reads package metadata, runs no processes",
+    "pigeonmoe/test_bundle.py": "creates empty placeholder programs and mocks subprocess.run in packaging tests",
     "profile_client_e2e.py": "starts its games through agent_control_e2e.scratch, which uses game_env",
 }
 
@@ -106,7 +108,7 @@ class SpawnerTests(unittest.TestCase):
         # suite reparses every file; there is no process-global cache of edits.
         scripts = []
         for path in sorted(TOOLS.rglob("*.py")):
-            if path.name in EXEMPT:
+            if path.name in EXEMPT or path.relative_to(TOOLS).as_posix() in EXEMPT:
                 continue
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             starts_game = bool(SPAWN_MARKERS & set(constants(tree)))

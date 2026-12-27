@@ -3444,6 +3444,7 @@ dependencies = [
  "horizon-core",
  "horizon-java-properties",
  "horizon-protocol",
+ "horizon-system",
  "horizon-world",
  "iana-time-zone",
  "log",
@@ -3467,6 +3468,7 @@ dependencies = [
  "serde",
  "toml 1.2.3+spec-1.1.0",
  "toml_edit 0.25.21+spec-1.1.0",
+ "url",
  "windows-sys 0.61.2",
 ]
 
@@ -3493,6 +3495,8 @@ name = "horizon-system"
 version = "0.1.0"
 dependencies = [
  "horizon-threads",
+ "ureq",
+ "url",
 ]
 
 [[package]]

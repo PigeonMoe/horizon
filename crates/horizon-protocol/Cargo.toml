@@ -44,6 +44,11 @@ path = "examples/probe.rs"
 name = "item_wire_probe"
 path = "examples/item_wire_probe.rs"
 
+# Disposable, authenticated protocol check driven by tools/pigeonmoe/check_loopback.py.
+[[example]]
+name = "pigeon_loopback"
+path = "examples/pigeon_loopback.rs"
+
 [dev-dependencies]
 # The isolated retained-allocation integration test installs the census allocator
 # explicitly; no alloc-census feature unification with production consumers.

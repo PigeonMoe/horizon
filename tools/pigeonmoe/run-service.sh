@@ -54,6 +54,10 @@ case "${1:-}" in
     server|preflight)
         check_area
         if [ -n "${HORIZON_PIGEONAUTH_KEY:-}" ]; then
+            if [ -z "${HORIZON_PIGEONAUTH_OFFLINE_HOST:-}" ] && { [ -e .pigeonauth-host ] || [ -L .pigeonauth-host ]; }; then
+                HORIZON_PIGEONAUTH_OFFLINE_HOST=$(read_secret .pigeonauth-host)
+                export HORIZON_PIGEONAUTH_OFFLINE_HOST
+            fi
             export HORIZON_PIGEONAUTH_URL="${HORIZON_PIGEONAUTH_URL:-http://${PIGEONAUTH_BIND:-127.0.0.1:38721}}"
         fi
         if [ -z "${HORIZON_PANEL_ACCESS_KEY:-}" ] && { [ -e .panel-access-key ] || [ -L .panel-access-key ]; }; then

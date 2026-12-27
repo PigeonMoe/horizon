@@ -8,7 +8,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import lab
+
 bundle = Path(sys.argv[1]).resolve(strict=True)
+required_version = json.loads((bundle / "prepare/research-lock.json").read_text())["minecraft"]["version"]
 template = (
     Path(sys.argv[2] if len(sys.argv) > 2 else bundle / "instance/server.toml")
     .resolve(strict=True)
@@ -36,13 +40,12 @@ with tempfile.TemporaryDirectory(prefix="PigeonMoe 认证检查 ") as root:
             "XDG_CONFIG_HOME",
         )
     }
-    env.update(
+    env = lab.game_env(
+        env,
         PATH="/usr/bin:/bin:/usr/sbin:/sbin",
         HOME=str(root),
         TMPDIR=str(root / "tmp"),
         HORIZON_SERVER_DIR=str(root_config),
-        HORIZON_NO_AUDIO="1",
-        HORIZON_LAUNCHER_NO_SELF_UPDATE="1",
     )
     key, access = secrets.token_hex(28), secrets.token_hex(32)
 
@@ -86,7 +89,7 @@ with tempfile.TemporaryDirectory(prefix="PigeonMoe 认证检查 ") as root:
             facts = json.loads(run.stdout)
             assert all(facts.get(k) is True for k in ("engine_file", "server_config", "panel_enabled")), label
             assert (
-                facts["required_minecraft"] == "26.4.1"
+                facts["required_minecraft"] == required_version
                 and facts["prepared_minecraft"] == mc
                 and facts["transfer_enabled"] is False
                 and facts["resources_ready"] is False
@@ -127,12 +130,17 @@ with tempfile.TemporaryDirectory(prefix="PigeonMoe 认证检查 ") as root:
     link.write_text(access + "\n")
     link.chmod(0o400)
     check("HTTPS with auth", True, True)
+    check("separate keys required", reason="different keys", HORIZON_PANEL_ACCESS_KEY=key)
+    host = root_config / ".pigeonauth-host"
+    host.write_text(env.pop("HORIZON_PIGEONAUTH_OFFLINE_HOST") + "\n")
+    host.chmod(0o600)
+    check("provisioned offline host", True, True)
     p.write_text(https.replace("127.0.0.1:18133", "0.0.0.0:18133"))
     check("public listener refused", reason="invalid server.toml")
     p.write_text(https)
     r = root_config / "resources"
     r.mkdir()
-    for version in ["26.3", "26.4.1"]:
+    for version in ["26.3", required_version]:
         (r / "horizon-resources.json").write_text(json.dumps({"minecraft": version}))
         check("incomplete " + version, True, True, version)
     assert not any(

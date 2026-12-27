@@ -487,6 +487,11 @@ pub(super) fn access(origin: Option<String>) -> Result<Option<PublicAccess>, Str
         .map(|origin| {
             let key = std::env::var(PANEL_ACCESS_KEY_ENV)
                 .map_err(|_| format!("{PANEL_ACCESS_KEY_ENV} is required for panel.public_url"))?;
+            if std::env::var("HORIZON_PIGEONAUTH_KEY")
+                .is_ok_and(|shared| api::same_token(&key, &shared))
+            {
+                return Err("Panel and PigeonAuth require different keys".into());
+            }
             PublicAccess::new(origin, key)
         })
         .transpose()

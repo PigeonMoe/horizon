@@ -14,6 +14,7 @@ import tomllib
 import zipfile
 from pathlib import Path
 
+import lab
 import prebuilt_game as sdk
 
 
@@ -126,6 +127,7 @@ def package(root: Path, name: str, build: str, rustc: str, output: Path, sdk_pat
                     raise ValueError("Both WASM plugins must share the same horizon-wasm-std.wasm")
                 optional = output / "optional" / name
                 instance = optional / "instance"
+                copy(root.parent / "scripts/migrate_wasm_data.py", optional / "migrate_wasm_data.py")
                 # Ship only the new line outside the overlay. Copying the overlay must not clobber other mods.
                 switches = optional / "horizon-mods.txt"
             copy(archive, instance / "horizon-mods" / archive.name)
@@ -203,7 +205,7 @@ def probe(source: Path, identity: dict, output: Path, *, area_kind: str | None) 
                     "HORIZON_LAUNCHER_TRASH", "HORIZON_LAUNCHER_CLIPBOARD", "HORIZON_LAUNCHER_DESKTOP",
                     "XDG_DATA_HOME", "XDG_CONFIG_HOME", "PURTMARSAREA_DATA_DIR"):
             env[key] = str(home / key)
-        env.update(HORIZON_LAUNCHER_NO_SELF_UPDATE="1", HORIZON_NO_AUDIO="1")
+        env = lab.game_env(env)
         if area_kind:
             game = home / "game"
             shutil.copytree(output / "instance", game)
@@ -242,8 +244,8 @@ def services(args: argparse.Namespace, output: Path, build: str) -> dict:
     card = "panel-plugins/pigeonauth.toml"
     auth = dict(sdk.tracked_blobs(args.pigeonauth, revision, ("Cargo.toml", card)))
     package = tomllib.loads(auth["Cargo.toml"].decode())["package"]
-    if (package["name"], package["version"]) != ("pigeon-auth", "0.1.5"):
-        raise ValueError("Expected the PigeonAuth 0.1.5 checkout used to build --pigeonauth-bin")
+    if (package["name"], package["version"]) != ("pigeon-auth", "0.1.7"):
+        raise ValueError("Expected the PigeonAuth 0.1.7 checkout used to build --pigeonauth-bin")
     panel = tomllib.loads(auth[card].decode())
     if panel.get("title") != "PigeonAuth" or panel.get("actions"):
         raise ValueError("Expected a read-only PigeonAuth panel card")
@@ -252,10 +254,13 @@ def services(args: argparse.Namespace, output: Path, build: str) -> dict:
     # Take only tracked inputs from the same SDK commit. Never package account, server or game data.
     entries = {
         "tools/pigeonmoe/candidate-server.toml": "instance/server.toml",
+        "tools/pigeonmoe/setup-panel.py": "setup-panel.py",
         "tools/pigeonmoe/run-service.sh": "run-service.sh",
         "tools/pigeonmoe/preflight_area.py": "preflight_area.py",
         "tools/pigeonmoe/prepare-resources.py": "prepare-resources.py",
+        "tools/lab.py": "prepare/tools/lab.py",
         "docs/pigeonauth.md": "docs/pigeonauth.md",
+        "docs/pigeonmoe-26.4.1.md": "docs/pigeonmoe-26.4.1.md",
         "docs/hosting.md": "docs/hosting.md",
     }
     inputs = (*entries, "mods/horizon/src/test/java", "crates/horizon-prepare", "research-lock.json",
@@ -273,7 +278,7 @@ def services(args: argparse.Namespace, output: Path, build: str) -> dict:
         missing.discard(name)
     if missing:
         raise ValueError(f"Missing preparation files: {sorted(missing)}")
-    for name in ("run-service.sh", "prepare-resources.py"):
+    for name in ("run-service.sh", "prepare-resources.py", "setup-panel.py"):
         (output / name).chmod(0o755)
     return {
         "pigeonauth": {"version": package["version"], "revision": revision,
