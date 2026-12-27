@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 description = "Generated mod API dispatch contract tests"
 
-[dependencies]
+[dev-dependencies]
 horizon-core = { path = "../../horizon-core" }
 horizon-mod-api-macros = { path = "../../horizon-mod-api-macros" }
 horizon-mod-runtime = { path = "../../horizon-mod-runtime" }
