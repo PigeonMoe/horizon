@@ -287,15 +287,30 @@ impl SkinPatch {
         }
     }
 }
-/// A text component written as-is, except for a client older than 1.21.5, whose click and
-/// hover event spelling is 1.21.4's (`component_down`).
+/// Older plugins saved blank lore with an empty sibling list. Vanilla's
+/// ComponentSerialization accepts an absent "extra" but rejects an empty one,
+/// disconnecting the player on the first inventory sync. Project only the text
+/// component itself, leaving saved items and arbitrary custom data alone.
+fn item_text_for_client(t: &Tag) -> Cow<'_, Tag> {
+    if let Tag::Compound(fields) = t
+        && matches!(t.get("extra"), Some(Tag::List(siblings)) if siblings.is_empty())
+    {
+        let mut fields = fields.clone();
+        fields.remove(&horizon_core::nbt::JavaString::from("extra"));
+        return Cow::Owned(Tag::Compound(fields));
+    }
+    Cow::Borrowed(t)
+}
+
+/// A client older than 1.21.5 also needs 1.21.4's click and hover event spelling.
 fn write_text_down(t: &Tag, w: &mut Writer) {
+    let t = item_text_for_client(t);
     if ids::quirks_written().components_before_1_21_5 {
-        let mut t = t.clone();
+        let mut t = t.into_owned();
         crate::adapter::client_session::text_down::component_down(&mut t);
         w.nbt(&t);
     } else {
-        w.nbt(t);
+        w.nbt(&t);
     }
 }
 
@@ -2406,6 +2421,40 @@ impl crate::retained::OwnedHeap for HashedSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_blank_lore_keeps_its_line_but_omits_empty_extra_on_the_wire() {
+        let blank = Tag::compound([("text", Tag::String("".into())), ("italic", Tag::Byte(0))]);
+        let old = Tag::compound([
+            ("text", Tag::String("".into())),
+            ("italic", Tag::Byte(0)),
+            ("extra", Tag::List(vec![])),
+        ]);
+        let styled = Tag::compound([
+            ("text", Tag::String("".into())),
+            ("extra", Tag::List(vec![Tag::String("A".into())])),
+        ]);
+        assert!(matches!(item_text_for_client(&styled), Cow::Borrowed(_)));
+        let make_stack = |line: Tag| {
+            let mut stack = Stack::new(1, 1);
+            stack.added = vec![
+                (component::CUSTOM_NAME, Component::Text(styled.clone())),
+                (component::LORE, Component::Lore(vec![line, styled.clone()])),
+            ];
+            stack
+        };
+        let stored = make_stack(old.clone());
+        let expected = make_stack(blank);
+        let mut wire = Writer::new();
+        Template::write(&stored, &mut wire);
+        let received = Template::read(&mut Reader::new(&wire.data)).unwrap();
+        assert_eq!(received.added, expected.added);
+        assert_eq!(stored.added, make_stack(old).added);
+        assert_eq!(
+            Hashed::create(&stored, &NoNames),
+            Hashed::create(&expected, &NoNames)
+        );
+    }
 
     #[test]
     fn hashed_stacks_go_to_an_older_side_and_back_in_its_ids() {

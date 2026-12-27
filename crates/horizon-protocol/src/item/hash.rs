@@ -76,7 +76,8 @@ fn pick(table: &[&str], id: i32) -> Option<HashCode> {
 }
 /// `ComponentSerialization.CODEC`.
 fn text(tag: &horizon_core::nbt::Tag) -> HashCode {
-    HashOps::from_nbt(tag, &TEXT_BOOLS)
+    // Container clicks must match the component the client actually received.
+    HashOps::from_nbt(&super::item_text_for_client(tag), &TEXT_BOOLS)
 }
 /// `Filterable.codec`: the full record (`Codec.withAlternative` encodes with
 /// the first codec), the filtered variant absent when there is none.
