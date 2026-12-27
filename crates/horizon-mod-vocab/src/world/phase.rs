@@ -1093,6 +1093,7 @@ impl<'a> OwningLoop<'a> {
     }
 
     /// Lend only this action's captured answers, never the game or a mutable handler.
+    // hidden: only the owning server loop installs action-scoped permission answers
     #[doc(hidden)]
     pub fn with_permission_reader(mut self, read: &'a PermissionReader<'a>) -> Self {
         if self.side == LoopSide::Server {

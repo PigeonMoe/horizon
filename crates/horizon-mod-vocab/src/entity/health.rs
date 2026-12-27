@@ -202,12 +202,32 @@ pub struct HurtSource<'a> {
 /// A connected player responsible for an entity's damage, at the time of the
 /// hit. The player's level can differ from the one containing the victim.
 #[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+// exhaustive: the engine and mod hosts pass the complete source snapshot by value
 pub struct DamagePlayer {
     pub uuid: u128,
     pub name: String,
     pub permission: i32,
     pub dimension: String,
     pub position: [f64; 3],
+}
+
+impl DamagePlayer {
+    /// Capture the damage source before permission checks or a region hand-off.
+    pub fn new(
+        uuid: u128,
+        name: String,
+        permission: i32,
+        dimension: String,
+        position: [f64; 3],
+    ) -> Self {
+        Self {
+            uuid,
+            name,
+            permission,
+            dimension,
+            position,
+        }
+    }
 }
 
 /// Which entry of vanilla's `LivingEntity.knockback` a push came through, as

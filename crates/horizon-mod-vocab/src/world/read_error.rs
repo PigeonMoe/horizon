@@ -37,11 +37,19 @@ pub enum SavedBlockAttachment {
 
 /// A detached read of one persisted block and the caller's attachment.
 #[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+// exhaustive: host implementations return both the material and the optional detached value
 pub struct SavedBlock {
     /// The block's namespaced resource id stored in this column.
     pub block: String,
     /// The selected persisted value, if that holder and entry were saved.
     pub attachment: Option<crate::Compound>,
+}
+
+impl SavedBlock {
+    /// Build a detached result from the persisted material and selected value.
+    pub fn new(block: String, attachment: Option<crate::Compound>) -> Self {
+        Self { block, attachment }
+    }
 }
 
 /// Outcome of reading one material with brief Full terrain residency.
@@ -58,6 +66,7 @@ pub enum ExistingFullBlock {
 
 /// Exact physical identity required to replace a mod's saved block entity.
 #[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+// exhaustive: mods match the carrier, attachment name and saved value together
 pub struct SavedBlockEntityMarker {
     /// The block entity's actual block resource id.
     pub carrier: crate::Identifier,
@@ -65,6 +74,21 @@ pub struct SavedBlockEntityMarker {
     pub marker: crate::Identifier,
     /// The complete saved value, including the caller's placement generation.
     pub expected: crate::Compound,
+}
+
+impl SavedBlockEntityMarker {
+    /// Require this carrier and the exact marker value on the physical block entity.
+    pub fn new(
+        carrier: crate::Identifier,
+        marker: crate::Identifier,
+        expected: crate::Compound,
+    ) -> Self {
+        Self {
+            carrier,
+            marker,
+            expected,
+        }
+    }
 }
 
 /// A retained receipt for one conditional saved Full block replacement.
@@ -86,6 +110,7 @@ pub enum SavedBlockReplacement {
 
 /// A caller-owned server attachment that must still describe the installation.
 #[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+// exhaustive: mods supply both the positive and negative guards for a saved write
 pub struct SavedServerAttachmentGuard {
     /// The server attachment's caller-owned resource id.
     pub attachment: crate::Identifier,
@@ -93,6 +118,21 @@ pub struct SavedServerAttachmentGuard {
     pub expected_fields: crate::Compound,
     /// The top-level fields that must be absent.
     pub absent_fields: Vec<String>,
+}
+
+impl SavedServerAttachmentGuard {
+    /// Require matching values and missing fields on a server attachment.
+    pub fn new(
+        attachment: crate::Identifier,
+        expected_fields: crate::Compound,
+        absent_fields: Vec<String>,
+    ) -> Self {
+        Self {
+            attachment,
+            expected_fields,
+            absent_fields,
+        }
+    }
 }
 
 /// The native effects of a verified saved Full replacement.
@@ -126,6 +166,7 @@ pub enum SavedBlockReplacementEffect {
 
 /// The physical holder of a mod-owned inventory marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+// exhaustive: persisted inventory markers live on exactly one of these two holders
 pub enum InventoryMarkerHolder {
     /// A block entity at the endpoint position.
     BlockEntity,
@@ -135,6 +176,7 @@ pub enum InventoryMarkerHolder {
 
 /// Expected installation identity of one endpoint of a mod-owned inventory transfer.
 #[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+// exhaustive: mods and host fixtures construct the full endpoint, including the holder kind
 pub struct InventoryTransferEndpoint {
     /// The block position to verify in the level passed to the policy check.
     pub position: [i32; 3],
@@ -146,6 +188,25 @@ pub struct InventoryTransferEndpoint {
     pub holder: InventoryMarkerHolder,
     /// The full persisted marker, including any installation generation the caller uses.
     pub expected: crate::Compound,
+}
+
+impl InventoryTransferEndpoint {
+    /// Describe an inventory endpoint with a marker identifying the expected machine generation.
+    pub fn new(
+        position: [i32; 3],
+        carrier: crate::Identifier,
+        marker: crate::Identifier,
+        holder: InventoryMarkerHolder,
+        expected: crate::Compound,
+    ) -> Self {
+        Self {
+            position,
+            carrier,
+            marker,
+            holder,
+            expected,
+        }
+    }
 }
 
 /// Why authoritative saved block access could not proceed.

@@ -107,7 +107,7 @@ WallBlock.getFluidState	port	crates/horizon-world/src/registry_fluid.rs::Registr
 WallBlock.createBlockStateDefinition	skip:data		block state definition is data (blocks table in horizon-items)
 WallBlock.rotate	port	crates/horizon-world/src/worldgen/structure.rs::StateTransforms::rotate
 WallBlock.mirror	port	crates/horizon-world/src/worldgen/structure.rs::StateTransforms::mirror
-WeatheringCopper.getFirst	port	crates/horizon-world/src/level/tick.rs::Sim::copper_stepped	all_the_way walk back to the first oxidation stage.
+WeatheringCopper.getFirst	port	crates/horizon-world/src/level/tick.rs::Behaviours::copper_stepped	all_the_way walk back to the first oxidation stage.
 WeatheringCopper.WeatherState.forEach	skip:java		enum iteration helper; Rust walks the state list directly
 WitherSkullBlock.canSpawnMob	inline	crates/horizon-client/src/game/blocks/dispenser.rs::Game::dispense_wither_skull	Height, difficulty and soul base checks are in dispense_wither_skull.
 WitherSkullBlock.getOrCreateWitherFull	inline	crates/horizon-client/src/game/mobs/wither.rs::Game::check_wither_spawn	Full pattern is matched inline in check_wither_spawn.

@@ -48,7 +48,10 @@ impl Res {
     }
 }
 struct Blocks { templated: Vec<BlockStateId> }
-impl Blocks { fn has_flag(&self, s: BlockStateId, _f: u32) -> bool { self.templated.contains(&s) } }
+impl Blocks {
+    fn keeps_block_entity(&self, _n: BlockStateId, _o: BlockStateId) -> bool { false }
+    fn has_flag(&self, s: BlockStateId, _f: u32) -> bool { self.templated.contains(&s) }
+}
 #[derive(Default)] struct Entities(std::collections::HashMap<(i32, i32, i32), BlockEntity>);
 impl std::ops::Deref for Entities { type Target = std::collections::HashMap<(i32, i32, i32), BlockEntity>; fn deref(&self) -> &Self::Target { &self.0 } }
 // BlockEntities::mods_near has its own test in horizon-client-render; here every mod entity is near.
@@ -84,7 +87,6 @@ impl Game {
 }
 struct Sim { b: Blocks, level: GameLevel }
 impl Sim {
-    fn keeps_block_entity(&self, _n: BlockStateId, _o: BlockStateId) -> bool { false }
     fn removes(&self, block_changed: bool, old: BlockStateId, state: BlockStateId, pos: BlockPos) -> bool {
         REMOVAL
     }

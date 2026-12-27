@@ -24,6 +24,8 @@
     "www.microsoft.com": "Microsoft account links, as the vanilla launcher"
   },
   "not_addresses": {
+    "minecraftservices.com": "horizon-system/src/minecraft_services.rs: domain suffix used to select a proxy for the requested official service",
+    "mojang.com": "horizon-system/src/minecraft_services.rs: domain suffix used to select a proxy for the requested official service",
     "discord.com": "horizon-server/src/discord.rs: the hosts a webhook URL the owner gives may have",
     "discordapp.com": "horizon-server/src/discord.rs: webhook URL hosts",
     "ptb.discord.com": "horizon-server/src/discord.rs: webhook URL hosts",

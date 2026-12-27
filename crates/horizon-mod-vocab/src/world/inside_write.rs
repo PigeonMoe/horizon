@@ -208,6 +208,7 @@ impl InsideEffects {
     }
     /// The engine's `LavaCauldronBlock.entityInside` queues its damage after
     /// ignition, in contact order with the other callbacks at that effect.
+    // hidden: only the engine queues the vanilla cauldron damage boundary
     #[doc(hidden)]
     pub fn run_after_lava_ignites(&mut self) {
         self.lava_damage
@@ -222,6 +223,7 @@ impl InsideEffects {
     }
     /// The usual plan and the engine's lava damage boundaries: a boundary of
     /// N means the hit runs after N ordinary actions have been applied.
+    // hidden: only the engine applies vanilla lava contact damage during the sweep
     #[doc(hidden)]
     pub fn take_with_lava_damage(&mut self) -> (Vec<PlannedInside>, Vec<usize>) {
         self.flush_step();

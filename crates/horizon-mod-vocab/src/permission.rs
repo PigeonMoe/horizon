@@ -155,6 +155,7 @@ pub enum NodeDefault {
 /// A serializable declaration from a server mod. It enters the same registry
 /// as nodes added through [`PermissionNodes`], including duplicate checks.
 #[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+// exhaustive: server mods declare exactly one typed node and its fallback
 pub struct PermissionDeclaration {
     /// The exact typed name of the question.
     pub node: PermissionNode,
@@ -162,14 +163,29 @@ pub struct PermissionDeclaration {
     pub default: NodeDefault,
 }
 
+impl PermissionDeclaration {
+    /// Build a declaration for the normal permission registry validation.
+    pub fn new(node: PermissionNode, default: NodeDefault) -> Self {
+        Self { node, default }
+    }
+}
+
 /// An answer with the policy that supplied it. A mod may apply local defaults
 /// to the built-in policy only. Errors and custom decisions never fall back.
 #[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+// exhaustive: test hosts and handlers supply both the answer and the policy that supplied it
 pub struct PermissionRead {
     /// The selected handler's typed answer.
     pub value: PermissionValue,
     /// True if this server selected the built-in operator level policy.
     pub builtin: bool,
+}
+
+impl PermissionRead {
+    /// Preserve the policy origin with the answer so overrides only apply to the built-in policy.
+    pub fn new(value: PermissionValue, builtin: bool) -> Self {
+        Self { value, builtin }
+    }
 }
 
 /// The collector `permission_gather_nodes` passes: it declares one typed node with its default.

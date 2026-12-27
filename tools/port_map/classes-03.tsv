@@ -243,7 +243,7 @@ LeafLitterBlock.canBeReplaced	port	crates/horizon-world/src/level/place.rs::Sim:
 LeafLitterBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Signals::can_survive_class
 LeafLitterBlock.createBlockStateDefinition	skip:data		block state definition is data (blocks table in horizon-items)
 LeafLitterBlock.rotate	port	crates/horizon-world/src/worldgen/structure.rs::StateTransforms::rotate
-LilyPadBlock.entityInside	port	crates/horizon-client/src/game.rs::GameLevel::boat_trigger_boxes	ticked in #3516; `LilyPadBlock.entityInside` is cited at crates/horizon-client/src/game.rs:878
+LilyPadBlock.entityInside	port	crates/horizon-client/src/game/blocks/block_ticks.rs::Game::tick_blocks_with_scratch	LilyPadBlock.entityInside checks each pad intersected by each boat before allowing the break.
 LilyPadBlock.mayPlaceOn	port	crates/horizon-world/src/level/survive.rs::Signals::may_place_on
 MagmaBlock.stepOn	port	crates/horizon-client/src/mobs/ai.rs::effects_from_blocks	a mob on the ground on magma takes the hot-floor point; the player's is in motion.rs
 MangrovePropaguleBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Signals::can_survive_class

@@ -197,6 +197,7 @@ impl Drop for RestoreControllers {
     }
 }
 
+// no wire: in-process transaction snapshots belong to the test host
 /// Profile changes saved with the fake player's inventory for one generation.
 pub type FakeProfileEntries = BTreeMap<(u128, crate::Identifier, u128), Compound>;
 

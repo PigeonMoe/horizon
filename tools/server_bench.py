@@ -736,7 +736,9 @@ def copy_world(source, target):
     if not (source / 'level.dat').is_file():
         raise RuntimeError(f'{source} is not a world folder (no level.dat)')
     started = time.time()
-    if os.name == 'nt':
+    # GNU cp's --reflink is unavailable on macOS. Use the platform copy
+    # implementation there as well, preserving links inside the source world.
+    if sys.platform != 'linux':
         shutil.copytree(source, target, symlinks=True)
     else:
         try:
