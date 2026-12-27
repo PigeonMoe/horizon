@@ -121,7 +121,9 @@ pub(super) fn run(client: &mut Connection) {
             }
             C::OpenScreen(p) => {
                 window = p.container;
-                println!("MENU {}", text(&p.title).replace(['\r', '\n'], " "));
+                let title = text(&p.title);
+                assert!(!title.contains("pigeonmoe:life_skills_menu"));
+                println!("MENU {}", title.replace(['\r', '\n'], " "));
             }
             C::ContainerClose(_) => window = 0,
             C::SystemChat(p) => println!("CHAT {}", text(&p.content).replace(['\r', '\n'], " ")),

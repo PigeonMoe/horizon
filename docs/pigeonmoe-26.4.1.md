@@ -7,8 +7,8 @@ PigeonMoe 的 `Horizon` 分支基于 [Horizon 26.4.1](https://github.com/horizon
 | 项目 | 旧版对照 | 26.4.1 候选版 | 部署方式 |
 | --- | --- | --- | --- |
 | Horizon | `50888ff47` | 使用本分支，须包含两个插件清单中的 SDK 提交 | 使用同一次构建的服务端程序和动态库 |
-| Slimefun | `76ae29ad8` | [`0.1.0-dev.100`](https://github.com/PigeonMoe/Slimefun/tree/codex/horizon-26.4.1/horizon) | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
-| PurtmarsArea | `7bd2be0` | [`2.1.1-horizon.39`](https://github.com/PigeonMoe/PurtmarsArea/releases/tag/v2.1.1-horizon.39) | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
+| Slimefun | `76ae29ad8` | [`0.1.0-dev.100`](https://github.com/PigeonMoe/Slimefun/releases/tag/horizon-v0.1.0-dev.100) | `horizon-mods/slimefun.hmod`，游戏目录中的 `horizon-mods.txt` 添加 `mod.slimefun:true`，配套标准库放在引擎程序旁 |
+| PurtmarsArea | `7bd2be0` | [`2.1.1-horizon.40`](https://github.com/PigeonMoe/PurtmarsArea/releases/tag/v2.1.1-horizon.40) | 可选服务端 WASM 包 `horizon-mods/purtmarsarea.hmod`，开关 `mod.purtmarsarea:true`，与 Slimefun 共用标准库 |
 
 [PigeonAuth 与面板 HTTPS](pigeonauth.md) 已接入服务端。认证进程采用 `PigeonMoe/PigeonAuth` 的 `4a66abf`（0.1.7），独立保存账号。HTTPS 由同机反向代理终止，面板只监听回环地址。未配置时沿用普通正版入口和私有面板。下文的两个游戏插件均不负责登录鉴权。
 

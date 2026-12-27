@@ -116,6 +116,11 @@ class Player:
         self.expect("^MENU .*领地核心")
         self.expect("^CONTENT 45 [1-9]")
         self.send("close")
+        self.send("cmd pa travel")
+        self.expect("^MENU 领地传送$")
+        self.expect("^CONTENT 90 [1-9]")
+        self.send("close")
+        print("PASS vanilla claim travel menu with one or more destinations")
 
     def collect_rune(self, console, slot):
         # Paper's dropItemNaturally adds a random offset and velocity. The
