@@ -232,14 +232,8 @@ def probe(source: Path, identity: dict, output: Path, *, area_kind: str | None) 
     program.unlink()
 
 
-def services(args: argparse.Namespace, output: Path, build: str) -> dict:
-    """Add the operator tools, disabled authentication and a private instance, without game files."""
-    if args.pigeonauth is None and args.pigeonauth_bin is None:
-        return {}
-    if not (args.supervisor and args.prepare and args.pigeonauth and args.pigeonauth_bin):
-        raise ValueError("PigeonAuth bundles need --supervisor, --prepare, --pigeonauth and --pigeonauth-bin")
-    if not all(os.access(p, os.X_OK) for p in (args.supervisor, args.prepare, args.pigeonauth_bin)):
-        raise ValueError("Server, preparer and authentication programs must be executable")
+def authentication(args: argparse.Namespace, output: Path) -> dict:
+    """Include the separate service only in a private, operator-built bundle."""
     revision = sdk.run(["git", "rev-parse", "HEAD"], cwd=args.pigeonauth).strip()
     card = "panel-plugins/pigeonauth.toml"
     auth = dict(sdk.tracked_blobs(args.pigeonauth, revision, ("Cargo.toml", card)))
@@ -251,6 +245,30 @@ def services(args: argparse.Namespace, output: Path, build: str) -> dict:
         raise ValueError("Expected a read-only PigeonAuth panel card")
     copy(args.pigeonauth_bin, output / "auth/pigeon-auth")
     (output / "instance" / card).write_bytes(auth[card])
+    return {"version": package["version"], "revision": revision,
+            "sha256": sdk.sha256(output / "auth/pigeon-auth"), "configured_by_default": False}
+
+
+def services(args: argparse.Namespace, output: Path, build: str) -> dict:
+    """Include operator tools without requiring any private binaries for public releases."""
+    selected = args.pigeonauth is not None or args.pigeonauth_bin is not None
+    if args.public and selected:
+        raise ValueError("A public bundle cannot include PigeonAuth files")
+    if not selected and not args.public:
+        return {}
+    if selected and not (args.pigeonauth and args.pigeonauth_bin):
+        raise ValueError("Supply both --pigeonauth and --pigeonauth-bin")
+    if not (args.supervisor and args.prepare):
+        raise ValueError("Operator bundles need --supervisor and --prepare")
+    programs = [args.supervisor, args.prepare]
+    if selected:
+        programs.append(args.pigeonauth_bin)
+    if not all(p.is_file() and os.access(p, os.X_OK) for p in programs):
+        raise ValueError("Expected executable service programs")
+    evidence = {"panel": {"mode": "private", "https_reverse_proxy_supported": True},
+                "external_sql_sync": False}
+    if selected:
+        evidence["pigeonauth"] = authentication(args, output)
     # Take only tracked inputs from the same SDK commit. Never package account, server or game data.
     entries = {
         "tools/pigeonmoe/candidate-server.toml": "instance/server.toml",
@@ -280,12 +298,7 @@ def services(args: argparse.Namespace, output: Path, build: str) -> dict:
         raise ValueError(f"Missing preparation files: {sorted(missing)}")
     for name in ("run-service.sh", "prepare-resources.py", "setup-panel.py"):
         (output / name).chmod(0o755)
-    return {
-        "pigeonauth": {"version": package["version"], "revision": revision,
-                       "sha256": sdk.sha256(output / "auth/pigeon-auth"), "configured_by_default": False},
-        "panel": {"mode": "private", "https_reverse_proxy_supported": True},
-        "external_sql_sync": False,
-    }
+    return evidence
 
 
 def build(args: argparse.Namespace, output: Path) -> None:
@@ -329,6 +342,8 @@ def main() -> None:
     parser.add_argument("--purtmarsarea", type=Path, help="Optional PurtmarsArea horizon/ after WASM or native build")
     parser.add_argument("--supervisor", type=Path, help="Optional matching horizon-server binary")
     parser.add_argument("--prepare", type=Path, help="Optional matching horizon-prepare binary")
+    parser.add_argument("--public", action="store_true",
+                        help="include operator tools and the private-by-default Panel, reject private auth files")
     parser.add_argument("--pigeonauth", type=Path, help="Matching local PigeonAuth source checkout")
     parser.add_argument("--pigeonauth-bin", type=Path, help="Trusted PigeonAuth release binary built from that checkout")
     parser.add_argument("out", type=Path, help="New output folder, never an existing installation")

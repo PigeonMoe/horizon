@@ -31,8 +31,40 @@ class ServerBundle(unittest.TestCase):
             "side": "server", "target": "example-host", "commit": self.build, "rustc": self.compiler,
         }))
         self.args = Namespace(sdk=self.sdk, slimefun=root / "slimefun", purtmarsarea=None,
-                              supervisor=None, prepare=None, pigeonauth=None, pigeonauth_bin=None)
+                              public=False, supervisor=None, prepare=None, pigeonauth=None, pigeonauth_bin=None)
         self.plugin(self.args.slimefun)
+
+    def test_public_tools_reject_either_private_input(self):
+        self.args.public = True
+        for key in ("pigeonauth", "pigeonauth_bin"):
+            with self.subTest(key=key), patch.object(self.args, key, self.sdk):
+                with self.assertRaisesRegex(ValueError, "public bundle"):
+                    bundle.services(self.args, self.output, self.build)
+        self.assertFalse(self.output.exists())
+
+    def test_public_panel_is_private_until_setup_and_contains_no_auth_program_or_keys(self):
+        self.args.public = True
+        self.args.supervisor = self.args.prepare = Path(sys.executable)
+        self.output.mkdir()
+        root = Path(__file__).resolve().parents[2]
+
+        def tracked(_, revision, inputs):
+            for name in inputs:
+                path = root / name
+                if path.is_file():
+                    yield name, path.read_bytes()
+            for name in ("crates/horizon-prepare/src/exporters.rs",
+                         "mods/horizon/src/test/java/dev/horizonlab/parity/PrepareWorker.java"):
+                yield name, b"fixture"
+
+        with patch.object(bundle.sdk, "tracked_blobs", tracked):
+            evidence = bundle.services(self.args, self.output, self.build)
+        self.assertNotIn("pigeonauth", evidence)
+        self.assertFalse((self.output / "auth").exists())
+        self.assertEqual(sorted(p.name for p in (self.output / "instance").iterdir()), ["server.toml"])
+        self.assertEqual(evidence["panel"]["mode"], "private")
+        self.assertTrue((self.output / "setup-panel.py").is_file())
+        self.assertTrue((self.output / "prepare/tools/lab.py").is_file())
 
     def plugin(self, root, *, native=False, pin=None, embed_defaults=True):
         name = root.name

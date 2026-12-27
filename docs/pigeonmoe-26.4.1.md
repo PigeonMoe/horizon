@@ -131,12 +131,14 @@ cd "$HORIZON"
 mkdir -p "$WORK"
 python3 tools/prebuilt_game.py build "$WORK/server-sdk" --server
 cargo build --release --locked -p horizon-server -p horizon-prepare
-python3 tools/pigeonmoe_bundle.py --sdk "$WORK/server-sdk" \
+python3 tools/pigeonmoe_bundle.py --public --sdk "$WORK/server-sdk" \
   --slimefun "$SLIMEFUN/horizon" --purtmarsarea "$PURTMARSAREA/horizon" \
   --supervisor "${CARGO_TARGET_DIR:-$HORIZON/target}/release/horizon-server" \
   --prepare "${CARGO_TARGET_DIR:-$HORIZON/target}/release/horizon-prepare" "$WORK/candidate"
 (cd "$WORK/candidate" && shasum -a 256 -c SHA256SUMS)
 ```
+
+`--public` 保留资源准备工具、启动脚本、插件条目及 `setup-panel.py`。使用该参数时，打包器拒绝接收私有认证程序或认证仓库。独立正版服务器只需配置面板域名，配置步骤见[HTTPS 面板说明](pigeonauth.md#选择服务包)。生成的面板密钥和站点配置只保存在部署实例内。发布服务包前请从源码重新打包，不要分发已启动的实例。
 
 ## 打包独立认证服务
 

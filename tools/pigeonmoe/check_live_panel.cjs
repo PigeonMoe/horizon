@@ -6,6 +6,8 @@ const assert = require("node:assert/strict");
 
 async function check() {
   const origin = "https://panel.example.test:" + process.argv[2];
+  const plugins = process.argv[3] || "both";
+  assert(["slimefun", "purtmarsarea", "both"].includes(plugins));
   const key = fs.readFileSync("instance/.panel-access-key", "utf8").trim();
   const browser = await chromium.launch({
     headless: true,
@@ -31,7 +33,7 @@ async function check() {
     const rows = page.locator("#plugins li");
     const auth = rows.filter({ hasText: "PigeonAuth" });
     await auth.getByText("Service · 0.1.7").waitFor({ timeout: 25000 });
-    assert.equal(await rows.count(), 3);
+    assert.equal(await rows.count(), plugins === "both" ? 3 : 2);
     assert.equal(await auth.locator("button").count(), 0);
     async function click(id, action, expected) {
       const row = rows.filter({ hasText: id });
@@ -42,15 +44,19 @@ async function check() {
       assert.match(await output.innerText(), expected);
       console.log("PASS", id, action);
     }
-    await click("slimefun", "查看状态", /磨石|研究/);
-    await click("slimefun", "查看版本与附属插件", /26\.4\.1|远古工艺 0\.1/);
-    await click("slimefun", "运行配置", /网络上限/);
-    await click("purtmarsarea", "领地状态", /正常/);
-    await click("purtmarsarea", "运行配置", /领地上限/);
-    await click("purtmarsarea", "拦截计数", /保护拦截/);
-    await click("purtmarsarea", "爆炸记录", /爆炸/);
-    await click("purtmarsarea", "重载配置", /已载入|已重新加载/);
-    await click("purtmarsarea", "领地状态", /正常/);
+    if (plugins !== "purtmarsarea") {
+      await click("slimefun", "查看状态", /磨石|研究/);
+      await click("slimefun", "查看版本与附属插件", /26\.4\.1|远古工艺 0\.1/);
+      await click("slimefun", "运行配置", /网络上限/);
+    }
+    if (plugins !== "slimefun") {
+      await click("purtmarsarea", "领地状态", /正常/);
+      await click("purtmarsarea", "运行配置", /领地上限/);
+      await click("purtmarsarea", "拦截计数", /保护拦截/);
+      await click("purtmarsarea", "爆炸记录", /爆炸/);
+      await click("purtmarsarea", "重载配置", /已载入|已重新加载/);
+      await click("purtmarsarea", "领地状态", /正常/);
+    }
     await page.setViewportSize({ width: 390, height: 844 });
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await page.setViewportSize({ width: 1280, height: 900 });

@@ -79,13 +79,16 @@ def stage(args, root, game, panel):
     mods.mkdir(parents=True)
     cards.mkdir()
     overlay = bundle / "optional/purtmarsarea"
-    for folder, name in ((bundle / "instance", "slimefun"), (overlay / "instance", "purtmarsarea")):
+    selection = []
+    for base, name in ((bundle, "slimefun"), (overlay, "purtmarsarea")):
+        if args.plugins not in ("both", name):
+            continue
+        folder = base / "instance"
+        selection.append((folder if base == bundle else base) / "horizon-mods.txt")
         shutil.copy2(folder / "horizon-mods" / (name + ".hmod"), mods)
         shutil.copy2(folder / "panel-plugins" / (name + ".toml"), cards)
     shutil.copy2(bundle / "instance/panel-plugins/pigeonauth.toml", cards)
-    (instance / "horizon-mods.txt").write_text(
-        (bundle / "instance/horizon-mods.txt").read_text() + (overlay / "horizon-mods.txt").read_text()
-    )
+    (instance / "horizon-mods.txt").write_text("".join(path.read_text() for path in selection))
     shutil.copytree(args.resources, instance / "resources")
     shutil.copy2(args.accepted_eula, instance / "eula.txt")
     config = (template.replace("port = 25567", f"port = {game}\nview_distance = 3\nsimulation_distance = 3")
@@ -160,6 +163,12 @@ def run(args, root):
              "--offline-host", "offline.example.test"])
     name = "PgnQA" + secrets.token_hex(5)
     password = secrets.token_hex(16)
+    shared = None
+    if args.multiplayer:
+        from check_multiplayer import SharedWorld
+        shared = SharedWorld()
+    accounts = (shared.owner, shared.guest) if shared else ()
+    expected = sorted(p.name.lower() for p in accounts) if shared else [name.lower()]
     with contextlib.ExitStack() as proxy:
         if args.caddy:
             config = instance / "server.toml"
@@ -181,16 +190,20 @@ def run(args, root):
             with (process(root, env, "auth", ["./run-service.sh", "auth"], "listening on"),
                   process(root, env, "game", ["./run-service.sh", "server"], "Done (")):
                 if args.caddy and mode == "register":
-                    execute(["node", HERE / "check_live_panel.cjs", str(tls)])
-                username = name if mode == "register" else name.lower()
-                execute([args.client, str(game), username, mode], input=password + "\n", text=True)
+                    execute(["node", HERE / "check_live_panel.cjs", str(tls), args.plugins])
+                if shared:
+                    shared.check(args.client, root, env, game, mode)
+                else:
+                    username = name if mode == "register" else name.lower()
+                    execute([args.client, str(game), username, mode, args.plugins], input=password + "\n", text=True)
             with contextlib.closing(sqlite3.connect((instance / "pigeonauth.sqlite3").as_uri() + "?mode=ro",
                                                      uri=True)) as db:
-                if db.execute("SELECT name FROM offline").fetchall() != [(name.lower(),)]:
-                    raise RuntimeError("Expected a single persisted account")
-        if any(password.encode() in p.read_bytes() for p in (instance / "logs").glob("*.log")):
+                if [row[0] for row in db.execute("SELECT name FROM offline ORDER BY name")] != expected:
+                    raise RuntimeError("Account identities changed")
+        passwords = [p.password.encode() for p in accounts] if shared else [password.encode()]
+        if any(secret in p.read_bytes() for p in (instance / "logs").glob("*.log") for secret in passwords):
             raise RuntimeError("Unexpected credential in game log")
-        print("PASS authentication and world restart, case-insensitive reconnect, single account")
+        print("PASS authentication and world restart, case-insensitive reconnect, accounts", len(expected))
 
 
 def main():
@@ -200,7 +213,13 @@ def main():
     parser.add_argument("--caddy", type=lambda p: Path(p).resolve(strict=True),
                         help="also test the HTTPS Panel with Caddy, Chromium and Playwright")
     parser.add_argument("--regions", action="store_true")
+    parser.add_argument("--multiplayer", action="store_true",
+                        help="check member permissions and an Ancient Altar crossing a claim boundary")
+    parser.add_argument("--plugins", default="both", choices=("both", "slimefun", "purtmarsarea"),
+                        help="select only these in-game plugins, retaining the standalone login service")
     args = parser.parse_args()
+    if args.multiplayer and args.plugins != "both":
+        parser.error("--multiplayer needs both server plugins")
     with tempfile.TemporaryDirectory(prefix="pigeon-loopback-") as tmp:
         run(args, Path(tmp).resolve())
 

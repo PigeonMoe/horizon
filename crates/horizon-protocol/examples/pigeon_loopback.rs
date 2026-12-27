@@ -21,6 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "pigeon_loopback/interaction.rs"]
+mod interaction;
+
 fn login(port: u16, name: &str) -> Option<Connection> {
     let mut client =
         Connection::from_stream(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap()).unwrap();
@@ -365,7 +368,7 @@ fn guide_count(slot: &Option<Stack>) -> i32 {
     }
 }
 
-fn world(client: &mut Connection) {
+fn world(client: &mut Connection, plugins: &str) {
     let end = Instant::now() + Duration::from_secs(65);
     let mut joined = false;
     let mut loaded = false;
@@ -373,6 +376,7 @@ fn world(client: &mut Connection) {
     let mut opened = None;
     let mut requested = false;
     let mut guide = false;
+    let mut inventory = false;
     loop {
         match next(client, end) {
             C::Login(info) => {
@@ -394,6 +398,11 @@ fn world(client: &mut Connection) {
                 }),
             ),
             C::ContainerSetContent(inv) if inv.container == 0 => {
+                inventory = true;
+                if plugins == "purtmarsarea" {
+                    assert!(inv.items.iter().all(Option::is_none));
+                    assert!(inv.carried.is_none());
+                }
                 for (count, slot) in hotbar.iter_mut().zip(&inv.items[36..45]) {
                     *count = guide_count(slot);
                 }
@@ -425,18 +434,26 @@ fn world(client: &mut Connection) {
                 );
                 guide = true;
                 opened = None;
-                command(client, "pa help");
                 println!("PASS joined world, restored inventory, opened populated 54-slot guide");
+                if plugins == "slimefun" {
+                    return;
+                }
+                command(client, "pa help");
             }
             C::SystemChat(p) => {
                 let msg = text(&p.content);
 
-                if guide && msg.contains("/pa info") {
-                    println!("PASS PurtmarsArea help delivered after closing the guide");
+                if (guide || plugins == "purtmarsarea") && requested && msg.contains("/pa info") {
+                    println!("PASS PurtmarsArea help delivered in the world");
                     return;
                 }
             }
             _ => (),
+        }
+        if joined && loaded && inventory && !requested && plugins == "purtmarsarea" {
+            println!("PASS joined PurtmarsArea without a Slimefun inventory");
+            requested = true;
+            command(client, "pa help");
         }
         if joined
             && loaded
@@ -471,6 +488,11 @@ fn main() {
         Some("rejoin") => false,
         _ => panic!("expected register or rejoin"),
     };
+    let plugins = args.next().unwrap_or_else(|| "both".into());
+    assert!(matches!(
+        plugins.as_str(),
+        "both" | "slimefun" | "purtmarsarea" | "interaction"
+    ));
     let mut password = String::new();
     io::stdin().read_line(&mut password).unwrap();
     let password = password.trim_end();
@@ -484,5 +506,9 @@ fn main() {
     configure(&mut client);
     waiting(&mut client, password, first);
     configure(&mut client);
-    world(&mut client);
+    if plugins == "interaction" {
+        interaction::run(&mut client);
+    } else {
+        world(&mut client, &plugins);
+    }
 }
