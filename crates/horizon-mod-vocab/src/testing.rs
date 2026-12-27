@@ -216,6 +216,8 @@ pub struct FakeHost {
     pub registries: FakeRegistries,
     /// The players online.
     pub players: FakePlayers,
+    /// Saved mod data for offline flag reads, keyed by player UUID. A live player takes precedence.
+    pub offline_persistent_data: BTreeMap<u128, Compound>,
     /// Source hand-overs that currently freeze a player's state.
     pub frozen_player_handovers: BTreeMap<u128, u128>,
     /// Section versions the coordinator expects on this player's connection.
@@ -384,6 +386,44 @@ impl crate::prelude::PlayersServerHost for FakeHost {
 
     fn player_frozen_handover(&self, owner: u128) -> Option<u128> {
         self.frozen_player_handovers.get(&owner).copied()
+    }
+
+    fn player_saved_true_flags(
+        &self,
+        owner: u128,
+        keys: &[crate::Identifier],
+    ) -> Result<Option<Vec<crate::Identifier>>, crate::PlayerFlagReadError> {
+        use crate::PlayerFlagReadError as Error;
+        if !(1..=512).contains(&keys.len()) {
+            return Err(Error::KeyCount);
+        }
+        // Unit tests may drive the fake directly, outside a package dispatch.
+        let package = crate::content::crash::current_native_mod().unwrap_or(keys[0].namespace());
+        if keys.iter().any(|key| key.namespace() != package) {
+            return Err(Error::NotOwned);
+        }
+        if self.frozen_player_handovers.contains_key(&owner) {
+            return Err(Error::Unavailable);
+        }
+        let data = self
+            .players
+            .get(owner)
+            .map(|p| &p.persistent_data)
+            .or_else(|| self.offline_persistent_data.get(&owner));
+        let Some(data) = data else {
+            return Ok(None);
+        };
+        let flags = match data.get(&"PlayerPersisted".into()) {
+            None => return Ok(Some(Vec::new())),
+            Some(Tag::Compound(flags)) => flags,
+            Some(_) => return Err(Error::Corrupt),
+        };
+        Ok(Some(
+            keys.iter()
+                .filter(|key| flags.get(&key.to_string().as_str().into()) == Some(&Tag::Byte(1)))
+                .cloned()
+                .collect(),
+        ))
     }
 
     fn player_expects_transfer_profile(

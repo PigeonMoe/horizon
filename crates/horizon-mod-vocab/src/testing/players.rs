@@ -170,3 +170,64 @@ impl Players for FakePlayers {
         self.handle(self.acting?)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::FakeHost;
+    use crate::{Identifier, PlayerFlagReadError as Error, Tag, prelude::PlayersServerHost};
+
+    #[test]
+    fn selected_flags_read_the_current_player_before_the_saved_record() {
+        let mut host = FakeHost::new();
+        let one = Identifier::parse("example:first").unwrap();
+        let two = Identifier::parse("example:second").unwrap();
+        let keys = [two.clone(), one.clone()];
+        assert_eq!(host.player_saved_true_flags(7, &keys), Ok(None));
+        let saved = Tag::compound([
+            ("example:first", Tag::Byte(1)),
+            ("example:second", Tag::Byte(1)),
+            ("example:unrequested", Tag::Byte(1)),
+        ]);
+        host.offline_persistent_data
+            .entry(7)
+            .or_default()
+            .insert("PlayerPersisted".into(), saved);
+        assert_eq!(
+            host.player_saved_true_flags(7, &keys),
+            Ok(Some(keys.to_vec()))
+        );
+        host.players.join(7, 9, host.level.level());
+        assert_eq!(host.player_saved_true_flags(7, &keys), Ok(Some(vec![])));
+        let live = Tag::compound([
+            ("example:first", Tag::Int(1)),
+            ("example:second", Tag::Byte(1)),
+        ]);
+        host.players
+            .get_mut(7)
+            .unwrap()
+            .persistent_data
+            .insert("PlayerPersisted".into(), live);
+        assert_eq!(host.player_saved_true_flags(7, &keys), Ok(Some(vec![two])));
+        host.players
+            .get_mut(7)
+            .unwrap()
+            .persistent_data
+            .insert("PlayerPersisted".into(), Tag::Int(0));
+        assert_eq!(host.player_saved_true_flags(7, &keys), Err(Error::Corrupt));
+        host.frozen_player_handovers.insert(7, 44);
+        assert_eq!(
+            host.player_saved_true_flags(7, &keys),
+            Err(Error::Unavailable)
+        );
+        assert_eq!(host.player_saved_true_flags(7, &[]), Err(Error::KeyCount));
+        assert_eq!(
+            host.player_saved_true_flags(7, &vec![one.clone(); 513]),
+            Err(Error::KeyCount)
+        );
+        let other = Identifier::parse("other:first").unwrap();
+        assert_eq!(
+            host.player_saved_true_flags(7, &[one, other]),
+            Err(Error::NotOwned)
+        );
+    }
+}
